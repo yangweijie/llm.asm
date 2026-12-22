@@ -3291,7 +3291,7 @@ gpu_model_init:
     sub     r9, rcx
     jz      .nohc
     mov     r10, rax                        ; total slots
-    imul    r11, r9, 8                      ; need at least 8 slots/layer
+    imul    r11, r9, 2                      ; need at least 2 slots/layer
     cmp     r10, r11
     jb      .nohc
     imul    r11, r9, HC_CMAX

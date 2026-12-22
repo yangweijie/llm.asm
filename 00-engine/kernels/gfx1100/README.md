@@ -109,7 +109,7 @@ Known limits: prompts are read token by token (no batched GEMM yet); the GEMVs o
 
 ## Qwen4-35B-A3B (`asm-llm-qwen4`)
 
-This is the backend of the [RX 6600 port](../gfx1032/README.md#qwen4-35b-a3b-on-the-rx-6600-asm-llm-qwen4),
+This is the backend of the [RX 6600 / RX 6600M port](../gfx1032/README.md#qwen4-35b-a3b-on-the-rx-6600-and-rx-6600m-asm-llm-qwen4),
 `../gfx1032/qwen4_model.asm`, assembled with `rdna3.inc`. A 24 GB card holds the whole model: the dense weights
 (2.3 GiB), all 40 layers of routed experts (16.6 GiB) and the f16 KV cache up to the backend's limit of 131072
 tokens. The CPU only reads the embedding and PLE rows. When less VRAM is free, the expert layers that do not fit

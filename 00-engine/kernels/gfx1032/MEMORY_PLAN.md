@@ -1,4 +1,4 @@
-# RAM/VRAM placement for RX 6600 (llama.cpp-style hybrid)
+# RAM/VRAM placement for RX 6600 / RX 6600M (llama.cpp-style hybrid)
 
 ## Measured on this box
 
@@ -11,6 +11,13 @@
 
 The PCIe link is the cap: i7-9700K root port, **PCIe 3.0 x8** (7.88 GB/s raw), so 6.8 GB/s is 86 % of the wire.
 VRAM is 8 GiB. System RAM is 27 GiB.
+
+Laptop note (RX 6600M): the numbers above were measured on the desktop RX 6600. A 6600M without
+Resizable BAR exposes only ~256 MB of CPU-visible VRAM (`KA_PUBLIC`), which cannot hold a whole expert
+layer (~424 MiB), so whole-layer expert placement is skipped. The VRAM expert cache allocates adaptively
+in small chunks inside that window instead of being disabled (enabled from 2 slots per layer); only when
+there is no usable CPU-visible VRAM (or too little for 2 slots per layer) does Qwen4 print a note and
+fall back to pure CPU MoE.
 
 ## Consequence
 

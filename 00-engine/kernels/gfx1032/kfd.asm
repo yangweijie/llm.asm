@@ -9,7 +9,7 @@
 ;   -> 64-byte AQL dispatch packets + 64-bit doorbell + amd_signal_t polling.
 ;
 ; API (SysV ABI):
-;   kfd_init(edi = gpu index)                    -> rax = 0 | -step
+;   kfd_init(edi = N-th supported GPU index)     -> rax = 0 | -step
 ;   kfd_alloc(rdi = bytes, esi = KA_* flags)     -> rax = VA | -errno
 ;   kfd_dispatch(rdi = kernel descriptor VA, rsi = kernarg VA,
 ;                edx = grid_x, ecx = workgroup_x, r8d = dynamic LDS bytes)
@@ -25,6 +25,7 @@ default rel
 
 global g_kfd
 global kfd_init
+global kfd_topo_root
 global kfd_alloc
 global kfd_dispatch
 global kfd_enqueue
@@ -57,6 +58,9 @@ key_ctl:        db "ctl_stack_size", 0
 key_simd:       db "simd_count", 0
 key_simd_cu:    db "simd_per_cu", 0
 key_memsize:    db "size_in_bytes", 0
+
+section .data
+kfd_topo_root:  dq path_topo            ; topology dir prefix, tests may repoint it
 
 section .bss
 %ifdef QWEN4
@@ -133,7 +137,7 @@ topo_path:
     push    rsi
     push    rax
     lea     rdi, [pathbuf]
-    lea     rsi, [path_topo]
+    mov     rsi, [kfd_topo_root]
     call    str_append
     pop     rax
     call    dec_append
@@ -217,10 +221,9 @@ prop_get:
     mov     rax, -1
     ret
 
-%ifdef GFX1201
-; KFD ignores HIP_VISIBLE_DEVICES. Parse --gpu and the test index strictly
-; so a typo or overflow cannot silently select GPU 0.
-; kfd_parse_gpu(rdi = decimal string) -> eax = index, CF set on error
+; KFD ignores HIP_VISIBLE_DEVICES. Parse --gpu (all RDNA builds) and the R9700
+; test index strictly so a typo or overflow cannot silently select GPU 0.
+; kfd_parse_gpu(rdi = decimal string) -> eax = index (< 64), CF set on error
 global kfd_parse_gpu
 kfd_parse_gpu:
     xor     eax, eax
@@ -241,10 +244,11 @@ kfd_parse_gpu:
 .bad:
     stc
     ret
-%endif
 
 ; ------------------------------------------------------------------ init ---
-; kfd_init(edi = gpu index) -> rax = 0 | -step
+; kfd_init(edi = N-th supported GPU, 0-based, KFD node order) -> rax = 0 | -step
+;   Supported: GFX1201 {120001}; GFX1100 110000..110099;
+;   RDNA2 preferred {100302} (gfx1032) then compatible {100300,100301,100304}.
 kfd_init:
     push    rbx
     push    rbp
@@ -252,33 +256,91 @@ kfd_init:
     push    r13
     push    r14
     push    r15
-    mov     r12d, edi               ; wanted GPU index
+    mov     r12d, edi               ; wanted supported-GPU index
     mov     r13d, 1                 ; step
-
-    ; 1. Find the r12-th KFD topology node with a nonzero gpu_id
+    xor     r14d, r14d              ; bit0 gpu node seen, bit1 supported seen, bit2 compat pass
     xor     ebx, ebx                ; node
-    xor     ebp, ebp                ; GPUs seen
+    xor     ebp, ebp                ; supported GPUs seen (across both tiers)
+
+    ; 1. Find the r12-th supported KFD topology node (nonzero gpu_id).
+    ;    RDNA2 runs two passes: preferred gfx1032 first, then compatible
+    ;    gfx1030/1031/1034; ebp keeps counting across the two passes.
 .scan:
     cmp     ebx, 64
-    jae     .fail
+    jae     .tier_end
     mov     eax, ebx
     lea     rsi, [sfx_gpu_id]
     call    topo_path
     call    read_file
     test    rax, rax
-    js      .fail                   ; ran out of nodes
+    js      .tier_end               ; ran out of nodes
     lea     rsi, [filebuf]
     call    parse_dec
     test    eax, eax
     jz      .next
+    or      r14d, 1                 ; a GPU node exists
+    mov     r15d, eax               ; its gpu_id
+    mov     eax, ebx
+    lea     rsi, [sfx_props]
+    call    topo_path
+    call    read_file
+    test    rax, rax
+    js      .props_fail
+    lea     rdi, [key_gfxv]
+    call    prop_get
+%ifdef GFX1201
+    cmp     eax, 120001
+    jne     .next
+%elifdef GFX1100
+    sub     eax, 110000
+    cmp     eax, 100
+    jae     .next
+%else
+    test    r14d, 4                 ; compatible pass?
+    jnz     .compat
+    cmp     eax, 100302             ; preferred: gfx1032 only
+    jne     .next
+    jmp     .supported
+.compat:
+    cmp     eax, 100300             ; compatible: gfx1030/1031/1034 only
+    je      .supported
+    cmp     eax, 100301
+    je      .supported
+    cmp     eax, 100304
+    jne     .next
+.supported:
+%endif
+    or      r14d, 2                 ; a supported GPU exists
     cmp     ebp, r12d
     je      .found
     inc     ebp
 .next:
     inc     ebx
     jmp     .scan
+.tier_end:
+%ifndef GFX1201
+%ifndef GFX1100
+    test    r14d, 4
+    jnz     .no_pick
+    or      r14d, 4                 ; switch to compatible pass, keep ebp
+    xor     ebx, ebx
+    jmp     .scan
+.no_pick:
+%endif
+%endif
+    test    r14d, 2                 ; supported GPUs exist but fewer than N+1
+    jnz     .fail                   ; step 1 -> -1
+    test    r14d, 1                 ; no GPU node at all
+    jz      .fail                   ; step 1 -> -1
+    mov     r13d, 3                 ; GPU nodes exist, none supported
+    jmp     .fail
+.props_fail:
+    ; An unreadable /properties on a GPU node is an environment error, not an
+    ; unsupported GPU: fail with step 2 instead of silently skipping the node.
+    mov     r13d, 2                 ; properties unreadable
+    jmp     .fail
 .found:
-    mov     [g_kfd + KFD_GPU_ID], eax
+    mov     [g_kfd + KFD_GPU_ID], r15d
 
     ; 2. Node properties: render minor, ISA, CWSR geometry
     mov     r13d, 2
@@ -322,10 +384,16 @@ kfd_init:
     cmp     eax, 100
     jae     .fail
 %else
-    ; RDNA2: check 100300..100399
-    sub     eax, 100300
-    cmp     eax, 100
-    jae     .fail
+    ; RDNA2: discrete gfx1030/1031/1032/1034 only (no APUs 1033/1035+)
+    cmp     eax, 100302
+    je      .isa_ok
+    cmp     eax, 100300
+    je      .isa_ok
+    cmp     eax, 100301
+    je      .isa_ok
+    cmp     eax, 100304
+    jne     .fail
+.isa_ok:
 %endif
 
     mov     eax, ebx

@@ -7,7 +7,7 @@ BUILD     := build
 NASMFLAGS := -Werror -f elf64 -I.
 LDFLAGS   := -static -nostdlib --gc-sections -s -z noexecstack
 
-.PHONY: all clean test-hello test-gemv test-gemv-k test-cpu bench-bw verify-isa
+.PHONY: all clean test-hello test-select test-gemv test-gemv-k test-cpu bench-bw verify-isa
 
 # Full engine: the sm86/dense host (CLI, GGUF loader, tokenizer, sampler) with
 # this directory's gpu_model.asm in place of the NVIDIA backend.
@@ -28,7 +28,7 @@ Q4_OBJS   := $(BUILD)/kfd_q4.o $(BUILD)/qwen4_model.o $(BUILD)/cpu_moe.o $(BUILD
              $(BUILD)/tokenizer_gguf.o $(BUILD)/sampling.o $(BUILD)/syscalls.o \
              $(BUILD)/tokenizer.o $(BUILD)/pretok.o $(BUILD)/math.o
 
-all: $(BUILD)/asm-llm-qwen4 $(BUILD)/test_hello $(BUILD)/test_bw $(BUILD)/test_gemv $(BUILD)/test_gemv_k $(BUILD)/asm-llm-rdna2
+all: $(BUILD)/asm-llm-qwen4 $(BUILD)/test_hello $(BUILD)/test_select $(BUILD)/test_bw $(BUILD)/test_gemv $(BUILD)/test_gemv_k $(BUILD)/asm-llm-rdna2
 
 $(BUILD):
 	mkdir -p $(BUILD)
@@ -42,6 +42,12 @@ $(BUILD)/test_hello.o: test_hello.asm kfd_consts.inc rdna_target.inc rdna2.inc h
 	$(NASM) $(NASMFLAGS) -o $@ $<
 
 $(BUILD)/test_hello: $(BUILD)/kfd.o $(BUILD)/test_hello.o
+	$(LD) $(LDFLAGS) -o $@ $^
+
+$(BUILD)/test_select.o: test_select.asm kfd_consts.inc | $(BUILD)
+	$(NASM) $(NASMFLAGS) -o $@ $<
+
+$(BUILD)/test_select: $(BUILD)/kfd.o $(BUILD)/test_select.o
 	$(LD) $(LDFLAGS) -o $@ $^
 
 $(BUILD)/test_bw.o: test_bw.asm kfd_consts.inc rdna_target.inc rdna2.inc bw_kernel.inc | $(BUILD)
@@ -73,6 +79,9 @@ bench-bw: $(BUILD)/test_bw
 
 test-hello: $(BUILD)/test_hello
 	$(BUILD)/test_hello
+
+test-select: $(BUILD)/test_select
+	python3 tools/test_select.py --binary $(BUILD)/test_select
 
 verify-isa:
 	./verify_isa.sh

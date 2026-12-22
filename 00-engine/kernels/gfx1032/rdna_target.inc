@@ -16,7 +16,9 @@
     %define RDNA_TAG  "[rdna2] "
 %endif
 
-; At _start, select a KFD GPU by ordinal among non-CPU topology nodes.
+; At _start, select a KFD GPU by its ordinal among the GPUs this build supports
+; (kfd_init scans for the ISA match: RDNA2 preferred gfx1032, then the compatible
+; dGPUs 100300/100301/100304; APUs / iGPUs are skipped).
 ; The R9700 probes take an optional GPU argument. Older GEMV/BW probes use GPU 0.
 %macro KFD_TEST_GPU 0
     xor     edi, edi

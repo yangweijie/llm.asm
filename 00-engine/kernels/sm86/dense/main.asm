@@ -392,7 +392,7 @@ _start:
     cmp     rbx, r12
     jae     .show_usage
     mov     rdi, [r13 + rbx*8]
-%ifdef GFX1201
+%ifdef RDNA2
     extern  kfd_parse_gpu
     call    kfd_parse_gpu
     jc      .show_usage

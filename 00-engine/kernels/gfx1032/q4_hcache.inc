@@ -28,8 +28,10 @@ hc_half:    dd 0.5
 hc_admit:   dd 0.8
 hc_one:     dd 1.0
 hc_big:     dd 1.0e30
-msg_hc_rebar: db "[qwen4] note: VRAM expert cache disabled (requires Resizable BAR / free VRAM)", 10, 0
-msg_hc_oom:   db "[qwen4] note: VRAM expert cache disabled (insufficient VRAM; freed partial pool)", 10, 0
+msg_hc_rebar: db "[qwen4] note: VRAM expert cache disabled (no CPU-visible VRAM / BAR window for expert slots)", 10, 0
+msg_hc_oom:   db "[qwen4] note: VRAM expert cache disabled (too little CPU-visible VRAM; freed partial pool)", 10, 0
+msg_hc_part:  db "[qwen4] note: VRAM expert cache partial: ", 0
+msg_hc_part2: db " slots/layer (min)", 10, 0
 
 section .bss
 alignb 32
@@ -58,9 +60,9 @@ hc_picks:   resq 1
 hc_tsc:      resq 1
 hc_picks_buf: resd 8                        ; snapshot of current layer's 8 picks before GPU barrier release
 hc_bo_n:     resq 1                          ; BO chunks allocated by hc_pool_init
-hc_bo_h:    resq 64
-hc_bo_va:   resq 64
-hc_bo_sz:   resq 64
+hc_bo_h:    resq 512
+hc_bo_va:   resq 512
+hc_bo_sz:   resq 512
 alignb 64
 hc_warm_nx: resd 16
 
@@ -222,34 +224,64 @@ hc_chunk_:
     pop     rbx
     ret
 
-; hc_pool_init() -> rax = 0 | negative: allocate hc_Ntot pooled VRAM slots in safe
-; 256-slot BO chunks, fill hc_slot_va[], and initialize uniform hc_Cl[] / hc_off[].
+; hc_pool_init() -> rax = 0 | negative: allocate hc_Ntot pooled VRAM slots in
+; CPU-visible (BAR) BO chunks, starting at 256 slots and stepping the chunk cap
+; down (256 -> 64 -> 16 -> 4 -> 1) when an allocation fails, so a small
+; CPU-visible VRAM window (no Resizable BAR) still yields a partial pool.
+; Fills hc_slot_va[], and initializes uniform hc_Cl[] / hc_off[].
 hc_pool_init:
     push    rbx
     push    rbp
     push    r12
     push    r13
+    push    r14
     mov     qword [hc_bo_n], 0
     xor     r12d, r12d                      ; slots allocated so far
     mov     r13, [hc_Ntot]
+    mov     r14d, 256                       ; current BO chunk cap (slots)
 .chunk:
     cmp     r12, r13
     jae     .dist
+    cmp     qword [hc_bo_n], 512
+    jae     .oom_check                      ; BO table full: keep what we have
     mov     rbx, r13
     sub     rbx, r12
-    cmp     rbx, 256
+    cmp     rbx, r14
     jbe     .alloc
-    mov     ebx, 256
+    mov     rbx, r14
 .alloc:
     imul    rdi, rbx, HC_SLOT
     mov     esi, KA_PUBLIC
     call    kfd_alloc
     test    rax, rax
     jns     .got
-    ; partial OOM: keep whatever slots we already allocated if >= 8 per layer
+    ; allocation failed: step the chunk cap down and retry at the same slot
+    cmp     rbx, 64
+    ja      .cap64
+    cmp     rbx, 16
+    ja      .cap16
+    cmp     rbx, 4
+    ja      .cap4
+    cmp     rbx, 1
+    ja      .cap1
+    jmp     .oom_check                      ; even 1 slot failed
+.cap64:
+    mov     r14d, 64
+    jmp     .chunk
+.cap16:
+    mov     r14d, 16
+    jmp     .chunk
+.cap4:
+    mov     r14d, 4
+    jmp     .chunk
+.cap1:
+    mov     r14d, 1
+    jmp     .chunk
+.oom_check:
+    ; partial OOM: keep whatever slots we already allocated if >= 2 per layer
     mov     rcx, Q_NL
     sub     rcx, [m_expv]
-    imul    rcx, rcx, 8
+    imul    rcx, rcx, 2
     cmp     r12, rcx
     jb      .oom_free
     mov     r13, r12
@@ -284,7 +316,7 @@ hc_pool_init:
     jmp     .out
 .got:
     mov     rdx, [hc_bo_n]
-    cmp     rdx, 64
+    cmp     rdx, 512
     jae     .norec
     lea     rcx, [hc_bo_h]
     mov     rsi, [kfd_last_handle]
@@ -334,8 +366,18 @@ hc_pool_init:
     jmp     .dl
 .ok:
     mov     qword [hc_part_dn], 0
+    cmp     qword [hc_C], 8
+    jae     .ok_ret
+    lea     rdi, [msg_hc_part]
+    call    kfd_eputs
+    mov     rdi, [hc_C]
+    call    kfd_eputu
+    lea     rdi, [msg_hc_part2]
+    call    kfd_eputs
+.ok_ret:
     xor     eax, eax
 .out:
+    pop     r14
     pop     r13
     pop     r12
     pop     rbp

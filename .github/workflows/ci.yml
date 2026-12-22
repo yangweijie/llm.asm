@@ -323,11 +323,11 @@ jobs:
       - name: Audit the dense prompt kernels on the SM86 emulator
         run: make -C 00-engine/kernels/sm86/dense test-emu-audit
 
-  # Build the RX 6600 (gfx1032) amdkfd engine and its test programs, and check
+  # Build the RX 6600 / RX 6600M (gfx1032) amdkfd engine and its test programs, and check
   # every hand-encoded RDNA2 kernel byte for byte against llvm-mc. No GPU needed:
   # nothing here opens /dev/kfd.
   engine-gfx1032:
-    name: 00-engine gfx1032 (RX 6600) build and llvm-mc ISA check
+    name: 00-engine gfx1032 (RX 6600 / RX 6600M) build and llvm-mc ISA check
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -341,7 +341,7 @@ jobs:
         run: make -C 00-engine/kernels/gfx1032
       - name: Check the RDNA2 kernel encodings and CPU-side tests
         run: |
-          make -C 00-engine/kernels/gfx1032 verify-isa test-cpu
+          make -C 00-engine/kernels/gfx1032 verify-isa test-cpu test-select
           python3 00-engine/kernels/sm86/dense/test_prompt_file.py - 00-engine/kernels/gfx1032/build/asm-llm-rdna2 00-engine/kernels/gfx1032/build/asm-llm-qwen4
 
   # Build the RX 7900 XTX (gfx1100) amdkfd engine and its test programs, and check
