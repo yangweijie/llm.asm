@@ -184,6 +184,7 @@ prefill（`metal_prefill`）同一结构但全部走 batch 内核：layer 0
 | Q4_0（`q4_mask=0x7F`，Q8 lm_head） | 423 MB | 413.0 MB | **~94 tok/s**（10.6 ms/tok） | ~0.60 s | ~1.6–1.7 s |
 | Q4_0 + Q4e（Q4 embed/lm_head） | 345 MB | ~335.2 MB | **~107–120 tok/s**（8.3–9.3 ms/tok） | — | — |
 | Q4_K（层 Q4_K，Q8 lm_head） | 423 MB | 413.0 MB | **~100–115 tok/s**（8.7–10 ms/tok） | ~0.52–0.58 s | ~1.47–1.60 s |
+| Q4_K + Q4e（层 Q4_K，Q4 embed/lm_head） | 345 MB | ~335.2 MB | **~130 tok/s**（7.7 ms/tok） | — | — |
 | CPU arm64 参考（Q8_0） | — | — | ~56 tok/s（55.7） | — | — |
 
 **测量口径**：机器 GPU 时钟抖动大（同一 dispatch 在 1.5 ms 的 cb 里 52 µs、

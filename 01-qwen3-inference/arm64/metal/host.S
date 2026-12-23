@@ -1240,6 +1240,7 @@ k_gemv:
 // rows >= 4096 uses the 16-byte-load variant (32 rows/threadgroup).
 k_gemv_q4:
     stp  x29, x30, [sp, #-16]!
+    mov  x13, x5                    // keep the mask bit (x5 is scratch below)
     addr x5, m_model_base
     ldr  x6, [x5]
     sub  x6, x0, x6                 // w_off (model)
@@ -1257,7 +1258,7 @@ k_gemv_q4:
     ldr  w11, [x19, #CTX_Q4_TYPE]
     cmp  w11, #2
     b.ne .Lgq4_q40
-    cmp  w5, #7
+    cmp  w13, #7
     beq .Lgq4_q40                  /* tied embed / LM head stays Q4_0 */
     add  x11, x4, #3
     lsr  x11, x11, #2              /* ceil(rows / 4), same as gemv_q4_0 8b */
@@ -1931,6 +1932,7 @@ k_gemv_x4:
 // k_gemv_q4_x4(w x0, rows x1, K x2, y x3, y_stride x4): Q4_0 weights, 4 tokens
 k_gemv_q4_x4:
     stp  x29, x30, [sp, #-16]!
+    mov  x13, x5                    // keep the mask bit (x5 is scratch below)
     addr x5, m_model_base
     ldr  x6, [x5]
     sub  x7, x0, x6
@@ -1950,7 +1952,7 @@ k_gemv_q4_x4:
     ldr  w11, [x19, #CTX_Q4_TYPE]
     cmp  w11, #2
     b.ne .Lgq4x4_q40
-    cmp  w5, #7
+    cmp  w13, #7
     beq .Lgq4x4_q40                /* tied embed / LM head stays Q4_0 */
     add  x11, x1, #15
     lsr  x11, x11, #4              /* ceil(rows / 16): 16 rows per tg */
