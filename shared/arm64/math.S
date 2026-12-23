@@ -4,6 +4,7 @@
  */
     .text
     .globl fast_expf, fast_sincosf, fast_sincos_f64, init_rope_freqs, rmsnorm, silu_mul
+    .globl log_f64, exp_f64
 
 /* LLVM's integrated assembler needs a relocation modifier for forward
  * .equ operands in loads. Each :lo12: operand is an absolute byte offset

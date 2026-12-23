@@ -28,6 +28,9 @@
     .global gdn_rec_head, conv1d_silu, q4exp_expf, rmsnorm_f32, moe_route
     .global matmul_q8_0_ggml, matmul_f32, matmul_bf16, matmul_f16
     .global dequant_row_q4_k_ggml, dequant_row_q5_k_ggml, matmul_f32_q8_0
+    .global q4exp_sigmoid, q4exp_silu, q4exp_softplus
+    .global q4exp_vec_sigmoid, q4exp_vec_silu, q4exp_vec_softplus
+    .global rope_partial, l2norm_rows
 
     .macro adrl reg, sym
     .ifdef DARWIN
@@ -1275,6 +1278,174 @@ matmul_f32_q8_0:
 .Lmfq_ret:
     ret
 
+/* ---------------------------------------------------------------------------
+ * Scalar / vector activations and head ops for the qwen4exp forward.
+ *
+ * q4exp_sigmoid(s0) -> s0:  fl(1.0f / fl(1.0f + expf(fl(-x))))
+ * q4exp_silu(s0)     -> s0:  fl(x * sigmoid(x))
+ * q4exp_softplus(s0) -> s0:  x > 20 ? x : fl(log_f64(1 + exp_f64(min(x,20))))
+ *   Uses shared/arm64/math.S fast_expf / exp_f64 / log_f64; clobbers x9,
+ *   v0-v6, NZCV (except where noted).
+ * vec_*(x0=in, x1=out, x2=n): applies the scalar op elementwise.
+ * ------------------------------------------------------------------------- */
+q4exp_sigmoid:
+    str     x30, [sp, #-16]!
+    fneg    s0, s0
+    bl      q4exp_expf
+    movz    w9, #0x3f80, lsl #16            /* 1.0f */
+    fmov    s2, w9
+    fadd    s1, s2, s0                      /* 1 + exp(-x) */
+    fdiv    s0, s2, s1
+    ldr     x30, [sp], #16
+    ret
+
+q4exp_silu:
+    str     x30, [sp, #-16]!
+    str     s0, [sp, #8]
+    bl      q4exp_sigmoid
+    ldr     s1, [sp, #8]
+    fmul    s0, s0, s1
+    ldr     x30, [sp], #16
+    ret
+
+q4exp_softplus:
+    str     x30, [sp, #-16]!
+    movz    w9, #0x41a0, lsl #16            /* 20.0f */
+    fmov    s1, w9
+    fcmp    s0, s1
+    b.gt    .Lsp_ret
+    fmin    s0, s0, s1
+    fcvt    d0, s0
+    bl      exp_f64
+    movz    x9, #0x3ff0, lsl #48            /* 1.0 double */
+    fmov    d1, x9
+    fadd    d0, d0, d1
+    bl      log_f64
+    fcvt    s0, d0
+.Lsp_ret:
+    ldr     x30, [sp], #16
+    ret
+
+    .macro vec_op fn
+    sub     sp, sp, #48
+    stp     x0, x1, [sp, #0]
+    stp     x2, x30, [sp, #16]
+    cbz     x2, .Lvo_done\@
+.Lvo_lp\@:
+    ldr     s0, [x0]
+    stp     x0, x1, [sp, #0]
+    str     x2, [sp, #16]
+    bl      \fn
+    ldp     x0, x1, [sp, #0]
+    ldr     x2, [sp, #16]
+    str     s0, [x1]
+    add     x0, x0, #4
+    add     x1, x1, #4
+    subs    x2, x2, #1
+    b.ne    .Lvo_lp\@
+.Lvo_done\@:
+    ldp     x2, x30, [sp, #16]
+    ldp     x0, x1, [sp, #0]
+    add     sp, sp, #48
+    ret
+    .endm
+
+q4exp_vec_sigmoid:
+    vec_op q4exp_sigmoid
+q4exp_vec_silu:
+    vec_op q4exp_silu
+q4exp_vec_softplus:
+    vec_op q4exp_softplus
+
+/* ---------------------------------------------------------------------------
+ * Partial NeoX RoPE: rotate the first rdim dims of each head (split half).
+ * rope_partial(x0=x [nh,hd], x1=cos[rdim/2], x2=sin[rdim/2],
+ *              x3=nh, x4=hd, x5=rdim)
+ * Clobbers x6-x13, s0-s3, NZCV.
+ * ------------------------------------------------------------------------- */
+rope_partial:
+    cbz     x3, .Lrp_done
+    lsr     x6, x5, #1                      /* half */
+    lsl     x7, x4, #2                      /* head stride in bytes */
+    lsl     x8, x6, #2                      /* half in bytes */
+.Lrp_head:
+    add     x9, x0, x8                      /* second half of this head */
+    mov     x10, #0
+.Lrp_i:
+    ldr     s0, [x0, x10, lsl #2]
+    ldr     s1, [x9, x10, lsl #2]
+    ldr     s2, [x1, x10, lsl #2]
+    ldr     s3, [x2, x10, lsl #2]
+    fmul    s2, s0, s2                      /* a*c */
+    fmul    s3, s1, s3                      /* b*s */
+    fsub    s2, s2, s3
+    str     s2, [x0, x10, lsl #2]
+    ldr     s3, [x2, x10, lsl #2]           /* sin[i] */
+    fmul    s3, s0, s3                      /* a*s */
+    ldr     s2, [x1, x10, lsl #2]
+    fmul    s2, s1, s2                      /* b*c */
+    fadd    s2, s3, s2
+    str     s2, [x9, x10, lsl #2]
+    add     x10, x10, #1
+    cmp     x10, x6
+    b.ne    .Lrp_i
+    add     x0, x0, x7
+    subs    x3, x3, #1
+    b.ne    .Lrp_head
+.Lrp_done:
+    ret
+
+/* ---------------------------------------------------------------------------
+ * Row L2 normalization (Gated DeltaNet q/k), optional per-channel weight.
+ * l2norm_rows(x0=x, x1=w (or 0), x2=out, x3=nrows, x4=d, s0=eps)
+ *   sum = fma(x[i], x[i], sum) from +0.0f; nrm = max(sqrt(sum), eps)
+ *   inv = fl(1.0f / nrm)
+ *   out[i] = fl(fl(x[i] * inv) * (w ? w[i] : 1.0f))
+ * Clobbers x5-x10, s1-s4, NZCV.
+ * ------------------------------------------------------------------------- */
+l2norm_rows:
+    cbz     x3, .Lln_done
+    lsl     x5, x4, #2
+.Lln_row:
+    mov     x6, x0
+    mov     x7, x4
+    fmov    s1, wzr
+.Lln_sum:
+    ldr     s2, [x6], #4
+    fmadd   s1, s2, s2, s1
+    subs    x7, x7, #1
+    b.ne    .Lln_sum
+    fsqrt   s2, s1
+    fmax    s2, s2, s0
+    movz    w8, #0x3f80, lsl #16
+    fmov    s3, w8
+    fdiv    s3, s3, s2
+    mov     x6, x0
+    mov     x7, x1
+    mov     x8, x2
+    mov     x9, x4
+.Lln_out:
+    ldr     s1, [x6], #4
+    fmul    s1, s1, s3
+    cbz     x7, 1f
+    ldr     s4, [x7], #4
+    fmul    s1, s1, s4
+1:
+    str     s1, [x8], #4
+    subs    x9, x9, #1
+    b.ne    .Lln_out
+    add     x0, x0, x5
+    add     x2, x2, x5
+    subs    x3, x3, #1
+    b.ne    .Lln_row
+.Lln_done:
+    ret
+
+    .ifdef DARWIN
+    .const
+    .else
+    .section .rodata
+    .endif
     .align 4
 gdn_inv_sqrt128:
     .word   0x3db504f3            /* fl(1/sqrt(128)) */
