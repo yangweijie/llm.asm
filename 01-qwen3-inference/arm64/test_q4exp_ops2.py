@@ -230,7 +230,7 @@ def check_hc(lib, rng, D=64, hc=4):
     lib.lib.t_hcc(res.ctypes.data, mo.ctypes.data, inj.ctypes.data, D, hc)
     want_c = orig.copy()
     for c in range(hc):
-        alpha = f32(2.0) * sig_ref(float(f32(-inj[c] * f32(0.25))))
+        alpha = f32(2.0) * sig_ref(float(inj[c]))
         for i in range(D):
             want_c[c, i] = fma32(alpha, mo[i], orig[c, i])
     eq32(res, want_c, "hc_combine")

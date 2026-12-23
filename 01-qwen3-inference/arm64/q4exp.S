@@ -1582,14 +1582,10 @@ hc_combine:
     movz    w10, #0x4000, lsl #16         /* 2.0f */
     fmov    s0, w10
     cbz     x21, .Lhc_saxpy
-    ldr     s0, [x21]
-    movz    w11, #0x3e80, lsl #16         /* 0.25f */
-    fmov    s2, w11
-    fmul    s0, s0, s2                   /* inj/4 */
-    fneg    s0, s0                       /* -inj/4 */
+    ldr     s0, [x21]                    /* inj (already /hc in hc_mix) */
     stp     x19, x20, [sp, #48]
     stp     x21, x22, [sp, #64]
-    bl      q4exp_sigmoid                /* sigmoid(-inj/4) */
+    bl      q4exp_sigmoid                /* sigmoid(inj) */
     ldp     x21, x22, [sp, #64]
     ldp     x19, x20, [sp, #48]
     movz    w10, #0x4000, lsl #16         /* 2.0f */

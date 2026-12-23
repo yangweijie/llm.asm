@@ -23,14 +23,112 @@ extern unsigned long q4_tensor_dtype(unsigned long role, unsigned long layer) __
 extern unsigned long q4_row_bytes(unsigned long dtype, unsigned long K) __asm__("q4_row_bytes");
 extern void q4_dequant_row(unsigned long dtype, const void*, float*, unsigned long) __asm__("q4_dequant_row");
 extern void q4_proj_q8(const void*, const void*, float*, unsigned long, unsigned long, unsigned long, float*) __asm__("q4_proj_q8");
-extern void quantize_x_q8_0(const float*, void*, unsigned long) __asm__("quantize_x_q8_0");
+extern void quantize_x_q8_0(const float*, unsigned long, void*) __asm__("quantize_x_q8_0");
+extern void q4_forward(unsigned long tok, unsigned long pos, float *logits) __asm__("q4_forward");
+void t_forward(unsigned long tok, unsigned long pos, float *logits){ q4_forward(tok, pos, logits); }
 int t_init(const void*a,const void*b,const void*c){return q4_init(a,b,c);}
 const void*t_tensor(unsigned long r,unsigned long l){return q4_tensor(r,l);}
 unsigned long t_dtype(unsigned long r,unsigned long l){return q4_tensor_dtype(r,l);}
 unsigned long t_rowb(unsigned long d,unsigned long K){return q4_row_bytes(d,K);}
 void t_deq(unsigned long d,const void*w,float*o,unsigned long K){q4_dequant_row(d,w,o,K);}
 void t_proj(const void*W,const void*x,float*o,unsigned long rows,unsigned long K,unsigned long d,float*t){q4_proj_q8(W,x,o,rows,K,d,t);}
-void t_quant(const float*x,void*o,unsigned long K){quantize_x_q8_0(x,o,K);}
+void t_quant(const float*x,void*o,unsigned long K){quantize_x_q8_0(x,K,o);}
+extern int q4_stop_layer __asm__("q4_stop_layer");
+extern int q4_stop_stage __asm__("q4_stop_stage");
+extern int q4_stop_stagelayer __asm__("q4_stop_stagelayer");
+extern float q4_res[] __asm__("q4_res");
+extern float q4_eps __asm__("q4_eps");
+extern float q4_emb[] __asm__("q4_emb");
+extern float q4_embq[] __asm__("q4_embq");
+extern float q4_xn[] __asm__("q4_xn");
+extern float q4_li[] __asm__("q4_li");
+extern float q4_lo[] __asm__("q4_lo");
+extern float q4_gate[] __asm__("q4_gate");
+extern float q4_logits[] __asm__("q4_logits");
+extern unsigned q4_sel[] __asm__("q4_sel");
+extern float q4_w[] __asm__("q4_w");
+extern float q4_gt[] __asm__("q4_gt");
+extern float q4_up[] __asm__("q4_up");
+extern float q4_gu[] __asm__("q4_gu");
+extern float q4_down[] __asm__("q4_down");
+extern float q4_sh[] __asm__("q4_sh");
+extern float q4_guq[] __asm__("q4_guq");
+extern float q4_emb[] __asm__("q4_emb");
+extern float q4_key[] __asm__("q4_key");
+extern float q4_val[] __asm__("q4_val");
+extern float q4_gated[] __asm__("q4_gated");
+extern float q4_ple_out[] __asm__("q4_ple_out");
+extern float q4_qry[] __asm__("q4_qry");
+extern float q4_nrm[] __asm__("q4_nrm");
+extern float q4_ple_conv[] __asm__("q4_ple_conv");
+extern unsigned long q4_ple_rows[] __asm__("q4_ple_rows");
+extern float q4_gdn_g[] __asm__("q4_gdn_g");
+extern float q4_gdn_beta[] __asm__("q4_gdn_beta");
+extern float q4_ba[] __asm__("q4_ba");
+extern float q4_co[] __asm__("q4_co");
+extern float q4_qkvz[] __asm__("q4_qkvz");
+extern float q4_qn[] __asm__("q4_qn");
+extern float q4_kn[] __asm__("q4_kn");
+extern float q4_conv_seq[] __asm__("q4_conv_seq");
+extern float q4_x[] __asm__("q4_x");
+extern float q4_xq[] __asm__("q4_xq");
+extern float q4_o[] __asm__("q4_o");
+extern float q4_inj[] __asm__("q4_inj");
+extern unsigned q4_sel[] __asm__("q4_sel");
+extern float q4_w[] __asm__("q4_w");
+void t_set_stop(int v){ q4_stop_layer = v; q4_stop_stage = 0; q4_stop_stagelayer = 0; }
+void t_set_stage(int v){ q4_stop_stage = v; q4_stop_layer = 0; q4_stop_stagelayer = 0; }
+void t_set_stagelayer(int v){ q4_stop_stagelayer = v; }
+int t_stage(void){ return q4_stop_stage; }
+const float* t_res(void){ return q4_res; }
+float t_eps(void){ return q4_eps; }
+const float* t_xn(void){ return q4_xn; }
+const float* t_li(void){ return q4_li; }
+const float* t_lo(void){ return q4_lo; }
+const float* t_gate(void){ return q4_gate; }
+const float* t_logits(void){ return q4_logits; }
+const float* t_gt(void){ return q4_gt; }
+const float* t_up(void){ return q4_up; }
+const float* t_gu(void){ return q4_gu; }
+const float* t_down(void){ return q4_down; }
+const float* t_sh(void){ return q4_sh; }
+const float* t_guq(void){ return q4_guq; }
+const float* t_embq(void){ return q4_embq; }
+const float* t_val(void){ return q4_val; }
+extern float q4_qg[] __asm__("q4_qg");
+extern float q4_k[] __asm__("q4_k");
+extern float q4_v[] __asm__("q4_v");
+extern float q4_iq[] __asm__("q4_iq");
+extern float q4_R[] __asm__("q4_R");
+extern float q4_attn_o[] __asm__("q4_attn_o");
+const float* t_qg(void){ return q4_qg; }
+const float* t_k(void){ return q4_k; }
+const float* t_v(void){ return q4_v; }
+const float* t_iq(void){ return q4_iq; }
+const float* t_R(void){ return q4_R; }
+const float* t_attn_o(void){ return q4_attn_o; }
+const float* t_qry(void){ return q4_qry; }
+const float* t_key(void){ return q4_key; }
+const float* t_gated(void){ return q4_gated; }
+const float* t_ple_out(void){ return q4_ple_out; }
+const float* t_nrm(void){ return q4_nrm; }
+const float* t_emb(void){ return q4_emb; }
+const float* t_ple_conv(void){ return q4_ple_conv; }
+const unsigned long* t_ple_rows(void){ return q4_ple_rows; }
+const float* t_gg(void){ return q4_gdn_g; }
+const float* t_gb(void){ return q4_gdn_beta; }
+const float* t_ba(void){ return q4_ba; }
+const float* t_co(void){ return q4_co; }
+const float* t_qkvz(void){ return q4_qkvz; }
+const float* t_qn(void){ return q4_qn; }
+const float* t_kn(void){ return q4_kn; }
+const float* t_conv(void){ return q4_conv_seq; }
+const float* t_x(void){ return q4_x; }
+const float* t_xq(void){ return q4_xq; }
+const float* t_o(void){ return q4_o; }
+const float* t_inj(void){ return q4_inj; }
+const unsigned* t_sel(void){ return q4_sel; }
+const float* t_w(void){ return q4_w; }
 """
 
 
@@ -61,6 +159,13 @@ class Lib:
         self.lib.t_deq.argtypes = [ctypes.c_uint64, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint64]
         self.lib.t_proj.argtypes = [ctypes.c_void_p] * 2 + [ctypes.c_void_p] + [ctypes.c_uint64] * 3 + [ctypes.c_void_p]
         self.lib.t_quant.argtypes = [ctypes.c_void_p] * 2 + [ctypes.c_uint64]
+        self.lib.t_forward.argtypes = [ctypes.c_uint64, ctypes.c_uint64, ctypes.c_void_p]
+        self.lib.t_eps.restype = ctypes.c_float
+        self.lib.t_set_stop.argtypes = [ctypes.c_int]
+        self.lib.t_set_stage.argtypes = [ctypes.c_int]
+        self.lib.t_set_stagelayer.argtypes = [ctypes.c_int]
+        for name in ("t_res", "t_qry", "t_nrm", "t_ple_conv", "t_embq", "t_guq", "t_emb", "t_key", "t_val", "t_gated", "t_ple_out", "t_ple_rows", "t_logits", "t_gt", "t_up", "t_gu", "t_down", "t_sh", "t_xq", "t_gg", "t_gb", "t_ba", "t_co", "t_qkvz", "t_qn", "t_kn", "t_conv", "t_emb", "t_xn", "t_li", "t_lo", "t_gate", "t_x", "t_o", "t_inj", "t_sel", "t_w", "t_qg", "t_k", "t_v", "t_iq", "t_R", "t_attn_o"):
+            getattr(self.lib, name).restype = ctypes.c_void_p
 
 
 def mmap_file(path):
@@ -90,7 +195,7 @@ def main():
             role, layer, dtype, ndims = struct.unpack_from("<IIII", idx, 512 + i * 64)
             dims = struct.unpack_from("<4Q", idx, 512 + i * 64 + 16)
             file_id, _, off = struct.unpack_from("<IIQ", idx, 512 + i * 64 + 48)
-            want = (f1_addr if file_id else f0_addr) + off
+            want = (f1_addr + 192 if file_id else f0_addr + 11006560) + off
             L = -1 if layer == 0xFFFFFFFF else layer
             got = lib.lib.t_tensor(role, L)
             gd = lib.lib.t_dtype(role, L)
@@ -119,8 +224,10 @@ def main():
             got = np.zeros(K, np.float32)
             lib.lib.t_deq(dtype, W, got.ctypes.data, K)
             raw = (f1 if struct.unpack_from("<I", idx, 512 + i * 64 + 48)[0] else f0)[
-                struct.unpack_from("<Q", idx, 512 + i * 64 + 56)[0]:
-                struct.unpack_from("<Q", idx, 512 + i * 64 + 56)[0] + (K // qq.BLOCK_VALS[dtype]) * qq.BLOCK_BYTES[dtype]]
+                (192 if struct.unpack_from("<I", idx, 512 + i * 64 + 48)[0] else 11006560)
+                + struct.unpack_from("<Q", idx, 512 + i * 64 + 56)[0]:
+                (192 if struct.unpack_from("<I", idx, 512 + i * 64 + 48)[0] else 11006560)
+                + struct.unpack_from("<Q", idx, 512 + i * 64 + 56)[0] + (K // qq.BLOCK_VALS[dtype]) * qq.BLOCK_BYTES[dtype]]
             want = qq.dequant_row(raw, dtype, K).astype(np.float32)
             assert np.array_equal(got.view(np.uint32), want.view(np.uint32)), (
                 f"dequant dtype={dtype} role={role} layer={layer}: "
@@ -170,6 +277,15 @@ def main():
                 f"q4_proj_q8 role={role} dtype={dtype}: {out[:4]} vs {want[:4]}")
             print(f"PASS q4_proj_q8 role={role} dtype={dtype} rows={rows} K={K}: bit-exact")
         print("PASS q4exp_model loader + dispatcher + projection")
+
+        # full 40-layer CPU forward parity vs scripts/qwen4_ref.py (token 9707)
+        logits = np.zeros(248320, np.float32)
+        lib.lib.t_forward(9707, 0, logits.ctypes.data)
+        top = np.argsort(logits)[-2:]
+        assert int(top[1]) == 10417, f"top1 mismatch: {top}"
+        gap = float(logits[top[1]] - logits[top[0]])
+        assert abs(gap - 1.7268) < 1e-3, f"top1-top2 gap mismatch: {gap}"
+        print(f"PASS q4_forward 40-layer parity: top1=10417 gap={gap:.6f}")
 
 
 if __name__ == "__main__":
