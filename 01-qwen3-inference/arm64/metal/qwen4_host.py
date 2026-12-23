@@ -827,7 +827,7 @@ class Qwen4Metal:
                                   b["gt8"][0], b["up8"][0], b["gt8"][1], b["up8"][1],
                                   b["sel"][0], b["sel"][1]],
                  [c_uint(512), c_uint(2048), c_uint(dt12), c_uint(dt13), c_uint(8), c_uint(512)],
-                 [2 * 8 * 2 * 512, 1, 1],
+                 [2 * 2 * 8 * 2 * 512, 1, 1],
                  offsets=[off12, off13, 0, 0, 0, 0, 0, 0, 0, 0])
         g.encode("q4_silu_mul2", [b["gt8"][0], b["up8"][0], b["gu8"][0],
                                   b["gt8"][1], b["up8"][1], b["gu8"][1]],

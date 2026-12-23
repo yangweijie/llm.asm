@@ -1689,23 +1689,43 @@ kernel void q4_moe_gu8_2(device const uchar *Wg [[buffer(0)]], device const ucha
                          constant uint &rows [[buffer(10)]], constant uint &K [[buffer(11)]],
                          constant uint &dtype_g [[buffer(12)]], constant uint &dtype_u [[buffer(13)]],
                          constant uint &topk [[buffer(14)]], constant uint &rows_per_idx [[buffer(15)]],
-                         uint idx [[thread_position_in_grid]]) {
+                         uint gid [[thread_position_in_grid]]) {
+    // Two threads per row (K split on 256-element blocks, pair sum via
+    // simd_shuffle_xor(1)) for the hot IQ1_S expert projections.
+    uint idx = gid >> 1u;
+    uint part = gid & 1u;
     uint per = 2u * rows;
     uint span = per * topk;
-    uint t = idx / span;
-    if (t >= 2u) return;
-    uint rem = idx - t * span;
-    uint k = rem / per;
-    uint rem2 = rem - k * per;
-    uint is_up = (rem2 >= rows) ? 1u : 0u;
-    uint r = is_up ? (rem2 - rows) : rem2;
-    device const float *x = (t == 0u) ? x0 : x1;
-    device const uint *sel = (t == 0u) ? sel0 : sel1;
-    device const uchar *W = is_up ? Wu : Wg;
-    uint dtype = is_up ? dtype_u : dtype_g;
-    float acc = q4_row_dot(W + (sel[k] * rows_per_idx + r) * q4_row_bytes(dtype, K), x, K, dtype);
-    if (t == 0u) { if (is_up) up0[k * rows + r] = acc; else gt0[k * rows + r] = acc; }
-    else { if (is_up) up1[k * rows + r] = acc; else gt1[k * rows + r] = acc; }
+    bool valid = idx < 2u * span;
+    uint t = 0u, k = 0u, is_up = 0u, r = 0u;
+    device const float *x = x0;
+    device const uint *sel = sel0;
+    device const uchar *W = Wg;
+    uint dtype = dtype_g;
+    float acc = 0.0f;
+    if (valid) {
+        t = idx / span;
+        uint rem = idx - t * span;
+        k = rem / per;
+        uint rem2 = rem - k * per;
+        is_up = (rem2 >= rows) ? 1u : 0u;
+        r = is_up ? (rem2 - rows) : rem2;
+        x = (t == 0u) ? x0 : x1;
+        sel = (t == 0u) ? sel0 : sel1;
+        W = is_up ? Wu : Wg;
+        dtype = is_up ? dtype_u : dtype_g;
+        device const uchar *w = W + (sel[k] * rows_per_idx + r) * q4_row_bytes(dtype, K);
+        uint nb = K / 256u;
+        uint hn = nb >> 1u;
+        uint b0 = part * hn;
+        for (uint b = b0; b < b0 + hn; ++b)
+            acc += q4_dot_block(w + b * q4_row_bytes(dtype, 256u), x, dtype, b * 256u);
+    }
+    acc += simd_shuffle_xor(acc, ushort(1));
+    if (part == 0u && valid) {
+        if (t == 0u) { if (is_up) up0[k * rows + r] = acc; else gt0[k * rows + r] = acc; }
+        else { if (is_up) up1[k * rows + r] = acc; else gt1[k * rows + r] = acc; }
+    }
 }
 
 kernel void q4_moe_down8(device const uchar *W [[buffer(0)]], device const float *gu [[buffer(1)]],
