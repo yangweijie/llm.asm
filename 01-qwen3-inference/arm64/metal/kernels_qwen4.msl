@@ -1832,10 +1832,40 @@ kernel void q4_gemv2wr_2(device const uchar *Wg [[buffer(0)]], device const ucha
 static inline float q4_dot_block_sg(device const uchar *b, device const float *x,
                                     uint dtype, uint j0, uint lane) {
     float part = 0.0f;
-    if (dtype == 8u) {  // Q8_0: block of 32 -> one value per lane
+    if (dtype == 0u) {  // F32: block of 256 -> 8 values per lane
+        device const float *wf = reinterpret_cast<device const float *>(b) + lane * 8u;
+        device const float *xp = x + j0 + lane * 8u;
+        for (uint k = 0; k < 8u; ++k) part = fma(wf[k], xp[k], part);
+    } else if (dtype == 8u) {  // Q8_0: block of 32 -> one value per lane
         float d = q4_f16(q4_u16(b));
         float w = float(int((signed char)b[2u + lane])) * d;
         part = w * x[j0 + lane];
+    } else if (dtype == 19u) {  // IQ1_S: block of 256 -> 32 lanes x (8 values)
+        float d = q4_f16(q4_u16(b));
+        uint ib = lane >> 2u, il = lane & 3u;
+        uint qh = q4_u16(b + 34u + 2u * ib);
+        float dl = d * (2.0f * float((qh >> 12) & 7u) + 1.0f);
+        float delta = ((qh & 0x8000u) != 0u) ? -0.125f : 0.125f;
+        uint idx = uint(b[2u + 4u * ib + il]) | (((qh >> (3u * il)) & 7u) << 8);
+        uint lo = q4_u32_c(iq1s_grid + idx * 8u);
+        uint hi = q4_u32_c(iq1s_grid + idx * 8u + 4u);
+        device const float *xp = x + j0 + 32u * ib + 8u * il;
+        float g0 = float(int((signed char)(lo & 255u)));
+        float g1 = float(int((signed char)((lo >> 8) & 255u)));
+        float g2 = float(int((signed char)((lo >> 16) & 255u)));
+        float g3 = float(int((signed char)((lo >> 24) & 255u)));
+        float g4 = float(int((signed char)(hi & 255u)));
+        float g5 = float(int((signed char)((hi >> 8) & 255u)));
+        float g6 = float(int((signed char)((hi >> 16) & 255u)));
+        float g7 = float(int((signed char)((hi >> 24) & 255u)));
+        part = fma(dl * (g0 + delta), xp[0], part);
+        part = fma(dl * (g1 + delta), xp[1], part);
+        part = fma(dl * (g2 + delta), xp[2], part);
+        part = fma(dl * (g3 + delta), xp[3], part);
+        part = fma(dl * (g4 + delta), xp[4], part);
+        part = fma(dl * (g5 + delta), xp[5], part);
+        part = fma(dl * (g6 + delta), xp[6], part);
+        part = fma(dl * (g7 + delta), xp[7], part);
     } else if (dtype == 12u || dtype == 13u) {  // Q4_K / Q5_K: block of 256 -> 8 values per lane
         float d = q4_f16(q4_u16(b));
         float dmin = q4_f16(q4_u16(b + 2));
@@ -1885,7 +1915,28 @@ kernel void q4_gemv_sg(device const uchar *W [[buffer(0)]], device const float *
     if (lane == 0u) out[r] = total;
 }
 
-// Two-token warp-per-row variant for Q8_0 (small-row projections).
+// Two-token warp-per-row variant (small-row projections).
+static inline float2 q4_dot_block_sg2(device const uchar *b, device const float *x0,
+                                      device const float *x1, uint dtype, uint j0, uint lane) {
+    float2 part = float2(0.0f, 0.0f);
+    if (dtype == 0u) {
+        device const float *wf = reinterpret_cast<device const float *>(b) + lane * 8u;
+        device const float *p0 = x0 + j0 + lane * 8u;
+        device const float *p1 = x1 + j0 + lane * 8u;
+        for (uint k = 0; k < 8u; ++k) {
+            float v = wf[k];
+            part.x = fma(v, p0[k], part.x);
+            part.y = fma(v, p1[k], part.y);
+        }
+    } else if (dtype == 8u) {
+        float d = q4_f16(q4_u16(b));
+        float w = float(int((signed char)b[2u + lane])) * d;
+        part.x = w * x0[j0 + lane];
+        part.y = w * x1[j0 + lane];
+    }
+    return part;
+}
+
 kernel void q4_gemv2_sg(device const uchar *W [[buffer(0)]],
                         device const float *x0 [[buffer(1)]], device const float *x1 [[buffer(2)]],
                         device float *out0 [[buffer(3)]], device float *out1 [[buffer(4)]],
@@ -1896,17 +1947,15 @@ kernel void q4_gemv2_sg(device const uchar *W [[buffer(0)]],
     if (r >= rows) return;
     uint rb = q4_row_bytes(dtype, K);
     device const uchar *w = W + (row_offset + r) * rb;
-    uint nb = K / 32u;
-    float p0 = 0.0f, p1 = 0.0f;
+    uint bsz = (dtype == 8u || dtype == 20u) ? 32u : 256u;
+    uint nb = K / bsz;
+    float2 part = float2(0.0f, 0.0f);
     for (uint b = 0; b < nb; ++b) {
-        device const uchar *blk = w + b * 34u;
-        float d = q4_f16(q4_u16(blk));
-        float wv = float(int((signed char)blk[2u + lane])) * d;
-        uint idx = b * 32u + lane;
-        p0 = fma(wv, x0[idx], p0);
-        p1 = fma(wv, x1[idx], p1);
+        float2 d = q4_dot_block_sg2(w + b * q4_row_bytes(dtype, bsz), x0, x1, dtype, b * bsz, lane);
+        part.x += d.x;
+        part.y += d.y;
     }
-    float t0 = simd_sum(p0);
-    float t1 = simd_sum(p1);
+    float t0 = simd_sum(part.x);
+    float t1 = simd_sum(part.y);
     if (lane == 0u) { out0[r] = t0; out1[r] = t1; }
 }
