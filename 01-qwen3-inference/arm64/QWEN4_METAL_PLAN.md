@@ -118,12 +118,18 @@
 
 - **M8.0 调研/工具**：`qwen4_ref.py` 可跑（需下载 UD-IQ1_S 21 GB 或缩小版）、
   解析 GGUF 张量表、写 `qwen4_pack.py` 出 idx。验收：idx 覆盖 911+1 个张量、大小匹配。
+  **状态：完成** —— `q4idx` 覆盖 882 个张量（含 PLE 表），`test_q4exp_model.py` 逐张量校验地址。
 - **M8.1 CPU 参考引擎（arm64）**：新架构前向 + 新量化内核；与 `qwen4_ref.py` 逐 token
   对比（前向/逐层 dump 对齐）。验收：短 prompt 16/16 token 一致。
+  **状态：完成** —— 40 层 res ≤4.6e-5、logits ≤2.7e-5，贪心 6 token 与参考一致。
 - **M8.2 Metal 内核与调度**：MSL 内核 + 一 token 一 command buffer；与 CPU 逐 token 一致。
+  **状态：完成** —— 4316 dispatch/token 单 command buffer，70 token 与 CPU 逐 token 一致。
 - **M8.3 流式内存**：mmap 模式跑通 35B-A3B UD-IQ1_S（16 GiB）→ 测 tok/s；
   记录 page cache 命中率与缺页开销。
+  **状态：完成** —— 两片 GGUF 以 4 GiB 块零拷贝映射，热态约 3.0 tok/s（334 ms/token）。
 - **M8.4 收尾**：prefill（先逐 token，再考虑批量）、采样、`TEXT=1`、文档、CI 测试。
+  **状态：进行中** —— 逐 token prefill、采样（temperature/top-k/top-p）、TEXT 模式、
+  `reset()` 与本文档已完成；批量 prefill 与 CI 脚本待做。
 
 ## 5. 工作量与风险
 - 规模：参考 00-engine 的实现（`qwen4_model.asm` 6176 行 + 20 多个 `*_kernel.inc`），
@@ -145,3 +151,38 @@
 - `00-engine/kernels/gfx1032/cpu_moe.asm` — CPU 专家路径（mmap 读取 IQ4_XS/Q4_K）
 - `scripts/export_gguf_qwen3.py` — 我们已有的 GGUF 解析器（Python 侧可复用）
 - `01-qwen3-inference/arm64/metal/` — 现有 Metal 后端（pso 表、host.S、kernels.msl）
+
+## 7. 运行方式（2026-12-23 现状）
+
+模型放在 `models/qwen4-35b-a3b/UD-IQ1_S/`（两片 GGUF + `qwen4.q4idx`，未入库）。
+
+| 目的 | 命令 |
+| --- | --- |
+| CPU 参考（40 层 parity + 贪心 6 token） | `python3 test_q4exp_model.py` |
+| CPU 长窗口贪心（跨 64 位置） | `Q4_GREEDY_IDS="<ids>" python3 test_q4exp_model.py` |
+| Metal 单 command buffer parity | `python3 metal/test_qwen4_host.py` |
+| Metal 多 token 基准 | `python3 metal/bench_qwen4.py 70` |
+| TEXT 模式（贪心） | `python3 metal/qwen4_host.py --prompt ".Q" --n 16` |
+| TEXT 模式（采样） | `python3 metal/qwen4_host.py --prompt "..." --temp 0.8 --top-k 40 --top-p 0.95 --seed 7` |
+| 分词/采样单测 | `python3 metal/test_qwen4_text.py` |
+| 内核单测 | `python3 metal/test_qwen4_kernels.py`（15 例）、`python3 metal/test_qwen4_ops.py`（23 例） |
+| 稀疏路径三方对齐（top_k=16） | `QSA_TOPK=16 python3 scripts/qwen4_ref.py <main.gguf> <ple.gguf> 9707 26` 对照 `Q4_ASFLAGS="-defsym,Q4_TOPK_CELLS=16" Q4_GREEDY_IDS="<ids>" python3 test_q4exp_model.py` 与 `QSA_TOPK=16 python3 metal/bench_qwen4.py 26` |
+| MTP 草稿头对齐（numpy ref / Metal 分进程） | `python3 metal/test_qwen4_mtp.py --ref /tmp/q4mtp_ref.npy` 然后 `python3 metal/test_qwen4_mtp.py` |
+| MTP 投机解码正确性 + 提速 | `python3 metal/test_qwen4_spec.py 32`（对比普通贪心，输出接受率与 ms/tok） |
+
+MTP 投机解码（`Qwen4Metal.generate_mtp()`，贪心，与 `generate()` 逐 token 一致）：`meta` 测 70 token 接受 34/36，单 token forward ~145 ms → 投机 ~124 ms/tok（约 1.34×）。
+
+性能（M4，35B-A3B UD-IQ1_S，热态）：Metal 约 2.9–3.0 tok/s（未含 M9 优化），优化后单 token forward ~145 ms（约 6.9 tok/s）（334–344 ms/token，4316 dispatch/token，
+全部编码进一个 `MTLCommandBuffer`；2052 token 跨 pos≥2048 稀疏边界实测通过，约 0.68 s/token）；
+arm64 CPU 参考约 0.14 tok/s（7.4 s/token），只用于正确性对照。
+
+长上下文：QSA 的 k/v cache、indexer 历史（`ikr_hist`/`ip`）与工作区按 `Q4_CTX = 4096` 分配。
+`q4exp_model.S` 的 `Q4_CTX/Q4_NB/Q4_TOPK_CELLS` 与 `metal/qwen4_host.py` 的 `CTX/NB/TOPK_CELLS`
+必须一致；`q4_forward` 对 `pos >= Q4_CTX` 返回 -1，`Qwen4Metal.forward` 抛 `ValueError`。
+dense 路径覆盖 `pos < top_k (2048)`，之后切到稀疏路径（indexer 选块 + 尾部补足）。
+
+把 `QSA_TOPK`（Metal）或 `-Wa,-defsym,Q4_TOPK_CELLS=N`（CPU，经 `Q4_ASFLAGS` 传给测试）
+调小，可在 pos≈20 就进入稀疏路径，用于端到端验证稀疏分支。
+
+`Qwen4Metal.reset()` 清零 GDN/SSM、k/v cache、indexer 历史与 PLE conv 状态，
+使同一进程可以重新从 pos 0 开始（`test_qwen4_host.py` 用它验证 `generate()`）。

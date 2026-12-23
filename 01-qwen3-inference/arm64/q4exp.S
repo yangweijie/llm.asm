@@ -1788,7 +1788,10 @@ topk_blocks:
     add     x11, x11, #1
     cmp     x11, x1
     b.ne    .Ltk_scan
-    str     w10, [x3, x5, lsl #2]
+    cmp     x10, #0
+    b.ge    2f
+    mov     x10, #0                     /* every block already used: never emit -1 */
+2:  str     w10, [x3, x5, lsl #2]
     mov     w12, #1
     strb    w12, [x4, x10]
     add     x5, x5, #1

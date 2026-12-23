@@ -24,8 +24,8 @@ extern unsigned long q4_row_bytes(unsigned long dtype, unsigned long K) __asm__(
 extern void q4_dequant_row(unsigned long dtype, const void*, float*, unsigned long) __asm__("q4_dequant_row");
 extern void q4_proj_q8(const void*, const void*, float*, unsigned long, unsigned long, unsigned long, float*) __asm__("q4_proj_q8");
 extern void quantize_x_q8_0(const float*, unsigned long, void*) __asm__("quantize_x_q8_0");
-extern void q4_forward(unsigned long tok, unsigned long pos, float *logits) __asm__("q4_forward");
-void t_forward(unsigned long tok, unsigned long pos, float *logits){ q4_forward(tok, pos, logits); }
+extern int q4_forward(unsigned long tok, unsigned long pos, float *logits) __asm__("q4_forward");
+int t_forward(unsigned long tok, unsigned long pos, float *logits){ return q4_forward(tok, pos, logits); }
 int t_init(const void*a,const void*b,const void*c){return q4_init(a,b,c);}
 const void*t_tensor(unsigned long r,unsigned long l){return q4_tensor(r,l);}
 unsigned long t_dtype(unsigned long r,unsigned long l){return q4_tensor_dtype(r,l);}
@@ -162,11 +162,15 @@ const float* t_w(void){ return q4_w; }
 
 class Lib:
     def __init__(self, tmp):
+        # Q4_ASFLAGS lets a run rebuild with different .set values, e.g.
+        # "-defsym,Q4_TOPK_CELLS=16" to exercise the sparse QSA path early.
+        asflags = ["-Wa,-defsym,DARWIN=1"] + [
+            "-Wa," + f for f in os.environ.get("Q4_ASFLAGS", "").split()]
         for src, obj in (("q4exp_model.S", "model.o"), ("q4exp.S", "q4exp.o"),
                          ("../../shared/arm64/math.S", "math.o"),
                          ("../../shared/arm64/matmul.S", "matmul.o"),
                          ("attention.S", "attention.o")):
-            subprocess.run(["clang", "-arch", "arm64", "-Wa,-defsym,DARWIN=1",
+            subprocess.run(["clang", "-arch", "arm64", *asflags,
                             "-x", "assembler", "-c", os.path.join(HERE, src),
                             "-o", str(tmp / obj)], check=True)
         shim = tmp / "shim.c"
@@ -321,14 +325,19 @@ def main():
         greedy_dir.mkdir()
         lib2 = Lib(greedy_dir)
         assert lib2.lib.t_init(idx_addr, f0_addr, f1_addr) == 0
-        ref_ids = [10417, 313, 198, 220, 2940, 25]
+        ref_ids = [int(x) for x in os.environ.get(
+            "Q4_GREEDY_IDS", "10417 313 198 220 2940 25").split()]
         tok, ids = 9707, []
         for pos in range(len(ref_ids)):
-            lib2.lib.t_forward(tok, pos, logits.ctypes.data)
+            assert lib2.lib.t_forward(tok, pos, logits.ctypes.data) == 0, f"pos {pos} rejected"
             tok = int(np.argmax(logits))
             ids.append(tok)
         assert ids == ref_ids, f"greedy ids {ids} != qwen4_ref.py {ref_ids}"
-        print(f"PASS q4_forward greedy decode: {' '.join(map(str, ids))}")
+        print(f"PASS q4_forward greedy decode ({len(ids)} tokens): {' '.join(map(str, ids))}")
+
+        # workspace bound: pos >= Q4_CTX is refused instead of overrunning the caches
+        assert lib2.lib.t_forward(9707, 4096, logits.ctypes.data) == -1, "pos bound not enforced"
+        print("PASS q4_forward rejects pos >= Q4_CTX")
 
 
 if __name__ == "__main__":

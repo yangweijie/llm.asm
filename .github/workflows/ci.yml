@@ -97,6 +97,41 @@ jobs:
       - name: Check the sampling module
         run: python3 01-qwen3-inference/arm64/test_sample.py
 
+  # Qwen4-35B-A3B (qwen4exp): the model is 21 GB, so CI only covers what needs
+  # no weights -- the arm64 CPU forward assembles (both context settings) and the
+  # Metal kernels run against synthetic tensors in test_qwen4_ops.py.
+  macos-qwen4:
+    name: Qwen4 kernels (Apple Silicon, model-free)
+    runs-on: macos-14
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - name: Check the arm64 host and Xcode Command Line Tools
+        run: |
+          test "$(uname -m)" = arm64
+          xcrun --find clang
+      - name: Set up Python with NumPy and regex
+        run: |
+          python3 -m venv "$RUNNER_TEMP/qwen4"
+          "$RUNNER_TEMP/qwen4/bin/python3" -m pip install --quiet numpy regex
+          echo "$RUNNER_TEMP/qwen4/bin" >> "$GITHUB_PATH"
+      - name: Assemble the CPU forward (default and small top_k)
+        run: |
+          phase=01-qwen3-inference/arm64
+          for extra in "" "-Wa,-defsym,Q4_TOPK_CELLS=16"; do
+            xcrun clang -arch arm64 -Wa,-defsym,DARWIN=1 $extra -x assembler -c \
+              "$phase/q4exp_model.S" -o "$RUNNER_TEMP/q4exp_model.o"
+          done
+      - name: Probe for a Metal device
+        run: |
+          make -C 01-qwen3-inference/arm64/metal build/metal-hello
+          if ! 01-qwen3-inference/arm64/metal/build/metal-hello >/dev/null; then
+            echo "::error::no Metal device on this runner: metal-hello failed"
+            exit 1
+          fi
+      - name: Check the Qwen4 MSL kernels against NumPy
+        run: python3 01-qwen3-inference/arm64/metal/test_qwen4_ops.py
+
   arm64-kernels:
     name: ARMv8-A math and Q8_0 (Cortex-A72, QEMU)
     runs-on: ubuntu-latest

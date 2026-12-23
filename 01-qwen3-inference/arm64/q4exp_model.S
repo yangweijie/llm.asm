@@ -18,6 +18,24 @@
  */
     .text
 
+/* Long-context workspace sizing. The GGUF advertises 1048576 positions, but
+ * the QSA key/value caches here are allocated for Q4_CTX positions; q4_forward
+ * rejects pos >= Q4_CTX (returns -1) rather than overrunning them.
+ *   dense path  : pos <  top_k (2048) -> cells[0..pos]
+ *   sparse path : pos >= top_k        -> top_k selected + <4 tail cells
+ * Q4_NB = Q4_CTX/4 packed indexer blocks (one block = 4 positions).
+ * Q4_TOPK_CELLS may be overridden at assembly time (-Wa,-defsym,Q4_TOPK_CELLS=16)
+ * to exercise the sparse path at a small position. */
+    .set    Q4_CTX, 4096
+    .set    Q4_NB,  Q4_CTX/4
+    .ifndef Q4_TOPK_CELLS
+    .set    Q4_TOPK_CELLS, 2048
+    .endif
+    .set    Q4_NTOP, Q4_TOPK_CELLS/4
+    .if     Q4_TOPK_CELLS > 2048
+    .error  "Q4_TOPK_CELLS must be <= 2048 (q4_cells / q4_scores hold 2051)"
+    .endif
+
     .macro adrl reg, sym
     .ifdef DARWIN
     adrp    \reg, \sym@PAGE
@@ -179,7 +197,7 @@ q4_init:
     b.lo    .Lqi_next
     cmp     w9, #80
     b.hs    .Lqi_next
-    cmp     w10, #40
+    cmp     w10, #41
     b.hs    .Lqi_next
     sub     w9, w9, #10
     mov     x17, #70
@@ -214,7 +232,7 @@ q4_init:
 q4_tensor:
     cmp     x1, #0
     b.lt    .Lqt_global
-    cmp     x1, #40
+    cmp     x1, #41
     b.hs    .Lqt_null
     cmp     x0, #10
     b.lo    .Lqt_null
@@ -241,7 +259,7 @@ q4_tensor:
 q4_tensor_dtype:
     cmp     x1, #0
     b.lt    .Lqd_global
-    cmp     x1, #40
+    cmp     x1, #41
     b.hs    .Lqd_null
     cmp     x0, #10
     b.lo    .Lqd_null
@@ -1349,7 +1367,8 @@ q4_qsa:
     bl      rope_partial
     /* cache layer base; qsa_attn indexes cells[t]*2048 from the base,
      * so the per-pos offset must only be added for the writes below */
-    mov     x9, #131072                /* 64 * 2 * 256 * 4 */
+    mov     x9, #Q4_CTX
+    lsl     x9, x9, #11                /* Q4_CTX * 2 * 256 * 4 */
     mul     x10, x23, x9
     adrl    x24, q4_kcache
     add     x24, x24, x10              /* kcache layer base */
@@ -1409,7 +1428,8 @@ q4_qsa:
     mov     x5, #2048
     bl      q4_proj_role
     /* store R into ikr_hist[layer][pos] */
-    mov     x9, #8192                   /* 64 * 128 * 4 */
+    mov     x9, #Q4_CTX
+    lsl     x9, x9, #9                  /* Q4_CTX * 128 * 4 */
     mul     x10, x23, x9
     lsl     x11, x22, #9                /* pos * 128 * 4 */
     add     x10, x10, x11
@@ -1467,7 +1487,8 @@ q4_qsa:
     mov     x4, #128
     mov     x5, #64
     bl      rope_partial
-    mov     x9, #131072                 /* 64 * 512 * 4 */
+    mov     x9, #Q4_CTX
+    lsl     x9, x9, #9                  /* Q4_NB * 512 * 4 */
     mul     x10, x23, x9
     sub     x11, x27, #1
     lsl     x11, x11, #11               /* * 2048 */
@@ -1482,7 +1503,7 @@ q4_qsa:
     str     x24, [sp, #104]             /* kcache_layer */
     str     x25, [sp, #112]             /* vcache_layer */
     str     x27, [sp, #120]             /* nv */
-    cmp     x27, #512
+    cmp     x27, #Q4_NTOP
     b.hi    .Lqsa_sparse
     adrl    x11, q4_cells
     mov     x9, #0
@@ -1494,7 +1515,8 @@ q4_qsa:
     add     x28, x22, #1                /* cell_len */
     b       .Lqsa_attn
 .Lqsa_sparse:
-    mov     x9, #131072
+    mov     x9, #Q4_CTX
+    lsl     x9, x9, #9                  /* Q4_NB * 512 * 4 */
     mul     x10, x23, x9
     adrl    x11, q4_ip
     add     x0, x11, x10
@@ -1504,9 +1526,17 @@ q4_qsa:
     mov     x4, #4
     mov     x5, #128
     bl      indexer_scores
+    /* clear the used[] flags for this nv blocks; topk_blocks marks the blocks
+     * it picks, and stale flags would make every pick fall through to -1 */
+    adrl    x4, q4_used
+    mov     x9, #0
+1:  strb    wzr, [x4, x9]
+    add     x9, x9, #1
+    cmp     x9, x27
+    b.ne    1b
     adrl    x0, q4_scores
     mov     x1, x27
-    mov     x2, #512
+    mov     x2, #Q4_NTOP
     adrl    x3, q4_top
     adrl    x4, q4_used
     bl      topk_blocks
@@ -1525,11 +1555,11 @@ q4_qsa:
     cmp     x13, #4
     b.ne    .Lqsa_ej
     add     x10, x10, #1
-    cmp     x10, #512
+    cmp     x10, #Q4_NTOP
     b.ne    .Lqsa_expand
     ldr     x27, [sp, #120]             /* nv */
     lsl     x12, x27, #2                /* 4*nv */
-    mov     x13, #2048                  /* cell index */
+    mov     x13, #Q4_TOPK_CELLS         /* cell index */
 .Lqsa_tail:
     cmp     x12, x22
     b.gt    1f
@@ -1788,6 +1818,8 @@ q4_forward:
     mov     x19, x0                      /* tok */
     mov     x20, x1                      /* pos */
     mov     x21, x2                      /* logits_out */
+    cmp     x20, #Q4_CTX                 /* workspace bound (see Q4_CTX) */
+    b.hs    .Lfw_oob
     /* token history: q4_toks[0] = tok, [1], [2] = previous */
     adrl    x22, q4_toks
     ldr     x23, [x22, #0]
@@ -1955,6 +1987,8 @@ q4_forward:
     mov     x5, #2048
     bl      q4_proj_role
 .Lfw_ret:
+    mov     x0, #0                       /* 0 = ok */
+.Lfw_out:
     ldp     x29, x30, [sp, #80]
     ldp     x27, x28, [sp, #64]
     ldp     x25, x26, [sp, #48]
@@ -1963,6 +1997,9 @@ q4_forward:
     ldp     x19, x20, [sp, #0]
     add     sp, sp, #128
     ret
+.Lfw_oob:
+    mov     x0, #-1                      /* pos >= Q4_CTX */
+    b       .Lfw_out
 
     .bss
     .align 4
@@ -1977,11 +2014,11 @@ q4_g_dtype:
 q4_g_K:
     .space 8*4
 q4_t_layer:
-    .space 40*70*8
+    .space 41*70*8
 q4_t_dtype:
-    .space 40*70*4
+    .space 41*70*4
 q4_t_K:
-    .space 40*70*4
+    .space 41*70*4
     .align 4
 q4_rec_mask: .quad 0
 q4_ple_off: .space 16*8
@@ -2041,14 +2078,14 @@ q4_iq:      .space 512*4
 q4_R:       .space 128*4
 q4_pk:      .space 128*4
 q4_attn_o:  .space 4096*4
-q4_ip:      .space 10*64*512*4
-q4_ikr_hist:.space 10*64*128*4
-q4_scores:  .space 64*4
-q4_top:     .space 512*4
-q4_used:    .space 64
-q4_cells:   .space 2051*4
-q4_kcache:  .space 10*64*2*256*4
-q4_vcache:  .space 10*64*2*256*4
+q4_ip:      .space 10*Q4_NB*512*4        /* [layer][block][4 slots * 128] */
+q4_ikr_hist:.space 10*Q4_CTX*128*4
+q4_scores:  .space 2051*4                /* indexer scores (nv) / attn scratch (cell_len) */
+q4_top:     .space Q4_NTOP*4
+q4_used:    .space Q4_NB
+q4_cells:   .space 2051*4                /* dense <= 2048, sparse = top_k + tail(<4) */
+q4_kcache:  .space 10*Q4_CTX*2*256*4
+q4_vcache:  .space 10*Q4_CTX*2*256*4
 /* PLE */
 q4_emb:     .space 2048*4
 q4_embq:    .space 2048 + 256

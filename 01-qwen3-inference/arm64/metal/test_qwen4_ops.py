@@ -172,7 +172,7 @@ def main():
     lg = rng.normal(0, 3, E).astype(np.float32)
     sel = np.zeros(topk, np.uint32); ww3 = np.zeros(topk, np.float32)
     bsel = gpu.buffer(sel); bw3 = gpu.buffer(ww3)
-    gpu.run("q4_moe_route", [gpu.buffer(lg), bsel, bw3], [u(E), u(topk)], [1, 1, 1], [1, 1, 1])
+    gpu.run("q4_moe_route", [gpu.buffer(lg), bsel, bw3], [u(E), u(topk)], [1, 1, 1], [256, 1, 1])
     sel[:] = np.frombuffer(gpu.read(bsel, sel.nbytes), np.uint32)
     ww3[:] = np.frombuffer(gpu.read(bw3, ww3.nbytes), np.float32)
     p = np.exp(lg - lg.max()).astype(np.float64); p /= p.sum()
@@ -203,16 +203,16 @@ def main():
             [u(cl), u(qh_nh), u(qh_nkv), u(qh_hd), fl(scale)], [qh_nh, 1, 1], [1, 1, 1])
     check("q4_qsa_attn", np.frombuffer(gpu.read(bqo, qh_nh * qh_hd * 4), np.float32).reshape(qh_nh, qh_hd), want_a)
 
-    # indexer_scores
+    # indexer_scores: P is [block][head][key] -- one vector per head per block
     nv, ih, ikr = 17, 4, 32
-    P = rng.normal(0, 0.5, (nv, ikr)).astype(np.float32)
+    P = rng.normal(0, 0.5, (nv, ih, ikr)).astype(np.float32)
     iq = rng.normal(0, 0.5, (ih, ikr)).astype(np.float32)
     bsc = np.zeros(nv, np.float32)
     bbsc = gpu.buffer(bsc)
     gpu.run("q4_indexer_scores", [gpu.buffer(P), gpu.buffer(iq), bbsc],
             [u(nv), u(ih), u(ikr)], [nv, 1, 1], [1, 1, 1])
     bsc[:] = np.frombuffer(gpu.read(bbsc, bsc.nbytes), np.float32)
-    want_is = np.array([sum(np.maximum(np.dot(P[b], iq[h]), 0.0)
+    want_is = np.array([sum(np.maximum(np.dot(P[b, h], iq[h]), 0.0)
                             for h in range(ih)) for b in range(nv)], np.float32)
     check("q4_indexer_scores", bsc, want_is)
 
@@ -230,6 +230,29 @@ def main():
     assert np.array_equal(sel, want_sel), f"topk_blocks {sel} vs {want_sel}"
     assert used.sum() == ntop
     print("PASS q4_topk_blocks: exact")
+
+    # expand_cells (sparse): topk cells from selected blocks + tail [4*nv, pos]
+    topk, pos = 20, 70
+    cells = np.full(2051, 0x7FFFFFFF, np.uint32)
+    bcells = gpu.buffer(cells)
+    gpu.run("q4_expand_cells", [bsel2, bcells], [u(pos), u(nv), u(topk)],
+            [2051, 1, 1], [1, 1, 1])
+    cells[:] = np.frombuffer(gpu.read(bcells, cells.nbytes), np.uint32)
+    want_c = np.full(2051, 0x7FFFFFFF, np.uint32)
+    want_c[:topk] = 4 * np.repeat(sel, 4)[:topk] + np.arange(topk) % 4
+    tail = np.arange(4 * nv, pos + 1, dtype=np.uint32)
+    want_c[topk:topk + tail.size] = tail
+    assert np.array_equal(cells, want_c), f"expand_cells {cells[:topk + 4]} vs {want_c[:topk + 4]}"
+    print("PASS q4_expand_cells: exact")
+
+    # every block already marked used: the pick must fall back to 0, never -1
+    bused2 = gpu.buffer(np.ones(nv, np.uint8))
+    bsel3 = gpu.buffer(np.zeros(ntop, np.uint32))
+    gpu.run("q4_topk_blocks", [gpu.buffer(bsc), bsel3, bused2], [u(nv), u(ntop)],
+            [1, 1, 1], [1, 1, 1])
+    got = np.frombuffer(gpu.read(bsel3, 4 * ntop), np.uint32)
+    assert np.array_equal(got, np.zeros(ntop, np.uint32)), f"exhausted topk {got}"
+    print("PASS q4_topk_blocks exhausted: no -1 index")
     print("PASS all qwen4 Metal norm/activation/hc/ple/gdn/moe/qsa/indexer ops")
 
 

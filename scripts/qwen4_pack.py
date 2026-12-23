@@ -11,7 +11,8 @@ Usage:
 
 The PLE shard (…-00002-of-0000N.gguf) and the output path (q4idx next to the
 main shard) are derived by default. The MTP block (blk.40) and its nextn.*
-tensors are skipped.
+tensors are included with layer=40 and roles 70..75 (enabled by
+qwen4exp.nextn_predict_layers); the first 882 entries are unchanged.
 
 Index layout (little-endian):
   header 512 bytes
@@ -44,7 +45,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from export_gguf_qwen3 import GGUFReader, ExportError  # noqa: E402
 
 MAGIC = b"Q4IX"
-VERSION = 1
+VERSION = 2
 HEADER_BYTES = 512
 ENTRY_BYTES = 64
 GLOBAL = 0xFFFFFFFF
@@ -95,6 +96,17 @@ LAYER_ROLES = {
     "ple_norm_query.weight": 64,
     "ple_norm_conv.weight": 65,
 }
+# MTP / nextn draft head (blk.40.nextn.*, layer=40). Roles 70..75 fit in the
+# existing q4_t_layer 70-slot stride of q4exp_model.S.
+NEXTN_ROLES = {
+    "nextn.enorm.weight": 70,
+    "nextn.hnorm.weight": 71,
+    "nextn.eh_proj.weight": 72,
+    "nextn.hc_head_norm.weight": 73,
+    "nextn.hc_head_down.weight": 74,
+    "nextn.hc_head_up.weight": 75,
+}
+MTP_LAYER_ROLES = {**LAYER_ROLES, **NEXTN_ROLES}
 PLE_TENSOR = "per_layer_token_embd.weight"
 DTYPE_NAMES = {0: "F32", 1: "F16", 8: "Q8_0", 12: "Q4_K", 13: "Q5_K", 14: "Q6_K",
                16: "IQ2_XXS", 17: "IQ2_XS", 19: "IQ1_S", 20: "IQ4_NL", 23: "IQ4_XS",
@@ -124,7 +136,7 @@ def tensor_nbytes(info):
     return n // vals * blk
 
 
-def map_tensors(main, ple, n_layers):
+def map_tensors(main, ple, n_layers, mtp_layers=1):
     entries = []
     skipped = []
     for file_id, gg in ((0, main), (1, ple)):
@@ -140,14 +152,21 @@ def map_tensors(main, ple, n_layers):
             if parts[0] == "blk":
                 layer = int(parts[1])
                 suffix = ".".join(parts[2:])
-                if layer >= n_layers:
-                    skipped.append(name)        # MTP block
+                if layer < n_layers:
+                    roles = LAYER_ROLES
+                elif mtp_layers and layer == n_layers:
+                    roles = MTP_LAYER_ROLES  # MTP draft block + nextn.* head
+                else:
+                    skipped.append(name)
                     continue
-                if suffix not in LAYER_ROLES:
+                if suffix not in roles:
                     raise ExportError(f"unknown layer tensor {name!r}")
-                entries.append((LAYER_ROLES[suffix], layer, info, 0))
+                entries.append((roles[suffix], layer, info, 0))
             elif name.startswith("nextn."):
-                skipped.append(name)
+                if name not in NEXTN_ROLES or not mtp_layers:
+                    skipped.append(name)
+                else:
+                    entries.append((NEXTN_ROLES[name], n_layers, info, 0))
             else:
                 if name not in GLOBAL_ROLES:
                     raise ExportError(f"unknown global tensor {name!r}")
@@ -162,7 +181,8 @@ def pack(main_path, ple_path, out_path):
         if meta(main, "general.architecture", str) != a:
             raise ExportError(f"expected architecture {a!r}")
         total_layers = meta(main, f"{a}.block_count", int)
-        n_layers = total_layers - meta(main, f"{a}.nextn_predict_layers", int)
+        mtp_layers = meta(main, f"{a}.nextn_predict_layers", int)
+        n_layers = total_layers - mtp_layers
         recurrent = meta(main, f"{a}.attention.recurrent_layers", list)
         if len(recurrent) != total_layers:
             raise ExportError("recurrent_layers length mismatch")
@@ -202,7 +222,7 @@ def pack(main_path, ple_path, out_path):
             meta(main, f"{a}.ple.eos_token_id", int),
             0,                                                 # pad
         ]
-        entries, skipped = map_tensors(main, ple, n_layers)
+        entries, skipped = map_tensors(main, ple, n_layers, mtp_layers)
         eps = meta(main, f"{a}.attention.layer_norm_rms_epsilon", float)
         theta = meta(main, f"{a}.rope.freq_base", float)
 
