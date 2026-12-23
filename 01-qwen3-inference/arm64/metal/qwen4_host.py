@@ -320,8 +320,8 @@ class Qwen4Metal:
     def _gemv(self, role, layer, xbuf, outbuf, rows, K, row_offset=0):
         dtype = self._t(role, layer)[0]
         Wbuf, off = self._wbuf(role, layer)
-        if dtype in (0, 8) and K % 256 == 0:
-            # F32 / Q8_0 projections have small row counts: one 32-lane
+        if dtype in (0, 8, 30) and K % 256 == 0:
+            # F32 / Q8_0 / BF16 projections have small row counts: one 32-lane
             # simdgroup per row gives coalesced loads and a large speedup.
             self.gpu.encode("q4_gemv_sg", [Wbuf, xbuf, outbuf],
                             [c_uint(rows), c_uint(K), c_uint(dtype), c_uint(row_offset)],
@@ -497,12 +497,8 @@ class Qwen4Metal:
                  offsets=[0, coff, 0])
         g.encode("q4_copy", [b["v"], b["vcache"]], [c_uint(512)], [512, 1, 1],
                  offsets=[0, coff, 0])
-        W50, off50 = self._wbuf(50, l)
-        W51, off51 = self._wbuf(51, l)
-        g.encode("q4_gemv2wr", [W50, W51, b["x"], b["iq"], b["R"]],
-                 [c_uint(512), c_uint(128), c_uint(2048),
-                  c_uint(self._t(50, l)[0]), c_uint(self._t(51, l)[0])],
-                 [640, 1, 1], offsets=[off50, off51, 0, 0, 0])
+        self._gemv(50, l, b["x"], b["iq"], 512, 2048)
+        self._gemv(51, l, b["x"], b["R"], 128, 2048)
         W52, off52 = self._wbuf(52, l)
         g.encode("q4_rmsnorm_shared_w", [b["iq"], W52, b["iq"]],
                  [c_uint(128), c_float(self.EPS)], [4, 1, 1], offsets=[0, off52, 0], threads=(32, 1, 1))
@@ -592,7 +588,7 @@ class Qwen4Metal:
             self.gpu.encode("q4_gemv2_sg4", [Wbuf, x0, x1, o0, o1],
                             [c_uint(rows), c_uint(K), c_uint(dtype), c_uint(row_offset)],
                             [(rows + 3) // 4, 1, 1], threads=(32, 1, 1), offsets=[off, 0, 0, 0, 0])
-        elif dtype == 0 and K % 256 == 0:
+        elif dtype in (0, 30) and K % 256 == 0:
             self.gpu.encode("q4_gemv2_sg", [Wbuf, x0, x1, o0, o1],
                             [c_uint(rows), c_uint(K), c_uint(dtype), c_uint(row_offset)],
                             [rows, 1, 1], threads=(32, 1, 1), offsets=[off, 0, 0, 0, 0])
@@ -761,13 +757,8 @@ class Qwen4Metal:
                  [c_uint(512)], [512, 1, 1], offsets=[0, coff0, 0, coff1])
         g.encode("q4_copy2", [b["v"][0], self.b["vcache"], b["v"][1], self.b["vcache"]],
                  [c_uint(512)], [512, 1, 1], offsets=[0, coff0, 0, coff1])
-        W50, off50 = self._wbuf(50, l)
-        W51, off51 = self._wbuf(51, l)
-        g.encode("q4_gemv2wr_2", [W50, W51, x0, x1,
-                                  b["iq"][0], b["R"][0], b["iq"][1], b["R"][1]],
-                 [c_uint(512), c_uint(128), c_uint(2048),
-                  c_uint(self._t(50, l)[0]), c_uint(self._t(51, l)[0])],
-                 [640, 1, 1], offsets=[off50, off51, 0, 0, 0, 0, 0, 0])
+        self._gemv2(50, l, x0, x1, b["iq"][0], b["iq"][1], 512, 2048)
+        self._gemv2(51, l, x0, x1, b["R"][0], b["R"][1], 128, 2048)
         W52, off52 = self._wbuf(52, l)
         g.encode("q4_rmsnorm_shared_w2", [b["iq"][0], b["iq"][1], W52, b["iq"][0], b["iq"][1]],
                  [c_uint(128), c_float(self.EPS)], [4, 1, 1], offsets=[0, 0, off52, 0, 0], threads=(32, 1, 1))

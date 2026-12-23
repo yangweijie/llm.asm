@@ -1955,6 +1955,11 @@ static inline float q4_dot_block_sg(device const uchar *b, device const float *x
             if (dtype == 13u) q |= ((uint(b[qh_ofs + k0 + k]) >> j) & 1u) << 4;
             part = fma(scale * float(q) - mn, xp[k], part);
         }
+    } else if (dtype == 30u) {  // BF16: block of 256 -> 8 values per lane
+        device const uchar *wp = b + lane * 16u;
+        device const float *xp = x + j0 + lane * 8u;
+        for (uint k = 0; k < 8u; ++k)
+            part = fma(q4_bf16(q4_u16(wp + 2u * k)), xp[k], part);
     }
     return part;
 }
@@ -1995,6 +2000,15 @@ static inline float2 q4_dot_block_sg2(device const uchar *b, device const float 
         float w = float(int((signed char)b[2u + lane])) * d;
         part.x = w * x0[j0 + lane];
         part.y = w * x1[j0 + lane];
+    } else if (dtype == 30u) {  // BF16: block of 256 -> 8 values per lane
+        device const uchar *wp = b + lane * 16u;
+        device const float *p0 = x0 + j0 + lane * 8u;
+        device const float *p1 = x1 + j0 + lane * 8u;
+        for (uint k = 0; k < 8u; ++k) {
+            float v = q4_bf16(q4_u16(wp + 2u * k));
+            part.x = fma(v, p0[k], part.x);
+            part.y = fma(v, p1[k], part.y);
+        }
     }
     return part;
 }
