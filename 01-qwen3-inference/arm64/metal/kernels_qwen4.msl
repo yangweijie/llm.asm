@@ -870,11 +870,32 @@ static inline float2 q4_dot_block2(device const uchar *b, device const float *x,
                 float mn = dmin * float(m[j]);
                 uint c = j >> 1;
                 uint shift = (j & 1u) << 2;
-                for (uint k = 0; k < 32u; ++k) {
-                    uint q = (uint(b[qs_ofs + 32u * c + k]) >> shift) & 15u;
-                    if (dtype == 13u) q |= ((uint(b[qh_ofs + k]) >> j) & 1u) << 4;
-                    acc = fma(scale * float(q) - mn, x[j0 + 32u * j + k], acc);
-                    acc1 = fma(scale * float(q) - mn, x1[j0 + 32u * j + k], acc1);
+                device const uchar *qp = b + qs_ofs + 32u * c;
+                for (uint k = 0; k < 32u; k += 4u) {
+                    uint w = q4_u32(qp + k);
+                    device const float *xp0 = x + j0 + 32u * j + k;
+                    device const float *xp1 = x1 + j0 + 32u * j + k;
+                    float a0 = xp0[0], a1 = xp0[1], a2 = xp0[2], a3 = xp0[3];
+                    float b0 = xp1[0], b1 = xp1[1], b2 = xp1[2], b3 = xp1[3];
+                    uint q0 = ((w >> shift) & 15u);
+                    uint q1 = (((w >> 8) >> shift) & 15u);
+                    uint q2 = (((w >> 16) >> shift) & 15u);
+                    uint q3 = (((w >> 24) >> shift) & 15u);
+                    if (dtype == 13u) {
+                        uint qh4 = q4_u32(b + qh_ofs + k);
+                        q0 |= (((qh4 >> 0) >> j) & 1u) << 4;
+                        q1 |= (((qh4 >> 8) >> j) & 1u) << 4;
+                        q2 |= (((qh4 >> 16) >> j) & 1u) << 4;
+                        q3 |= (((qh4 >> 24) >> j) & 1u) << 4;
+                    }
+                    acc = fma(scale * float(q0) - mn, a0, acc);
+                    acc1 = fma(scale * float(q0) - mn, b0, acc1);
+                    acc = fma(scale * float(q1) - mn, a1, acc);
+                    acc1 = fma(scale * float(q1) - mn, b1, acc1);
+                    acc = fma(scale * float(q2) - mn, a2, acc);
+                    acc1 = fma(scale * float(q2) - mn, b2, acc1);
+                    acc = fma(scale * float(q3) - mn, a3, acc);
+                    acc1 = fma(scale * float(q3) - mn, b3, acc1);
                 }
             }
             break;
