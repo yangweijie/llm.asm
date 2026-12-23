@@ -191,11 +191,12 @@ prefill（`metal_prefill`）同一结构但全部走 batch 内核：layer 0
 | Q4_K + Q4e（层 Q4_K，Q4 embed/lm_head） | 345 MB | ~335.2 MB | **~125–130 tok/s**（7.7–8.0 ms/tok） | ~0.52–0.57 s | ~1.47–1.50 s |
 | CPU arm64 参考（Q8_0） | — | — | ~56 tok/s（55.7） | — | — |
 
-### Qwen3-1.7B（28 层，dim 2048，hidden 6144，vocab 151936，Q4_K 层 + Q4 embed/lm_head，978 MB）
+### 更大模型（Q4_K 层 + Q4 embed/lm_head）
 
-| 模型 | decode n=64 | prefill 128 | 说明 |
-|---|---|---|---|
-| Qwen3-1.7B Q4_K+Q4e | **~49 tok/s**（20.5 ms/tok） | ~1.58 s | token 与 CPU Q4 构建一致（1/32-token prompt）；权重 ~977 MB，@63 GB/s 下限 15.5 ms → 76% |
+| 模型 | 层 / dim / hidden | 文件 | decode n=64 | prefill 128 | 说明 |
+|---|---|---|---|---|---|
+| Qwen3-1.7B Q4_K+Q4e | 28 / 2048 / 6144 | 978 MB | **~49 tok/s**（20.5 ms/tok） | ~1.58 s | token 与 CPU Q4 构建一致（1/32-token prompt）；权重 ~977 MB，@63 GB/s 下限 15.5 ms → 76% |
+| Qwen3-4B Q4_K+Q4e | 36 / 2560 / 9728 | 2.27 GB | **~20 tok/s**（49.5 ms/tok） | ~4.59 s | token 与 CPU 一致（1/32-token prompt），logits 逐位一致（607744 B）；@63 GB/s 下限 36.1 ms → 73%；text 输出 `The capital of France is **Paris**.` |
 
 **测量口径**：机器 GPU 时钟抖动大（同一 dispatch 在 1.5 ms 的 cb 里 52 µs、
 7.8 ms 的 cb 里 71–76 µs，持续负载再降一档），所以端到端数字是「安静机、
