@@ -1,0 +1,246 @@
+#include <metal_stdlib>
+using namespace metal;
+
+// Qwen4-35B-A3B (qwen4exp) Metal kernels.
+// Preserve IEEE operation order to match scripts/qwen4_ref.py and q4exp.S.
+#pragma clang fp reassociate(off)
+#pragma clang fp contract(off)
+
+static inline float q4_f16(uint u) {
+    return float(as_type<half>(ushort(u & 0xFFFFu)));
+}
+static inline float q4_bf16(uint u) {
+    return as_type<float>(uint((u & 0xFFFFu) << 16));
+}
+static inline uint q4_u16(device const uchar *p) {
+    return uint(p[0]) | (uint(p[1]) << 8);
+}
+static inline uint q4_u32(device const uchar *p) {
+    return uint(p[0]) | (uint(p[1]) << 8) | (uint(p[2]) << 16) | (uint(p[3]) << 24);
+}
+static inline uint q4_row_bytes(uint dtype, uint K) {
+    switch (dtype) {
+        case 0:  return K * 4u;
+        case 1:  case 30: return K * 2u;
+        case 8:  return (K / 32u) * 34u;
+        case 12: return (K / 256u) * 144u;
+        case 13: return (K / 256u) * 176u;
+        case 14: return (K / 256u) * 210u;
+        case 16: return (K / 256u) * 66u;
+        case 17: return (K / 256u) * 74u;
+        case 19: return (K / 256u) * 50u;
+        case 20: return (K / 32u) * 18u;
+        case 23: return (K / 256u) * 136u;
+        case 29: return (K / 256u) * 56u;
+        default: return 0u;
+    }
+}
+
+// Accumulate dot(dequant(W_row), x) for a single row of any GGML block type.
+static inline float q4_dot_block(device const uchar *b, device const float *x, uint dtype, uint j0) {
+    float acc = 0.0f;
+    switch (dtype) {
+        case 8: {  // Q8_0: d f16 + 32 int8
+            float d = q4_f16(q4_u16(b));
+            for (uint j = 0; j < 32u; ++j) {
+                float w = float(int((signed char)b[2u + j])) * d;
+                acc = fma(w, x[j0 + j], acc);
+            }
+            break;
+        }
+        case 20: {  // IQ4_NL: d f16 + 16 bytes (low nibbles then high nibbles)
+            float d = q4_f16(q4_u16(b));
+            for (uint j = 0; j < 16u; ++j) {
+                uint q = b[2u + j];
+                float wl = float(int((signed char)kvalues_iq4nl[q & 15u])) * d;
+                float wh = float(int((signed char)kvalues_iq4nl[q >> 4])) * d;
+                acc = fma(wl, x[j0 + j], acc);
+                acc = fma(wh, x[j0 + 16u + j], acc);
+            }
+            break;
+        }
+        case 12: case 13: {  // Q4_K / Q5_K: 144 / 176 B per 256 values
+            float d = q4_f16(q4_u16(b));
+            float dmin = q4_f16(q4_u16(b + 2));
+            uint sc[12];
+            for (uint i = 0; i < 12u; ++i) sc[i] = uint(b[4u + i]);
+            uint s[8], m[8];
+            for (uint j = 0; j < 4u; ++j) {
+                s[j] = sc[j] & 63u;
+                s[j + 4u] = (sc[8u + j] & 15u) | ((sc[j] >> 6) << 4);
+                m[j] = sc[4u + j] & 63u;
+                m[j + 4u] = (sc[8u + j] >> 4) | ((sc[4u + j] >> 6) << 4);
+            }
+            uint qh_ofs = (dtype == 13u) ? 16u : 0u;
+            uint qs_ofs = (dtype == 13u) ? 48u : 16u;
+            for (uint j = 0; j < 8u; ++j) {  // sub-block j: 32 values
+                float scale = d * float(s[j]);
+                float mn = dmin * float(m[j]);
+                uint c = j >> 1;
+                uint shift = (j & 1u) << 2;
+                for (uint k = 0; k < 32u; ++k) {
+                    uint q = (uint(b[qs_ofs + 32u * c + k]) >> shift) & 15u;
+                    if (dtype == 13u) q |= ((uint(b[qh_ofs + k]) >> j) & 1u) << 4;
+                    acc = fma(scale * float(q) - mn, x[j0 + 32u * j + k], acc);
+                }
+            }
+            break;
+        }
+        case 16: {  // IQ2_XXS: d f16 + 8*(a0,a1) u32 (8 sub-blocks of 32)
+            float d = q4_f16(q4_u16(b));
+            for (uint ib = 0; ib < 8u; ++ib) {
+                uint a0 = q4_u32(b + 2u + 8u * ib);
+                uint a1 = q4_u32(b + 6u + 8u * ib);
+                float db = d * (0.5f + float(a1 >> 28)) * 0.25f;
+                for (uint il = 0; il < 4u; ++il) {
+                    uint idx = (a0 >> (8u * il)) & 255u;
+                    uint sb = uint(ksigns_iq2xs[(a1 >> (7u * il)) & 127u]);
+                    for (uint j = 0; j < 8u; ++j) {
+                        float s = ((sb & uint(kmask_iq2xs[j])) != 0u) ? -1.0f : 1.0f;
+                        float w = db * float(iq2xxs_grid[idx * 8u + j]) * s;
+                        acc = fma(w, x[j0 + 32u * ib + 8u * il + j], acc);
+                    }
+                }
+            }
+            break;
+        }
+        case 17: {  // IQ2_XS: d f16 + 32 u16 + 8 u8 scales
+            float d = q4_f16(q4_u16(b));
+            for (uint ib = 0; ib < 8u; ++ib) {
+                uint sc = uint(b[66u + ib]);
+                for (uint il = 0; il < 4u; ++il) {
+                    float db = d * (0.5f + float(il < 2u ? (sc & 15u) : (sc >> 4))) * 0.25f;
+                    uint q = q4_u16(b + 2u + 8u * ib + 2u * il);
+                    uint idx = q & 511u;
+                    uint sb = uint(ksigns_iq2xs[(q >> 9) & 127u]);
+                    for (uint j = 0; j < 8u; ++j) {
+                        float s = ((sb & uint(kmask_iq2xs[j])) != 0u) ? -1.0f : 1.0f;
+                        float w = db * float(iq2xs_grid[idx * 8u + j]) * s;
+                        acc = fma(w, x[j0 + 32u * ib + 8u * il + j], acc);
+                    }
+                }
+            }
+            break;
+        }
+        case 19: {  // IQ1_S: d f16 + qs[32] + qh[8] u16
+            float d = q4_f16(q4_u16(b));
+            for (uint ib = 0; ib < 8u; ++ib) {
+                uint qh = q4_u16(b + 34u + 2u * ib);
+                float dl = d * (2.0f * float((qh >> 12) & 7u) + 1.0f);
+                float delta = ((qh & 0x8000u) != 0u) ? -0.125f : 0.125f;
+                for (uint il = 0; il < 4u; ++il) {
+                    uint idx = uint(b[2u + 4u * ib + il]) | (((qh >> (3u * il)) & 7u) << 8);
+                    for (uint j = 0; j < 8u; ++j) {
+                        float g = float(int((signed char)iq1s_grid[idx * 8u + j]));
+                        float w = dl * (g + delta);
+                        acc = fma(w, x[j0 + 32u * ib + 8u * il + j], acc);
+                    }
+                }
+            }
+            break;
+        }
+        case 29: {  // IQ1_M: qs[32] + qh[8] u16 + scales[4] u16
+            uint sc[4];
+            for (uint i = 0; i < 4u; ++i) sc[i] = q4_u16(b + 48u + 2u * i);
+            uint bits = (sc[0] >> 12) | ((sc[1] >> 8) & 0x00F0u) | ((sc[2] >> 4) & 0x0F00u) | (sc[3] & 0xF000u);
+            float d = q4_f16(bits);
+            for (uint ib = 0; ib < 8u; ++ib) {
+                uint pair = ib / 2u, hb = ib % 2u;
+                float dl1 = d * (2.0f * float((sc[pair] >> (6u * hb)) & 7u) + 1.0f);
+                float dl2 = d * (2.0f * float((sc[pair] >> (6u * hb + 3u)) & 7u) + 1.0f);
+                uint qh0 = uint(b[32u + 2u * ib]);
+                uint qh1 = uint(b[33u + 2u * ib]);
+                float deltas[4] = {
+                    ((qh0 & 0x08u) != 0u) ? -0.125f : 0.125f,
+                    ((qh0 & 0x80u) != 0u) ? -0.125f : 0.125f,
+                    ((qh1 & 0x08u) != 0u) ? -0.125f : 0.125f,
+                    ((qh1 & 0x80u) != 0u) ? -0.125f : 0.125f,
+                };
+                uint highs[4] = {
+                    (qh0 << 8) & 0x700u, (qh0 << 4) & 0x700u,
+                    (qh1 << 8) & 0x700u, (qh1 << 4) & 0x700u,
+                };
+                float dls[4] = {dl1, dl1, dl2, dl2};
+                for (uint il = 0; il < 4u; ++il) {
+                    uint idx = uint(b[4u * ib + il]) | highs[il];
+                    for (uint j = 0; j < 8u; ++j) {
+                        float g = float(int((signed char)iq1s_grid[idx * 8u + j]));
+                        float w = dls[il] * (g + deltas[il]);
+                        acc = fma(w, x[j0 + 32u * ib + 8u * il + j], acc);
+                    }
+                }
+            }
+            break;
+        }
+        case 14: {  // Q6_K: ql[128] + qh[64] + sc[16] i8 + d f16
+            float d = q4_f16(q4_u16(b + 208));
+            for (uint n = 0; n < 2u; ++n) {
+                for (uint p = 0; p < 4u; ++p) {
+                    for (uint k = 0; k < 32u; ++k) {
+                        uint l_ofs = 64u * n + ((p == 0u || p == 2u) ? 0u : 32u) + k;
+                        uint h_ofs = 32u * n + k;
+                        uint l = uint(b[l_ofs]);
+                        uint q = (p < 2u ? (l & 15u) : (l >> 4)) | (((uint(b[128u + h_ofs]) >> (2u * p)) & 3u) << 4);
+                        uint v = 128u * n + 32u * p + k;
+                        float scale = d * float(int((signed char)b[192u + (v >> 4)]));
+                        acc = fma(scale * (float(q) - 32.0f), x[j0 + v], acc);
+                    }
+                }
+            }
+            break;
+        }
+        case 23: {  // IQ4_XS: d f16 + sh u16 + sl[4] + qs[128]
+            float d = q4_f16(q4_u16(b));
+            uint sh = q4_u16(b + 2);
+            for (uint ib = 0; ib < 8u; ++ib) {
+                uint sl = uint(b[4u + ib / 2u]);
+                uint ls = ((sl >> (4u * (ib % 2u))) & 15u) | (((sh >> (2u * ib)) & 3u) << 4);
+                float scale = d * float(int(ls) - 32);
+                for (uint j = 0; j < 16u; ++j) {
+                    uint q = b[8u + 16u * ib + j];
+                    float wl = float(int((signed char)kvalues_iq4nl[q & 15u]));
+                    float wh = float(int((signed char)kvalues_iq4nl[q >> 4]));
+                    acc = fma(scale * wl, x[j0 + 32u * ib + j], acc);
+                    acc = fma(scale * wh, x[j0 + 32u * ib + 16u + j], acc);
+                }
+            }
+            break;
+        }
+        default: break;
+    }
+    return acc;
+}
+
+/* q4_gemv(W, x, out, rows, K, dtype, row_offset):
+ * out[r] = dot(dequant(W[(row_offset + r)]), x) with float32 activations.
+ * One thread per output row; W stays in on-disk GGUF block layout. */
+kernel void q4_gemv(
+    device const uchar *W [[buffer(0)]],
+    device const float *x [[buffer(1)]],
+    device float *out [[buffer(2)]],
+    constant uint &rows [[buffer(3)]],
+    constant uint &K [[buffer(4)]],
+    constant uint &dtype [[buffer(5)]],
+    constant uint &row_offset [[buffer(6)]],
+    uint r [[thread_position_in_grid]]
+) {
+    if (r >= rows) return;
+    uint rb = q4_row_bytes(dtype, K);
+    device const uchar *w = W + (row_offset + r) * rb;
+    float acc = 0.0f;
+    if (dtype == 0u) {
+        device const float *wf = reinterpret_cast<device const float *>(w);
+        for (uint k = 0; k < K; ++k) acc = fma(wf[k], x[k], acc);
+    } else if (dtype == 1u) {
+        for (uint k = 0; k < K; ++k) acc = fma(q4_f16(q4_u16(w + 2u * k)), x[k], acc);
+    } else if (dtype == 30u) {
+        for (uint k = 0; k < K; ++k) acc = fma(q4_bf16(q4_u16(w + 2u * k)), x[k], acc);
+    } else {
+        uint bsz = (dtype == 8u || dtype == 20u) ? 32u : 256u;
+        uint nb = K / bsz;
+        for (uint b = 0; b < nb; ++b) {
+            acc += q4_dot_block(w + b * q4_row_bytes(dtype, bsz), x, dtype, b * bsz);
+        }
+    }
+    out[r] = acc;
+}

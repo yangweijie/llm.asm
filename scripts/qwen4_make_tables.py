@@ -18,9 +18,14 @@ NAMES = ("kmask_iq2xs", "ksigns_iq2xs", "iq2xxs_grid", "iq2xs_grid", "iq1s_grid"
 def main():
     args = [a for a in sys.argv[1:]]
     asm_out = None
+    msl_out = None
     if "--asm" in args:
         i = args.index("--asm")
         asm_out = args[i + 1]
+        del args[i:i + 2]
+    if "--msl" in args:
+        i = args.index("--msl")
+        msl_out = args[i + 1]
         del args[i:i + 2]
     src = open(args[0]).read()
 
@@ -56,6 +61,20 @@ def main():
             for i in range(0, len(data), 16):
                 out.append("    .byte " + ", ".join(f"0x{b:02x}" for b in data[i:i + 16]))
         open(asm_out, "w").write("\n".join(out) + "\n")
+        return
+    if msl_out:
+        out = ["/* Generated from scripts/qwen4_tables.py (llama.cpp ggml-common.h, MIT).",
+               " * Regenerate: python3 scripts/qwen4_make_tables.py <ggml-common.h> --msl <this file>",
+               " * Byte order: 8-byte grid entries little-endian (entry i byte j = grid[i][j]).",
+               " */"]
+        for name in NAMES:
+            _, data = table(name)
+            out.append("")
+            out.append(f"constant uchar {name}[{len(data)}] = {{")
+            for i in range(0, len(data), 16):
+                out.append("    " + ", ".join(f"0x{b:02x}" for b in data[i:i + 16]) + ",")
+            out.append("};")
+        open(msl_out, "w").write("\n".join(out) + "\n")
         return
     for name in NAMES:
         desc, data = table(name)
