@@ -454,10 +454,10 @@ class Qwen4Metal:
         g.encode("q4_conv1d_silu", [b["gdn_conv"], W32, b["co"]], [c_uint(8192)],
                  [8192, 1, 1], offsets=[cbase, off32, 0])
         g.encode("q4_l2norm_rows", [b["co"], b["co"], b["qn"]],
-                 [c_uint(16), c_uint(128), c_float(self.EPS), c_uint(0)], [16, 1, 1])
+                 [c_uint(16), c_uint(128), c_float(self.EPS), c_uint(0)], [16, 1, 1], threads=(32, 1, 1))
         g.encode("q4_l2norm_rows", [b["co"], b["co"], b["kn"]],
                  [c_uint(16), c_uint(128), c_float(self.EPS), c_uint(0)], [16, 1, 1],
-                 offsets=[8192, 0, 0, 0, 0])
+                 threads=(32, 1, 1), offsets=[8192, 0, 0, 0, 0])
         g.encode("q4_gdn_rec", [b["ssm"], b["qn"], b["kn"], b["co"], b["o"], b["beta"], b["g"]],
                  [], [4, 32, 1], threads=(32, 1, 1), offsets=[sbase, 0, 0, 16384, 0, 0, 0])
         W34, off34 = self._wbuf(34, l)
@@ -700,10 +700,10 @@ class Qwen4Metal:
                 g.encode("q4_copy", [self.b["gdn_conv"], self.snap_conv], [c_uint(4 * 8192)],
                          [4 * 8192, 1, 1], offsets=[cbase, cbase, 0])
         g.encode("q4_l2norm_rows2", [b["co"][0], b["co"][1], b["co"][0], b["qn"][0], b["qn"][1]],
-                 [c_uint(16), c_uint(128), c_float(self.EPS), c_uint(0)], [16, 1, 1])
+                 [c_uint(16), c_uint(128), c_float(self.EPS), c_uint(0)], [16, 1, 1], threads=(32, 1, 1))
         g.encode("q4_l2norm_rows2", [b["co"][0], b["co"][1], b["co"][0], b["kn"][0], b["kn"][1]],
                  [c_uint(16), c_uint(128), c_float(self.EPS), c_uint(0)], [16, 1, 1],
-                 offsets=[8192, 8192, 0, 0, 0])
+                 threads=(32, 1, 1), offsets=[8192, 8192, 0, 0, 0])
         for t in (0, 1):  # ssm recurrence is sequential in position order
             g.encode("q4_gdn_rec", [self.b["ssm"], b["qn"][t], b["kn"][t], b["co"][t], b["o"][t],
                                     b["beta"][t], b["g"][t]],

@@ -109,7 +109,7 @@ def main():
         ol = np.zeros_like(ql)
         bol = gpu.buffer(ol)
         gpu.run("q4_l2norm_rows", [gpu.buffer(ql), gpu.buffer(wl), bol],
-                [u(nr), u(d), fl(eps), u(weighted)], [nr, 1, 1], [1, 1, 1])
+                [u(nr), u(d), fl(eps), u(weighted)], [nr, 1, 1], [32, 1, 1])
         ol[:] = np.frombuffer(gpu.read(bol, ol.nbytes), np.float32).reshape(nr, d)
         norm = ql / np.maximum(np.sqrt((ql * ql).sum(axis=1, keepdims=True)), eps)
         want_l = norm * wl if weighted else norm

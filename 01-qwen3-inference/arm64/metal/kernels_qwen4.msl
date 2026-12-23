@@ -493,18 +493,21 @@ kernel void q4_rope_partial(device float *q [[buffer(0)]], device const float *c
 
 // l2norm_rows: weighted or unweighted L2 norm of nr rows of d floats.
 kernel void q4_l2norm_rows(device const float *x [[buffer(0)]], device const float *w [[buffer(1)]],
-                           device float *out [[buffer(2)]], constant uint &nr [[buffer(3)]],
+                           device float *o [[buffer(2)]], constant uint &nr [[buffer(3)]],
                            constant uint &d [[buffer(4)]], constant float &eps [[buffer(5)]],
-                           constant uint &weighted [[buffer(6)]], uint r [[thread_position_in_grid]]) {
+                           constant uint &weighted [[buffer(6)]],
+                           uint r [[threadgroup_position_in_grid]],
+                           uint lane [[thread_index_in_threadgroup]]) {
     if (r >= nr) return;
-    device const float *xr = x + r * d;
-    device float *yr = out + r * d;
+    device const float *a = x + r * d;
+    device float *ya = o + r * d;
     float s = 0.0f;
-    for (uint i = 0; i < d; ++i) s = fma(xr[i], xr[i], s);
-    float inv = 1.0f / fmax(sqrt(s), eps);
-    for (uint i = 0; i < d; ++i) {
-        float v = xr[i] * inv;
-        yr[i] = (weighted != 0u) ? (v * w[r * d + i]) : v;
+    for (uint i = lane; i < d; i += 32u) s = fma(a[i], a[i], s);
+    float inv = 1.0f / fmax(sqrt(simd_sum(s)), eps);
+    for (uint i = lane; i < d; i += 32u) {
+        float v = a[i] * inv;
+        if (weighted != 0u) v *= w[r * d + i];
+        ya[i] = v;
     }
 }
 
@@ -1414,14 +1417,17 @@ kernel void q4_l2norm_rows2(device const float *x0 [[buffer(0)]], device const f
                             device const float *w [[buffer(2)]], device float *o0 [[buffer(3)]],
                             device float *o1 [[buffer(4)]], constant uint &nr [[buffer(5)]],
                             constant uint &d [[buffer(6)]], constant float &eps [[buffer(7)]],
-                            constant uint &weighted [[buffer(8)]], uint r [[thread_position_in_grid]]) {
+                            constant uint &weighted [[buffer(8)]],
+                            uint r [[threadgroup_position_in_grid]],
+                            uint lane [[thread_index_in_threadgroup]]) {
     if (r >= nr) return;
     device const float *a = x0 + r * d, *b = x1 + r * d;
     device float *ya = o0 + r * d, *yb = o1 + r * d;
     float sa = 0.0f, sb = 0.0f;
-    for (uint i = 0; i < d; ++i) { sa = fma(a[i], a[i], sa); sb = fma(b[i], b[i], sb); }
-    float ia = 1.0f / fmax(sqrt(sa), eps), ib = 1.0f / fmax(sqrt(sb), eps);
-    for (uint i = 0; i < d; ++i) {
+    for (uint i = lane; i < d; i += 32u) { sa = fma(a[i], a[i], sa); sb = fma(b[i], b[i], sb); }
+    float ia = 1.0f / fmax(sqrt(simd_sum(sa)), eps);
+    float ib = 1.0f / fmax(sqrt(simd_sum(sb)), eps);
+    for (uint i = lane; i < d; i += 32u) {
         float va = a[i] * ia, vb = b[i] * ib;
         if (weighted != 0u) { va *= w[r * d + i]; vb *= w[r * d + i]; }
         ya[i] = va; yb[i] = vb;
