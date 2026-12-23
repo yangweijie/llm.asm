@@ -97,6 +97,7 @@ s_k_rrq: .asciz "residual_rmsnorm_quantize_128"
 s_k_smq: .asciz "silu_mul_quantize"
 
 msg_no_device:      .asciz "metal: no Metal device available\n"
+msg_q4k:            .asciz "metal: Q4_K models are not supported on Metal yet\n"
 msg_ws_warn:        .asciz "metal: warning: working set exceeds recommendedMaxWorkingSetSize, need="
 msg_ws_mid:         .asciz " recommended="
 msg_lib_failed:     .asciz "metal: newLibraryWithSource failed: "
@@ -607,6 +608,15 @@ metal_init:
     ldr  w9, [x19, #CTX_Q4_MASK]
     addr x10, m_q4_mask
     str  w9, [x10]
+    ldr  w9, [x19, #CTX_Q4_TYPE]
+    cmp  w9, #2
+    b.ne .Lmi_not_q4k
+    mov  x0, #2
+    addr x1, msg_q4k
+    bl   write_cstr
+    mov  x0, #3
+    bl   die
+.Lmi_not_q4k:
     addr x10, m_model_base
     ldr  x8, [x19, #CTX_MMAP_BASE]
     str  x8, [x10]

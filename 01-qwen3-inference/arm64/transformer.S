@@ -169,6 +169,12 @@ model_init:
     mov     x0, x20
     bl      q4_mask
     str     w0, [x19, #CTX_Q4_MASK]
+    ldr     w9, [x20, #HDR_FLAGS]
+    tst     w9, #HDR_FLAG_Q4K
+    mov     w10, #1                     /* Q4_0 rows */
+    mov     w11, #2                     /* Q4_K rows */
+    csel    w10, w11, w10, ne
+    str     w10, [x19, #CTX_Q4_TYPE]
     .endif
     ldr     w9, [x20, #HDR_VERSION]      /* model_check returned status in x0 */
     ldr     w10, [x20, #HDR_FLAGS]
@@ -537,21 +543,26 @@ model_check:
 .mc_sh:
     .ifdef Q4
     ldr     w15, [sp, #88]
+    ldr     w13, [x28, #HDR_FLAGS]
+    tst     w13, #HDR_FLAG_Q4K
+    mov     w13, #63                    /* Q4_0: K multiple of 64 */
+    mov     w14, #255                   /* Q4_K: K multiple of 256 */
+    csel    w13, w14, w13, ne
     tst     w15, #0x80
     b.ne    .mc_q4_dim
-    mov     w13, #0x37                  /* fused QKV and gate/up */
-    tst     w15, w13
+    mov     w14, #0x37                  /* fused QKV and gate/up */
+    tst     w15, w14
     b.eq    .mc_q4_o
 .mc_q4_dim:
-    tst     x19, #63
+    tst     x19, x13
     b.ne    .mc_fail_format
 .mc_q4_o:
     tbz     w15, #3, .mc_q4_down
-    tst     x26, #63
+    tst     x26, x13
     b.ne    .mc_fail_format
 .mc_q4_down:
     tbz     w15, #6, .mc_q4_ok
-    tst     x20, #63
+    tst     x20, x13
     b.ne    .mc_fail_format
 .mc_q4_ok:
     .endif
@@ -1381,6 +1392,14 @@ project:
     tbz     w8, #0, .Lproject_q8
     mov     x4, x3
     mov     x3, x5
+    adrl    x8, g_ctx
+    ldr     w8, [x8, #CTX_Q4_TYPE]
+    cmp     w8, #2
+    b.ne    .Lproject_q4_0
+    cmp     w7, #7
+    b.eq    .Lproject_q4_0             /* tied embedding / LM head stays Q4_0 */
+    b       matmul_q4_k
+.Lproject_q4_0:
     b       matmul_q4_0
 .Lproject_q8:
     .endif

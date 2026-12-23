@@ -51,6 +51,7 @@
 .equ ASMBIN_VERSION_V4,     4
 .equ HDR_FLAG_Q4_LAYERS,    8
 .equ HDR_FLAG_Q4_EMBED,     16
+.equ HDR_FLAG_Q4K,          32
 .equ HDR_Q4_MASK,           120
 .equ CTX_Q4_MASK,           344
     .endif
@@ -136,6 +137,9 @@
 .equ CTX_BUF_V_CACHE,       328
 .equ CTX_FP16_SCALES,       368
 .equ CTX_SCALE_SHIFT,       372
+    .ifdef Q4
+.equ CTX_Q4_TYPE,           376
+    .endif
     .ifdef PREFILL
 .equ PREFILL_WIDTH,         4
 .equ CTX_LANE_STRIDE,       336

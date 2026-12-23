@@ -18,14 +18,14 @@ OUT := $(OUT)/threads
 FLAGS += -Wa,-defsym,THREADS=1 -Wa,-defsym,DARWIN_THREADS=1
 endif
 vpath %.S ../../shared/arm64
-OBJECTS := main syscalls transformer attention math matmul
+OBJECTS := main syscalls transformer attention math matmul sample
 ifeq ($(Q4),1)
 ifeq ($(PREFILL),1)
 $(error The Q4_0 row layout requires single-token projections)
 endif
 OUT := $(OUT)/q4
 FLAGS += -Wa,-defsym,Q4=1
-OBJECTS += q4
+OBJECTS += q4 q4k
 endif
 ifeq ($(PREFILL),1)
 OUT := $(OUT)/prefill

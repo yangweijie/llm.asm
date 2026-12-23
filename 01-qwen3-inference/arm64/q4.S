@@ -144,12 +144,17 @@ q4_mask:
     mov     w0, wzr
     ret
 .Lv4:
-    tst     w1, #~31                    /* excludes Q4_K and Q1 */
+    tst     w1, #~63                    /* excludes Q1 (bits 0..5 allowed) */
     b.ne    .Linvalid
     tst     w1, #HDR_FLAG_FP16_SCALES
     b.eq    .Linvalid
     tst     w1, #(HDR_FLAG_Q4_LAYERS | HDR_FLAG_Q4_EMBED)
     b.eq    .Linvalid
+    tst     w1, #HDR_FLAG_Q4K
+    b.eq    .Lq4k_ok
+    tst     w1, #HDR_FLAG_Q4_LAYERS      /* Q4_K only for layer projections */
+    b.eq    .Linvalid
+.Lq4k_ok:
     ldr     w0, [x0, #HDR_Q4_MASK]
     tst     w0, #~127
     b.ne    .Linvalid

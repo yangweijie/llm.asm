@@ -8,7 +8,7 @@ ARM_BUILD := $(ARM_BUILD)/q4
 ARM_ASFLAGS += --defsym Q4=1
 endif
 
-OBJECTS := main transformer attention syscalls math matmul
+OBJECTS := main transformer attention syscalls math matmul sample
 ifeq ($(THREADS),1)
 ARM_BUILD := $(ARM_BUILD)/threads
 ARM_ASFLAGS += --defsym THREADS=1
@@ -45,7 +45,7 @@ $(ARM_BUILD)/test_logits: $(OBJECTS:%=$(ARM_BUILD)/%.o) $(ARM_BUILD)/test_logits
 	$(CROSS_COMPILE)ld $(THREAD_LDFLAGS) -static -z noexecstack --wrap=argmax_f32 -o $@ $^
 
 ifeq ($(Q4),1)
-$(ARM_BUILD)/asm-llm $(ARM_BUILD)/test_logits: $(ARM_BUILD)/q4.o
+$(ARM_BUILD)/asm-llm $(ARM_BUILD)/test_logits: $(ARM_BUILD)/q4.o $(ARM_BUILD)/q4k.o
 
 .PHONY: test-q4
 test-q4: $(ARM_BUILD)/asm-llm $(ARM_BUILD)/test_logits

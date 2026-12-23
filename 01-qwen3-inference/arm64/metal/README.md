@@ -73,6 +73,8 @@ build/asm-llm-metal -m $M --tokens 9707 -n 128 --print-tokens
 build/asm-llm-metal -m /tmp/qwen3-0.6b/model-q4.asmbin --tokens 9707 -n 128 --print-tokens
 build/asm-llm-metal -m /tmp/qwen3-0.6b/model-q4e.asmbin --tokens 9707 -n 128 --print-tokens
 
+# 采样：--temperature T --top-k K --top-p P --seed S（默认贪心；--temperature 0 即贪心）
+build/asm-llm-metal -m $M --tokens 9707 -n 64 --print-tokens --temperature 0.7 --top-k 20 --top-p 0.9 --seed 123
 # TEXT 模式（-p 走 Qwen3 单 user turn + 空 thinking；--raw 为续写）
 build/asm-llm-metal -m $M -p "用一句话解释 Metal。" -n 64
 build/asm-llm-metal -m $M -p "The capital of France is" --raw -n 16

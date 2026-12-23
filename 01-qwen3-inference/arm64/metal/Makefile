@@ -11,7 +11,7 @@ ASFLAGS := -arch arm64 -x assembler -Wa,-defsym,DARWIN=1 -I..
 LDFLAGS := -arch arm64 -nostdlib -Wl,-e,_main -framework Metal -lobjc -lSystem
 
 vpath %.S .. ../../../shared/arm64
-ENGINE_OBJECTS := main transformer syscalls attention math matmul q4 text
+ENGINE_OBJECTS := main transformer syscalls attention math matmul sample q4 q4k text
 
 all: $(OUT)/metal-hello $(OUT)/asm-llm-metal
 
@@ -36,6 +36,9 @@ $(OUT)/transformer.o: transformer.S | $(OUT)
 	xcrun clang $(ASFLAGS) -Wa,-defsym,METAL=1 -Wa,-defsym,Q4=1 -c -o $@ $<
 
 $(OUT)/q4.o: q4.S | $(OUT)
+	xcrun clang $(ASFLAGS) -Wa,-defsym,Q4=1 -c -o $@ $<
+
+$(OUT)/q4k.o: q4k.S | $(OUT)
 	xcrun clang $(ASFLAGS) -Wa,-defsym,Q4=1 -c -o $@ $<
 
 $(OUT)/asm-llm-metal: $(OUT)/host.o $(ENGINE_OBJECTS:%=$(OUT)/%.o)

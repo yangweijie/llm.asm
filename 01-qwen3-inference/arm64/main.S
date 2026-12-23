@@ -61,6 +61,10 @@ _start:
     match   prompt_opt, .Lprompt
     .endif
     match   count_opt, .Lcount
+    match   temp_opt, .Ltemperature
+    match   topk_opt, .Ltopk
+    match   topp_opt, .Ltopp
+    match   seed_opt, .Lseed
     .ifdef THREADS
     match   threads_opt, .Lthreads
     .endif
@@ -108,6 +112,35 @@ _start:
     cmp     x1, #MAX_GEN_TOKENS
     b.hi    .Lusage
     mov     x22, x1
+    b       .Lnext
+.Ltemperature:
+    ldr     x0, [x19, #8]
+    bl      parse_float
+    cbnz    w1, .Lusage
+    address x2, g_temp_bits
+    str     w0, [x2]
+    b       .Lnext
+.Ltopk:
+    ldr     x0, [x19, #8]
+    bl      decimal
+    cbnz    w2, .Lusage
+    address x2, g_top_k
+    str     w1, [x2]
+    b       .Lnext
+.Ltopp:
+    ldr     x0, [x19, #8]
+    bl      parse_float
+    cbnz    w1, .Lusage
+    address x2, g_top_p_bits
+    str     w0, [x2]
+    b       .Lnext
+.Lseed:
+    ldr     x0, [x19, #8]
+    bl      decimal
+    cbnz    w2, .Lusage
+    cbz     x1, .Lnext                 /* seed 0 keeps the default state */
+    address x2, g_seed_state
+    str     x1, [x2]
 .Lnext:
     add     x19, x19, #16
     b       .Largs
@@ -251,6 +284,19 @@ decode:
 .Lpredict:
     ldr     x0, [x20, #CTX_BUF_LOGITS]
     mov     x1, x24
+    address x9, g_temp_bits
+    ldr     w9, [x9]
+    cbz     w9, .Lgreedy_pick
+    address x9, g_temp_bits
+    ldr     w2, [x9]
+    address x9, g_top_k
+    ldr     w3, [x9]
+    address x9, g_top_p_bits
+    ldr     w4, [x9]
+    address x5, g_seed_state
+    bl      sample_token
+    b       .Lpicked
+.Lgreedy_pick:
     .ifdef DARWIN_TEST_LOGITS
     bl      __wrap_argmax_f32
     .else
@@ -260,6 +306,7 @@ decode:
     bl      argmax_f32
     .endif
     .endif
+.Lpicked:
     mov     x27, x0
     ldr     x8, [x20, #CTX_EOS_1]
     cmp     x27, x8
@@ -365,6 +412,61 @@ decimal:
     .endif
     .endif
 
+/* parse_float(x0 = NUL string) -> w0 = float bits, w1 = 0 ok / 1 error.
+ * Accepts digits with an optional fraction ("0.7", "1", "0.95"). */
+parse_float:
+    mov     x2, xzr
+    mov     x3, xzr
+    mov     x4, xzr
+    mov     x5, xzr
+.Lpf_int:
+    ldrb    w6, [x0], #1
+    cmp     w6, #'0'
+    b.lo    .Lpf_dot
+    cmp     w6, #'9'
+    b.hi    .Lpf_dot
+    sub     w6, w6, #'0'
+    mov     x7, #10
+    madd    x2, x2, x7, x6
+    add     x3, x3, #1
+    b       .Lpf_int
+.Lpf_dot:
+    cmp     w6, #'.'
+    b.ne    .Lpf_end
+.Lpf_frac:
+    ldrb    w6, [x0], #1
+    cbz     w6, .Lpf_end
+    cmp     w6, #'0'
+    b.lo    .Lpf_bad
+    cmp     w6, #'9'
+    b.hi    .Lpf_bad
+    sub     w6, w6, #'0'
+    mov     x7, #10
+    madd    x4, x4, x7, x6
+    add     x5, x5, #1
+    cmp     x5, #9
+    b.hi    .Lpf_bad
+    b       .Lpf_frac
+.Lpf_end:
+    cbnz    w6, .Lpf_bad
+    cbz     x3, .Lpf_bad
+    scvtf   s0, x2
+    scvtf   s1, x4
+.Lpf_div:
+    cbz     x5, .Lpf_done
+    fmov    s2, #10.0
+    fdiv    s1, s1, s2
+    subs    x5, x5, #1
+    b.ne    .Lpf_div
+    fadd    s0, s0, s1
+.Lpf_done:
+    fmov    w0, s0
+    mov     w1, #0
+    ret
+.Lpf_bad:
+    mov     w1, #1
+    ret
+
     .ifdef DARWIN
     .const
     .else
@@ -379,6 +481,10 @@ print_opt:  .asciz "--print-tokens"
 prompt_opt: .asciz "-p"
 raw_opt:    .asciz "--raw"
     .endif
+temp_opt:   .asciz "--temperature"
+topk_opt:   .asciz "--top-k"
+topp_opt:   .asciz "--top-p"
+seed_opt:   .asciz "--seed"
     .endif
 prefix:     .asciz "GEN_TOKENS:"
 comma:      .asciz ","
@@ -391,7 +497,7 @@ threads_opt: .asciz "-t"
 worker_error: .asciz "error: cannot create worker thread\n"
     .endif
     .ifdef TEXT
-usage:      .asciz "usage: asm-llm -m MODEL (-p TEXT [--raw] | --tokens ID[,ID...] --print-tokens) -n COUNT\n"
+usage:      .asciz "usage: asm-llm -m MODEL (-p TEXT [--raw] | --tokens ID[,ID...] --print-tokens) -n COUNT [--temperature T --top-k K --top-p P --seed S]\n"
     .else
     .ifdef THREADS
 usage:      .asciz "usage: asm-llm [-t 1..16] -m MODEL --tokens ID[,ID...] -n COUNT --print-tokens\n"
@@ -407,3 +513,11 @@ load_error: .asciz "error: failed to load .asmbin model\n"
     .balign 16
 prompt:
     .space MAX_PROMPT_TOKENS * 4
+
+    .data
+    .p2align 3
+g_seed_state:  .quad 0x9E3779B97F4A7C15
+    .p2align 2
+g_temp_bits:   .long 0
+g_top_k:       .long 0
+g_top_p_bits:  .long 0x3F800000
