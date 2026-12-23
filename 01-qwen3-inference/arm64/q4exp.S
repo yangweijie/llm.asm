@@ -26,6 +26,7 @@
     .global dequant_row_iq1_m, dequant_row_iq2_xxs, dequant_row_iq2_xs
     .global matmul_iq1_s, matmul_iq1_m, matmul_iq2_xxs, matmul_iq2_xs
     .global gdn_rec_head, conv1d_silu, q4exp_expf, rmsnorm_f32, moe_route
+    .global matmul_q8_0_ggml
 
     .macro adrl reg, sym
     .ifdef DARWIN
@@ -971,6 +972,52 @@ moe_route:
     b.ne    .Lmr_wnorm
     add     sp, sp, x4
     ldr     x30, [sp], #16
+    ret
+
+
+/* ---------------------------------------------------------------------------
+ * GGML-layout Q8_0 matmul (weights stay in the in-file block layout).
+ * matmul_q8_0_ggml(x0=W, x1=packed Q8_0 x, x2=out, x3=rows, x4=K)
+ *   W rows: K/32 blocks of 34 bytes: d f16, 32 int8 codes.
+ *   x: K int8 codes then K/32 fp32 scales (arm64 engine layout).
+ * Spec (float32; 32-value blocks ascending, F from +0.0f):
+ *   T = exact integer sum of q[j] * xq[j] over the block
+ *   S = fl(d * xs_b);  F = fma(float(T), S, F);  out = F
+ * Clobbers x5-x15, s0-s3, NZCV.
+ * ------------------------------------------------------------------------- */
+matmul_q8_0_ggml:
+    cbz     x3, .Lm8_ret
+    lsr     x5, x4, #5                  /* nb = K/32 */
+    mov     x6, #34
+    mul     x6, x5, x6                  /* row stride */
+.Lm8_row:
+    mov     x7, x0
+    mov     x8, x1
+    add     x9, x1, x4
+    fmov    s0, wzr
+    mov     x10, x5
+.Lm8_blk:
+    ldrh    w11, [x7]
+    fmov    h1, w11
+    fcvt    s1, h1                      /* d */
+    mov     w13, #0                     /* T */
+    .irp j, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31
+    ldrsb   w14, [x7, #(2+\j)]
+    ldrsb   w15, [x8], #1
+    madd    w13, w14, w15, w13
+    .endr
+    ldr     s2, [x9], #4
+    fmul    s2, s1, s2
+    scvtf   s3, w13
+    fmadd   s0, s3, s2, s0
+    add     x7, x7, #34
+    subs    x10, x10, #1
+    b.ne    .Lm8_blk
+    str     s0, [x2], #4
+    add     x0, x0, x6
+    subs    x3, x3, #1
+    b.ne    .Lm8_row
+.Lm8_ret:
     ret
 
 

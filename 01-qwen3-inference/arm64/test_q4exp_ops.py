@@ -39,6 +39,8 @@ extern void rmsnorm_f32(const float *x, const float *w, float *out, u64 n, float
 void t_rms(const float *x, const float *w, float *out, u64 n, float eps) { rmsnorm_f32(x, w, out, n, eps); }
 extern void moe_route(const float *logits, unsigned *sel, float *w, u64 E) __asm__("moe_route");
 void t_route(const float *logits, unsigned *sel, float *w, u64 E) { moe_route(logits, sel, w, E); }
+extern void matmul_q8_0_ggml(const void *W, const void *x, float *out, u64 rows, u64 K) __asm__("matmul_q8_0_ggml");
+void t_mm_q8(const void *W, const void *x, float *out, u64 rows, u64 K) { matmul_q8_0_ggml(W, x, out, rows, K); }
 """
 
 MATH_S = os.path.join(HERE, "..", "..", "shared", "arm64", "math.S")
@@ -76,6 +78,7 @@ class Lib:
         self.lib.t_expf.restype = ctypes.c_float
         self.lib.t_rms.argtypes = [ctypes.c_void_p] * 3 + [ctypes.c_uint64, ctypes.c_float]
         self.lib.t_route.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint64]
+        self.lib.t_mm_q8.argtypes = [ctypes.c_void_p] * 3 + [ctypes.c_uint64, ctypes.c_uint64]
 
 
 def gdn_ref(S, q, k, v, beta, eg):
@@ -212,6 +215,47 @@ def check_route(lib, label, logits):
     print(f"PASS moe_route {label} E={E}: sel + w bit-exact")
 
 
+def mm_q8_ref(raw, packed_x, rows, K):
+    codes = np.frombuffer(packed_x, np.int8, K)
+    xs = np.frombuffer(packed_x, np.float32, K // 32, K)
+    stride = (K // 32) * 34
+    out = np.zeros(rows, np.float32)
+    for r in range(rows):
+        row = raw[r * stride:(r + 1) * stride]
+        F = np.float32(0.0)
+        for b in range(K // 32):
+            blk = row[b * 34:(b + 1) * 34]
+            d = np.frombuffer(blk[:2], "<f2").astype(np.float32)[0]
+            w = np.frombuffer(blk[2:], np.int8).astype(np.int64)
+            T = int(np.sum(w * codes[b * 32:(b + 1) * 32].astype(np.int64)))
+            S = np.float32(d * xs[b])
+            F = fma32(np.float32(float(T)), S, F)
+        out[r] = F
+    return out
+
+
+def check_mm_q8(lib, rng, label, rows, K):
+    nb = K // 32
+    raw = bytearray()
+    for _ in range(rows * nb):
+        d = rng.uniform(0.001, 0.05)
+        raw += np.float16(d).astype("<f2").tobytes()
+        raw += rng.integers(-128, 128, 32, dtype=np.int8).tobytes()
+    raw = bytes(raw)
+    codes = rng.integers(-127, 128, K, dtype=np.int8)
+    xs = (rng.random(nb) * 0.02 + 0.001).astype(np.float32)
+    px = codes.tobytes() + xs.tobytes()
+    out = np.zeros(rows, np.float32)
+    w = np.frombuffer(raw, np.uint8).copy()
+    x = np.frombuffer(px, np.uint8).copy()
+    lib.lib.t_mm_q8(w.ctypes.data, x.ctypes.data, out.ctypes.data, rows, K)
+    want = mm_q8_ref(raw, px, rows, K)
+    if not np.array_equal(out.view(np.uint32), want.view(np.uint32)):
+        bad = np.flatnonzero(out.view(np.uint32) != want.view(np.uint32))[:4]
+        raise AssertionError(f"matmul_q8_0_ggml {label} rows={rows} K={K}: {bad} {out[bad]} vs {want[bad]}")
+    print(f"PASS matmul_q8_0_ggml {label} rows={rows} K={K}: bit-exact")
+
+
 def main():
     with tempfile.TemporaryDirectory(prefix="q4exp-ops-") as temp:
         import pathlib
@@ -241,6 +285,8 @@ def main():
         ties[5] = 3.0; ties[10] = 3.0; ties[200] = 2.0
         check_route(lib, "ties", ties)
         check_route(lib, "small E", np.array([0.1, -1.0, 2.0, 2.0, 0.5, -0.5, 1.0, 1.0], np.float32))
+        check_mm_q8(lib, rng, "random", 1, 256)
+        check_mm_q8(lib, rng, "random", 3, 1024)
         print("PASS all qwen4 arm64 ops bit-exact")
 
 
