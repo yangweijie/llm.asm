@@ -25,7 +25,7 @@
     .global dequant_row_bf16, dequant_row_iq4_nl, dequant_row_iq1_s
     .global dequant_row_iq1_m, dequant_row_iq2_xxs, dequant_row_iq2_xs
     .global matmul_iq1_s, matmul_iq1_m, matmul_iq2_xxs, matmul_iq2_xs
-    .global gdn_rec_head, conv1d_silu, q4exp_expf
+    .global gdn_rec_head, conv1d_silu, q4exp_expf, rmsnorm_f32
 
     .macro adrl reg, sym
     .ifdef DARWIN
@@ -828,6 +828,49 @@ conv1d_silu:
     b.ne    .Lconv_loop
 .Lconv_ret:
     ldr     x30, [sp], #16
+    ret
+
+
+/* ---------------------------------------------------------------------------
+ * RMSNorm with weight, float32.
+ * rmsnorm_f32(x0=x, x1=w, x2=out, x3=n, s0=eps)
+ * Spec (float32, sequential ascending i):
+ *   s = fma(x[i], x[i], s) from +0.0f
+ *   mean = fl(s / float(n)); inv = fl(1 / fl(sqrt(fl(mean + eps))))
+ *   out[i] = fl(fl(x[i] * inv) * w[i])
+ * Clobbers x4-x8, s0-s3, s8, s9, NZCV.
+ * ------------------------------------------------------------------------- */
+rmsnorm_f32:
+    cbz     x3, .Lrms_ret
+    mov     x5, x0                      /* x base */
+    fmov    s8, wzr
+    mov     x4, x0
+    mov     x6, x3
+.Lrms_sum:
+    ldr     s1, [x4], #4
+    fmadd   s8, s1, s1, s8
+    subs    x6, x6, #1
+    b.ne    .Lrms_sum
+    scvtf   s2, w3                      /* float(n) */
+    fdiv    s3, s8, s2                  /* mean */
+    fadd    s3, s3, s0
+    fsqrt   s3, s3
+    movz    w7, #0x3f80, lsl #16
+    fmov    s2, w7                      /* 1.0f */
+    fdiv    s9, s2, s3                  /* inv */
+    mov     x4, x5
+    mov     x7, x1
+    mov     x8, x2
+    mov     x6, x3
+.Lrms_out:
+    ldr     s1, [x4], #4
+    fmul    s1, s1, s9
+    ldr     s2, [x7], #4
+    fmul    s1, s1, s2
+    str     s1, [x8], #4
+    subs    x6, x6, #1
+    b.ne    .Lrms_out
+.Lrms_ret:
     ret
 
 

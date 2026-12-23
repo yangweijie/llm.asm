@@ -35,6 +35,8 @@ extern void conv1d_silu(const float *seq, const float *w, float *out, u64 C) __a
 extern float q4exp_expf(float x) __asm__("q4exp_expf");
 void t_conv(const float *seq, const float *w, float *out, u64 C) { conv1d_silu(seq, w, out, C); }
 float t_expf(float x) { return q4exp_expf(x); }
+extern void rmsnorm_f32(const float *x, const float *w, float *out, u64 n, float eps) __asm__("rmsnorm_f32");
+void t_rms(const float *x, const float *w, float *out, u64 n, float eps) { rmsnorm_f32(x, w, out, n, eps); }
 """
 
 MATH_S = os.path.join(HERE, "..", "..", "shared", "arm64", "math.S")
@@ -70,6 +72,7 @@ class Lib:
         self.lib.t_conv.argtypes = [ctypes.c_void_p] * 3 + [ctypes.c_uint64]
         self.lib.t_expf.argtypes = [ctypes.c_float]
         self.lib.t_expf.restype = ctypes.c_float
+        self.lib.t_rms.argtypes = [ctypes.c_void_p] * 3 + [ctypes.c_uint64, ctypes.c_float]
 
 
 def gdn_ref(S, q, k, v, beta, eg):
@@ -141,6 +144,30 @@ def check_conv(lib, rng, label, C):
     print(f"PASS conv1d_silu {label} C={C}: bit-exact")
 
 
+def rms_ref(x, w, n, eps):
+    s = np.float32(0.0)
+    for i in range(n):
+        s = fma32(x[i], x[i], s)
+    mean = np.float32(s / np.float32(n))
+    inv = np.float32(np.float32(1.0) / np.float32(np.sqrt(np.float32(mean + np.float32(eps)))))
+    out = np.zeros(n, np.float32)
+    for i in range(n):
+        out[i] = np.float32(np.float32(x[i] * inv) * w[i])
+    return out
+
+
+def check_rms(lib, rng, label, n):
+    x = rng.normal(0, 1.0, n).astype(np.float32)
+    w = (rng.normal(1.0, 0.1, n)).astype(np.float32)
+    out = np.zeros(n, np.float32)
+    lib.lib.t_rms(x.ctypes.data, w.ctypes.data, out.ctypes.data, n, 1e-6)
+    want = rms_ref(x, w, n, 1e-6)
+    if not np.array_equal(out.view(np.uint32), want.view(np.uint32)):
+        bad = np.flatnonzero(out.view(np.uint32) != want.view(np.uint32))[:4]
+        raise AssertionError(f"rmsnorm_f32 {label} n={n}: {bad} {out[bad]} vs {want[bad]}")
+    print(f"PASS rmsnorm_f32 {label} n={n}: bit-exact")
+
+
 def main():
     with tempfile.TemporaryDirectory(prefix="q4exp-ops-") as temp:
         import pathlib
@@ -161,6 +188,9 @@ def main():
         check_conv(lib, rng, "random", 8)
         check_conv(lib, rng, "random", 64)
         check_conv(lib, rng, "random", 512)
+        check_rms(lib, rng, "random", 4)
+        check_rms(lib, rng, "random", 128)
+        check_rms(lib, rng, "random", 8192)
         print("PASS all qwen4 arm64 ops bit-exact")
 
 
