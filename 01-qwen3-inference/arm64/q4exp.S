@@ -31,6 +31,7 @@
     .global q4exp_sigmoid, q4exp_silu, q4exp_softplus
     .global q4exp_vec_sigmoid, q4exp_vec_silu, q4exp_vec_softplus
     .global rope_partial, l2norm_rows
+    .global hc_norm4, hc_scale4, hc_mix_gate, hc_combine, ple_gate
 
     .macro adrl reg, sym
     .ifdef DARWIN
@@ -1439,6 +1440,241 @@ l2norm_rows:
     subs    x3, x3, #1
     b.ne    .Lln_row
 .Lln_done:
+    ret
+
+/* ---------------------------------------------------------------------------
+ * Hyper-connection and PLE gate ops (float32, hc=4 streams of D=2048).
+ * hc_norm4(res, w, out, D, hc, eps): per-stream rmsnorm_f32.
+ * hc_scale4(x, n, scale): x[i] *= scale (used for li / 4).
+ * hc_mix_gate(xn, gate, out, D, hc):
+ *   out[i] = fl((1/hc) * sum_c fl(xn[c*D+i] * fl(sigmoid(gate[c*D+i]))))
+ * hc_combine(res, out, inj (or 0), D, hc):
+ *   res[c*D+i] += fl(fl(2*sigmoid(inj[c]/4)) * out[i])
+ * ple_gate(key, qry, val, gated, D, hc):
+ *   s_c = fl(dot(key[c], qry[c]) / sqrt(D))
+ *   g_c = sigmoid(sign(s_c) * sqrt(max(|s_c|, 1e-6)))
+ *   gated[c*D+i] = fl(val[i] * g_c)
+ * ------------------------------------------------------------------------- */
+hc_norm4:
+    sub     sp, sp, #64
+    stp     x19, x20, [sp, #0]
+    stp     x21, x22, [sp, #16]
+    stp     x23, x30, [sp, #32]
+    str     s0, [sp, #48]
+    mov     x19, x0
+    mov     x20, x1
+    mov     x21, x2
+    mov     x22, x3
+    mov     x23, x4
+    lsl     x6, x3, #2                      /* D bytes */
+    str     x6, [sp, #56]
+.Lhn_lp:
+    mov     x0, x19
+    mov     x1, x20
+    mov     x2, x21
+    mov     x3, x22
+    ldr     s0, [sp, #48]
+    bl      rmsnorm_f32
+    ldr     x6, [sp, #56]
+    add     x19, x19, x6
+    add     x20, x20, x6
+    add     x21, x21, x6
+    subs    x23, x23, #1
+    b.ne    .Lhn_lp
+    ldp     x23, x30, [sp, #32]
+    ldp     x21, x22, [sp, #16]
+    ldp     x19, x20, [sp, #0]
+    add     sp, sp, #64
+    ret
+
+hc_scale4:
+    dup     v0.4s, v0.s[0]
+    lsl     x2, x1, #2                  /* n in x1 */
+.Lhs_lp:
+    cmp     x2, #32
+    b.lt    .Lhs_tail
+    ldr     q1, [x0]
+    ldr     q2, [x0, #16]
+    fmul    v1.4s, v1.4s, v0.4s
+    fmul    v2.4s, v2.4s, v0.4s
+    str     q1, [x0], #16
+    str     q2, [x0], #16
+    sub     x2, x2, #32
+    b       .Lhs_lp
+.Lhs_tail:
+    lsr     x2, x2, #2                  /* bytes -> float count */
+    cbz     x2, .Lhs_done
+.Lhs_t1:
+    ldr     s1, [x0]
+    fmul    s1, s1, s0
+    str     s1, [x0], #4
+    subs    x2, x2, #1
+    b.ne    .Lhs_t1
+.Lhs_done:
+    ret
+
+hc_mix_gate:
+    sub     sp, sp, #112
+    stp     x19, x20, [sp, #0]
+    stp     x21, x22, [sp, #16]
+    stp     x23, x24, [sp, #32]
+    stp     x29, x30, [sp, #48]
+    str     d8, [sp, #64]
+    mov     x19, x0                      /* xn */
+    mov     x20, x1                      /* gate */
+    mov     x21, x2                      /* out */
+    mov     x22, x3                      /* D */
+    mov     x23, x4                      /* hc */
+    lsl     x6, x3, #2                   /* D bytes */
+    mov     x24, #0                      /* i */
+.Lhmg_i:
+    mov     x7, x19
+    add     x8, x20, x24, lsl #2
+    fmov    s8, wzr                      /* sum */
+    mov     x9, x23
+.Lhmg_c:
+    ldr     s0, [x8]
+    stp     x7, x8, [sp, #72]
+    stp     x9, x24, [sp, #88]
+    str     s8, [sp, #104]
+    bl      q4exp_sigmoid
+    ldr     s8, [sp, #104]
+    ldp     x9, x24, [sp, #88]
+    ldp     x7, x8, [sp, #72]
+    ldr     s1, [x7, x24, lsl #2]
+    fmul    s1, s1, s0
+    fadd    s8, s8, s1
+    add     x7, x7, x6
+    add     x8, x8, x6
+    subs    x9, x9, #1
+    b.ne    .Lhmg_c
+    movz    w10, #0x3f80, lsl #16         /* 1.0f */
+    fmov    s0, w10
+    scvtf   s1, w23
+    fdiv    s0, s0, s1                   /* 1/hc */
+    fmul    s8, s8, s0
+    str     s8, [x21, x24, lsl #2]
+    add     x24, x24, #1
+    cmp     x24, x22
+    b.ne    .Lhmg_i
+    ldr     d8, [sp, #64]
+    ldp     x29, x30, [sp, #48]
+    ldp     x23, x24, [sp, #32]
+    ldp     x21, x22, [sp, #16]
+    ldp     x19, x20, [sp, #0]
+    add     sp, sp, #112
+    ret
+
+hc_combine:
+    sub     sp, sp, #80
+    stp     x19, x20, [sp, #0]
+    stp     x21, x22, [sp, #16]
+    stp     x23, x30, [sp, #32]
+    mov     x19, x0                      /* res */
+    mov     x20, x1                      /* out */
+    mov     x21, x2                      /* inj (or 0) */
+    mov     x22, x3                      /* D */
+    mov     x23, x4                      /* hc */
+    lsl     x6, x3, #2                   /* D bytes */
+.Lhc_lp:
+    movz    w10, #0x4000, lsl #16         /* 2.0f */
+    fmov    s0, w10
+    cbz     x21, .Lhc_saxpy
+    ldr     s0, [x21]
+    movz    w11, #0x3e80, lsl #16         /* 0.25f */
+    fmov    s2, w11
+    fmul    s0, s0, s2                   /* inj/4 */
+    fneg    s0, s0                       /* -inj/4 */
+    stp     x19, x20, [sp, #48]
+    stp     x21, x22, [sp, #64]
+    bl      q4exp_sigmoid                /* sigmoid(-inj/4) */
+    ldp     x21, x22, [sp, #64]
+    ldp     x19, x20, [sp, #48]
+    movz    w10, #0x4000, lsl #16         /* 2.0f */
+    fmov    s2, w10
+    fmul    s0, s0, s2                   /* 2*sigmoid(-inj/4) */
+.Lhc_saxpy:
+    mov     x0, x19
+    mov     x1, x20
+    mov     x2, x22
+    bl      saxpy_f32
+    add     x19, x19, x6
+    cbz     x21, .Lhc_next
+    add     x21, x21, #4
+.Lhc_next:
+    subs    x23, x23, #1
+    b.ne    .Lhc_lp
+    ldp     x23, x30, [sp, #32]
+    ldp     x21, x22, [sp, #16]
+    ldp     x19, x20, [sp, #0]
+    add     sp, sp, #80
+    ret
+
+ple_gate:
+    sub     sp, sp, #128
+    stp     x19, x20, [sp, #0]
+    stp     x21, x22, [sp, #16]
+    stp     x23, x24, [sp, #32]
+    stp     x29, x30, [sp, #48]
+    stp     d8, d9, [sp, #64]
+    mov     x19, x0                      /* key */
+    mov     x20, x1                      /* qry */
+    mov     x21, x2                      /* val */
+    mov     x22, x3                      /* gated */
+    mov     x23, x4                      /* D */
+    mov     x24, x5                      /* hc */
+    lsl     x6, x4, #2                   /* D bytes */
+    scvtf   s9, w23                      /* float(D) */
+    fsqrt   s9, s9                       /* sqrt(D) */
+.Lpg_c:
+    mov     x7, x19
+    mov     x8, x20
+    mov     x9, x23
+    fmov    s8, wzr                      /* dot */
+.Lpg_dot:
+    ldr     s0, [x7], #4
+    ldr     s1, [x8], #4
+    fmadd   s8, s0, s1, s8
+    subs    x9, x9, #1
+    b.ne    .Lpg_dot
+    fdiv    s0, s8, s9                   /* s = dot / sqrt(D) */
+    fabs    s1, s0
+    movz    w10, #0x3586, lsl #16
+    movk    w10, #0x37bd
+    fmov    s2, w10                      /* 1e-6f */
+    fmax    s1, s1, s2
+    fsqrt   s1, s1
+    fcmp    s0, #0.0
+    b.ge    1f
+    fneg    s1, s1
+1:
+    fmov    s0, s1
+    stp     x19, x20, [sp, #80]
+    stp     x21, x22, [sp, #96]
+    bl      q4exp_sigmoid
+    ldp     x21, x22, [sp, #96]
+    ldp     x19, x20, [sp, #80]
+    str     s0, [sp, #112]               /* gate */
+    mov     x7, x21
+    mov     x8, x22
+    mov     x9, x23
+.Lpg_out:
+    ldr     s1, [x7], #4
+    fmul    s1, s1, s0
+    str     s1, [x8], #4
+    subs    x9, x9, #1
+    b.ne    .Lpg_out
+    add     x19, x19, x6
+    add     x20, x20, x6
+    add     x22, x22, x6
+    subs    x24, x24, #1
+    b.ne    .Lpg_c
+    ldp     d8, d9, [sp, #64]
+    ldp     x29, x30, [sp, #48]
+    ldp     x23, x24, [sp, #32]
+    ldp     x21, x22, [sp, #16]
+    ldp     x19, x20, [sp, #0]
+    add     sp, sp, #128
     ret
 
     .ifdef DARWIN

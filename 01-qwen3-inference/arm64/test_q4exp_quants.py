@@ -206,11 +206,15 @@ class Kernels:
         mobj = tmp / "q4exp_math.o"
         subprocess.run(["clang", "-arch", "arm64", "-Wa,-defsym,DARWIN=1",
                         "-x", "assembler", "-c", math_s, "-o", str(mobj)], check=True)
+        aobj = tmp / "q4exp_attn.o"
+        subprocess.run(["clang", "-arch", "arm64", "-Wa,-defsym,DARWIN=1",
+                        "-x", "assembler", "-c", os.path.join(HERE, "attention.S"),
+                        "-o", str(aobj)], check=True)
         shim = tmp / "shim.c"
         shim.write_text(SHIM)
         dylib = tmp / "libq4exp.dylib"
         subprocess.run(["clang", "-arch", "arm64", "-dynamiclib", "-o", str(dylib),
-                        str(obj), str(mobj), str(shim), "-lSystem"], check=True)
+                        str(obj), str(mobj), str(aobj), str(shim), "-lSystem"], check=True)
         self.lib = ctypes.CDLL(str(dylib))
         for _, _, _, _, sym in TYPES:
             getattr(self.lib, sym).argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint64]

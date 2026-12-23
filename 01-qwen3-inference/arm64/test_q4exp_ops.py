@@ -72,11 +72,15 @@ class Lib:
         mobj = tmp / "math.o"
         subprocess.run(["clang", "-arch", "arm64", "-Wa,-defsym,DARWIN=1",
                         "-x", "assembler", "-c", MATH_S, "-o", str(mobj)], check=True)
+        aobj = tmp / "attention.o"
+        subprocess.run(["clang", "-arch", "arm64", "-Wa,-defsym,DARWIN=1",
+                        "-x", "assembler", "-c", os.path.join(HERE, "attention.S"),
+                        "-o", str(aobj)], check=True)
         shim = tmp / "shim.c"
         shim.write_text(SHIM)
         dylib = tmp / "libq4exp_ops.dylib"
         subprocess.run(["clang", "-arch", "arm64", "-dynamiclib", "-o", str(dylib),
-                        str(obj), str(mobj), str(shim), "-lSystem"], check=True)
+                        str(obj), str(mobj), str(aobj), str(shim), "-lSystem"], check=True)
         self.lib = ctypes.CDLL(str(dylib))
         self.lib.t_gdn.argtypes = [ctypes.c_void_p] * 5 + [ctypes.c_float, ctypes.c_float]
         self.lib.t_conv.argtypes = [ctypes.c_void_p] * 3 + [ctypes.c_uint64]
