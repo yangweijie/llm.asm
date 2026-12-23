@@ -314,6 +314,18 @@ kernel void q4_rmsnorm(device const float *x [[buffer(0)]], device const float *
     for (uint i = 0; i < n; ++i) yr[i] = (xr[i] * inv) * wr[i];
 }
 
+// rmsnorm with ONE shared weight vector (head norms, ssm_norm).
+kernel void q4_rmsnorm_shared(device const float *x [[buffer(0)]], device const float *w [[buffer(1)]],
+                              device float *out [[buffer(2)]], constant uint &n [[buffer(3)]],
+                              constant float &eps [[buffer(4)]], uint r [[thread_position_in_grid]]) {
+    device const float *xr = x + r * n;
+    device float *yr = out + r * n;
+    float s = 0.0f;
+    for (uint i = 0; i < n; ++i) s = fma(xr[i], xr[i], s);
+    float inv = 1.0f / sqrt(s / float(n) + eps);
+    for (uint i = 0; i < n; ++i) yr[i] = (xr[i] * inv) * w[i];
+}
+
 // hc_norm4: 4 streams x D, one thread per stream.
 kernel void q4_hc_norm4(device const float *res [[buffer(0)]], device const float *w [[buffer(1)]],
                         device float *xn [[buffer(2)]], constant uint &D [[buffer(3)]],

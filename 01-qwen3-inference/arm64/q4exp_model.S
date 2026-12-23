@@ -40,7 +40,7 @@ q4_ptr_emb:    adrl x0, q4_emb; ret
     .global q4_row_bytes, q4_tensor, q4_tensor_dtype
     .global q4_proj_role, q4_proj_f32_role, q4_hc_read, q4_hc_write
     .global q4_gdn, conv1d_silu_gdn, q4_moe, q4_qsa, q4_ple, q4_forward
-    .global q4_qg, q4_k, q4_v, q4_iq, q4_R, q4_attn_o, q4_ssm, q4_guq, q4_sh, q4_up, q4_gt, q4_logits, q4_dbg, q4_eps, q4_stop_layer, q4_stop_stage, q4_stop_stagelayer, q4_res, q4_qry, q4_nrm, q4_ple_conv, q4_emb, q4_embq, q4_key, q4_val, q4_gated, q4_ple_out, q4_ple_rows, q4_xq, q4_ba, q4_co, q4_qkvz, q4_qn, q4_kn, q4_conv_seq, q4_gdn_g, q4_gdn_beta, q4_emb, q4_xn, q4_xnq, q4_li, q4_lo, q4_gate, q4_x, q4_o, q4_inj, q4_xn, q4_gate, q4_qkvz, q4_co, q4_sel, q4_w, q4_gu, q4_down
+    .global q4_cells, q4_scores, q4_q16, q4_g16, q4_inv_freq, q4_cos, q4_sin, q4_ple_h, q4_toks, q4_ple_rows, q4_kcache, q4_vcache, q4_ikr_hist, q4_ip, q4_qg, q4_k, q4_v, q4_iq, q4_R, q4_attn_o, q4_ssm, q4_guq, q4_sh, q4_up, q4_gt, q4_logits, q4_dbg, q4_eps, q4_stop_layer, q4_stop_stage, q4_stop_stagelayer, q4_res, q4_qry, q4_nrm, q4_ple_conv, q4_emb, q4_embq, q4_key, q4_val, q4_gated, q4_ple_out, q4_ple_rows, q4_xq, q4_ba, q4_co, q4_qkvz, q4_qn, q4_kn, q4_conv_seq, q4_gdn_g, q4_gdn_beta, q4_emb, q4_xn, q4_xnq, q4_li, q4_lo, q4_gate, q4_x, q4_o, q4_inj, q4_xn, q4_gate, q4_qkvz, q4_co, q4_sel, q4_w, q4_gu, q4_down
 
 
 /* q4_init(x0=idx, x1=f0, x2=f1) -> x0=0 or -1 */
@@ -104,6 +104,13 @@ q4_init:
     adrl    x17, q4_stop_layer
     mov     w9, #-1
     str     w9, [x17]
+    /* no prior tokens yet: q4_toks[0..3] = -1 (PLE EOS padding) */
+    adrl    x17, q4_toks
+    mov     x9, #-1
+    str     x9, [x17, #0]
+    str     x9, [x17, #8]
+    str     x9, [x17, #16]
+    str     x9, [x17, #24]
     adrl    x17, q4_qsa_cfg
     mov     x9, #0
     str     x9, [x17, #0]                /* cell_len (set per call) */
@@ -730,27 +737,32 @@ q4_proj_f32_role:
  * inv_freq[i] = theta^(-2*i/rdim) as double; cos/sin(pos*inv_freq[i]) as f32.
  * Uses q4_inv_freq (32 doubles) computed once from q4_theta in q4_init. */
 q4_compute_rope_cs:
-    stp     x19, x20, [sp, #-32]!
-    str     x30, [sp, #16]
-    mov     x19, x2
-    mov     x20, x3
-    lsr     x9, x1, #1                  /* half = rdim/2 */
-    adrl    x10, q4_inv_freq
-    mov     x11, #0
+    stp     x19, x20, [sp, #-64]!
+    stp     x21, x22, [sp, #16]
+    stp     x23, x24, [sp, #32]
+    str     x30, [sp, #48]
+    mov     x19, x2                     /* cos out */
+    mov     x20, x3                     /* sin out */
+    mov     x21, x0                     /* pos (x0/x9 are clobbered by fast_sincos_f64) */
+    lsr     x22, x1, #1                 /* half = rdim/2 */
+    adrl    x23, q4_inv_freq
+    mov     x24, #0
 1:
-    ldr     d0, [x10, x11, lsl #3]
-    scvtf   d1, x0
+    ldr     d0, [x23, x24, lsl #3]
+    scvtf   d1, x21
     fmul    d0, d1, d0
-    bl      fast_sincos_f64             /* d0=sin, d1=cos */
+    bl      fast_sincos_f64             /* d0=sin, d1=cos; clobbers x0, x9 */
     fcvt    s0, d0
     fcvt    s1, d1
-    str     s0, [x20, x11, lsl #2]
-    str     s1, [x19, x11, lsl #2]
-    add     x11, x11, #1
-    cmp     x11, x9
+    str     s0, [x20, x24, lsl #2]
+    str     s1, [x19, x24, lsl #2]
+    add     x24, x24, #1
+    cmp     x24, x22
     b.ne    1b
-    ldr     x30, [sp, #16]
-    ldp     x19, x20, [sp], #32
+    ldr     x30, [sp, #48]
+    ldp     x23, x24, [sp, #32]
+    ldp     x21, x22, [sp, #16]
+    ldp     x19, x20, [sp], #64
     ret
 
 /* memcpy64(dst x0, src x1, bytes x2) */
@@ -1335,21 +1347,23 @@ q4_qsa:
     mov     x4, #256
     mov     x5, #64
     bl      rope_partial
-    /* cache offset for this layer and pos */
+    /* cache layer base; qsa_attn indexes cells[t]*2048 from the base,
+     * so the per-pos offset must only be added for the writes below */
     mov     x9, #131072                /* 64 * 2 * 256 * 4 */
     mul     x10, x23, x9
+    adrl    x24, q4_kcache
+    add     x24, x24, x10              /* kcache layer base */
+    adrl    x25, q4_vcache
+    add     x25, x25, x10              /* vcache layer base */
     mov     x11, #2048                 /* 2 * 256 * 4 */
     mul     x12, x22, x11
-    add     x10, x10, x12
-    adrl    x24, q4_kcache
-    add     x24, x24, x10
-    adrl    x25, q4_vcache
-    add     x25, x25, x10
-    mov     x0, x24
-    adrl    x1, q4_k
+    add     x26, x24, x12              /* write slot for this pos */
+    add     x27, x25, x12
+    mov     x0, x26
+    adrl    x1, q4_kn                    /* cache stores normalized + RoPE'd k */
     mov     x2, x11
     bl      memcpy64
-    mov     x0, x25
+    mov     x0, x27
     adrl    x1, q4_v
     mov     x2, x11
     bl      memcpy64
@@ -1787,24 +1801,29 @@ q4_forward:
     adrl    x26, q4_eos
     ldr     x27, [x26]
     mov     x28, #-1                     /* cut flag */
+    /* ctx[1] = prev, or EOS when absent / prev == EOS */
     cmp     x23, #0
-    b.lt    1f
+    b.lt    7f
     cmp     x23, x27
-    b.eq    1f
+    b.eq    7f
+    str     x23, [x25, #8]
     mov     x28, #0
-1:
-    csel    x9, x23, x27, eq
-    str     x9, [x25, #8]
+    b       8f
+7:
+    str     x27, [x25, #8]
+8:
+    /* ctx[2] = prev2, or EOS when cut / absent / prev2 == EOS */
     cmp     x28, #0
-    b.ne    2f
+    b.ne    5f
     cmp     x24, #0
-    b.lt    2f
+    b.lt    5f
     cmp     x24, x27
-    b.eq    2f
-    mov     x28, #0
-2:
-    csel    x9, x24, x27, eq
-    str     x9, [x25, #16]
+    b.eq    5f
+    str     x24, [x25, #16]
+    b       6f
+5:
+    str     x27, [x25, #16]
+6:
     /* embed: dequant_row_iq4_nl(tok_embd + tok*1152, q4_emb, 2048) */
     mov     x0, #1
     mov     x1, #-1
@@ -1836,7 +1855,7 @@ q4_forward:
     adrl    x24, q4_rec_mask
     ldr     x24, [x24]
     adrl    x26, q4_ple_layer
-    ldr     x26, [x26]
+    ldr     w26, [x26]                   /* 32-bit: .word, do not read 8 bytes */
 .Lfw_layer:
     mov     w28, #0                      /* effective stop stage for this layer */
     adrl    x10, q4_stop_stagelayer

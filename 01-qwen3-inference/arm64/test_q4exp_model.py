@@ -95,6 +95,20 @@ const float* t_sh(void){ return q4_sh; }
 const float* t_guq(void){ return q4_guq; }
 const float* t_embq(void){ return q4_embq; }
 const float* t_val(void){ return q4_val; }
+extern float q4_ssm[] __asm__("q4_ssm");
+extern unsigned long long q4_ple_h[] __asm__("q4_ple_h");
+extern unsigned long long q4_toks[] __asm__("q4_toks");
+extern unsigned q4_cells[] __asm__("q4_cells");
+extern float q4_scores[] __asm__("q4_scores");
+extern float q4_q16[] __asm__("q4_q16");
+extern float q4_g16[] __asm__("q4_g16");
+extern double q4_inv_freq[] __asm__("q4_inv_freq");
+extern float q4_cos[] __asm__("q4_cos");
+extern float q4_sin[] __asm__("q4_sin");
+extern float q4_kcache[] __asm__("q4_kcache");
+extern float q4_vcache[] __asm__("q4_vcache");
+extern float q4_ikr_hist[] __asm__("q4_ikr_hist");
+extern float q4_ip[] __asm__("q4_ip");
 extern float q4_qg[] __asm__("q4_qg");
 extern float q4_k[] __asm__("q4_k");
 extern float q4_v[] __asm__("q4_v");
@@ -107,6 +121,20 @@ const float* t_v(void){ return q4_v; }
 const float* t_iq(void){ return q4_iq; }
 const float* t_R(void){ return q4_R; }
 const float* t_attn_o(void){ return q4_attn_o; }
+const float* t_ssm(void){ return q4_ssm; }
+const unsigned long long* t_ple_h(void){ return q4_ple_h; }
+const unsigned long long* t_toks(void){ return q4_toks; }
+const unsigned* t_cells(void){ return q4_cells; }
+const float* t_scores(void){ return q4_scores; }
+const float* t_q16(void){ return q4_q16; }
+const float* t_g16(void){ return q4_g16; }
+const double* t_inv(void){ return q4_inv_freq; }
+const float* t_cos(void){ return q4_cos; }
+const float* t_sin(void){ return q4_sin; }
+const float* t_kcache(void){ return q4_kcache; }
+const float* t_vcache(void){ return q4_vcache; }
+const float* t_ikr(void){ return q4_ikr_hist; }
+const float* t_ip(void){ return q4_ip; }
 const float* t_qry(void){ return q4_qry; }
 const float* t_key(void){ return q4_key; }
 const float* t_gated(void){ return q4_gated; }
@@ -164,7 +192,7 @@ class Lib:
         self.lib.t_set_stop.argtypes = [ctypes.c_int]
         self.lib.t_set_stage.argtypes = [ctypes.c_int]
         self.lib.t_set_stagelayer.argtypes = [ctypes.c_int]
-        for name in ("t_res", "t_qry", "t_nrm", "t_ple_conv", "t_embq", "t_guq", "t_emb", "t_key", "t_val", "t_gated", "t_ple_out", "t_ple_rows", "t_logits", "t_gt", "t_up", "t_gu", "t_down", "t_sh", "t_xq", "t_gg", "t_gb", "t_ba", "t_co", "t_qkvz", "t_qn", "t_kn", "t_conv", "t_emb", "t_xn", "t_li", "t_lo", "t_gate", "t_x", "t_o", "t_inj", "t_sel", "t_w", "t_qg", "t_k", "t_v", "t_iq", "t_R", "t_attn_o"):
+        for name in ("t_res", "t_qry", "t_nrm", "t_ple_conv", "t_embq", "t_guq", "t_emb", "t_key", "t_val", "t_gated", "t_ple_out", "t_ple_rows", "t_logits", "t_gt", "t_up", "t_gu", "t_down", "t_sh", "t_xq", "t_gg", "t_gb", "t_ba", "t_co", "t_qkvz", "t_qn", "t_kn", "t_conv", "t_emb", "t_xn", "t_li", "t_lo", "t_gate", "t_x", "t_o", "t_inj", "t_sel", "t_w", "t_qg", "t_k", "t_v", "t_iq", "t_R", "t_attn_o", "t_ssm", "t_ple_h", "t_toks", "t_cells", "t_scores", "t_q16", "t_g16", "t_inv", "t_cos", "t_sin", "t_kcache", "t_vcache", "t_ikr", "t_ip"):
             getattr(self.lib, name).restype = ctypes.c_void_p
 
 
@@ -286,6 +314,21 @@ def main():
         gap = float(logits[top[1]] - logits[top[0]])
         assert abs(gap - 1.7268) < 1e-3, f"top1-top2 gap mismatch: {gap}"
         print(f"PASS q4_forward 40-layer parity: top1=10417 gap={gap:.6f}")
+
+        # multi-token greedy decode (exercises GDN conv/SSM, QSA caches, PLE history)
+        # fresh instance: the parity check above already advanced recurrent state
+        greedy_dir = pathlib.Path(temp) / "greedy"
+        greedy_dir.mkdir()
+        lib2 = Lib(greedy_dir)
+        assert lib2.lib.t_init(idx_addr, f0_addr, f1_addr) == 0
+        ref_ids = [10417, 313, 198, 220, 2940, 25]
+        tok, ids = 9707, []
+        for pos in range(len(ref_ids)):
+            lib2.lib.t_forward(tok, pos, logits.ctypes.data)
+            tok = int(np.argmax(logits))
+            ids.append(tok)
+        assert ids == ref_ids, f"greedy ids {ids} != qwen4_ref.py {ref_ids}"
+        print(f"PASS q4_forward greedy decode: {' '.join(map(str, ids))}")
 
 
 if __name__ == "__main__":

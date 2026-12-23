@@ -204,7 +204,7 @@ class Qwen4Metal:
         u8 = lambda n: self.gpu.buffer(np.zeros(n, np.uint8))
         self.b = {
             "res": f32(8192), "xn": f32(8192), "li": f32(260), "lo": f32(256),
-            "lo_silu": f32(256), "gate": f32(8192), "x": f32(2048), "o": f32(4096),
+            "lo_silu": f32(256), "gate": f32(8192), "x": f32(2048), "o": f32(4096), "o2": f32(2048),
             "inj": f32(4), "qkvz": f32(12288), "ba": f32(64), "co": f32(8192),
             "qn": f32(2048), "kn": f32(2048), "beta": f32(32), "g": f32(32),
             "zsig": f32(4096), "qg": f32(8192), "q16": f32(4096), "g16": f32(4096),
@@ -270,8 +270,9 @@ class Qwen4Metal:
         M = (1 << 64) - 1
         ctx = [toks[0]]
         cut = False
+        # self.toks is newest-first: [cur, prev, prev2]
         for s in range(1, self.ple_n):
-            tok = None if cut or len(toks) - 1 - s < 0 or toks[-1 - s] < 0 else toks[-1 - s]
+            tok = None if cut or s >= len(toks) or toks[s] < 0 else toks[s]
             cut = cut or tok is None or tok == self.ple_eos
             ctx.append(self.ple_eos if cut else tok)
         rows = []
@@ -364,11 +365,12 @@ class Qwen4Metal:
         g.encode("q4_vec_sigmoid", [b["qkvz"], b["zsig"]], [c_uint(4096)], [4096, 1, 1],
                  offsets=[32768, 0, 0])
         for h in range(32):
-            g.encode("q4_rmsnorm", [b["o"], W34, b["o"]],
+            g.encode("q4_rmsnorm_shared", [b["o"], W34, b["o"]],
                      [c_uint(128), c_float(self.EPS)], [1, 1, 1],
                      offsets=[h * 512, off34, h * 512])
         g.encode("q4_vec_mul", [b["o"], b["zsig"], b["o"]], [c_uint(4096)], [4096, 1, 1])
-        self._gemv(36, l, b["o"], b["o"], 2048, 4096)
+        self._gemv(36, l, b["o"], b["o2"], 2048, 4096)
+        g.encode("q4_copy", [b["o2"], b["o"]], [c_uint(2048)], [2048, 1, 1])
 
     def _qsa(self, l, ql, pos):
         g, b = self.gpu, self.b
@@ -377,7 +379,7 @@ class Qwen4Metal:
         g.encode("q4_qsa_deint", [b["qg"], b["q16"], b["g16"]],
                  [c_uint(16), c_uint(256)], [4096, 1, 1])
         W43, off43 = self._wbuf(43, l)
-        g.encode("q4_rmsnorm", [b["q16"], W43, b["q16"]],
+        g.encode("q4_rmsnorm_shared", [b["q16"], W43, b["q16"]],
                  [c_uint(256), c_float(self.EPS)], [16, 1, 1], offsets=[0, off43, 0])
         g.encode("q4_rope_partial", [b["q16"], b["cos"], b["sin"]],
                  [c_uint(16), c_uint(256), c_uint(64)], [16 * 32, 1, 1])
@@ -385,7 +387,7 @@ class Qwen4Metal:
         self._gemv(42, l, b["x"], b["v"], 512, 2048)
         W44, off44 = self._wbuf(44, l)
         g.encode("q4_copy", [b["k"], b["kn2"]], [c_uint(512)], [512, 1, 1])
-        g.encode("q4_rmsnorm", [b["kn2"], W44, b["kn2"]],
+        g.encode("q4_rmsnorm_shared", [b["kn2"], W44, b["kn2"]],
                  [c_uint(256), c_float(self.EPS)], [2, 1, 1], offsets=[0, off44, 0])
         g.encode("q4_rope_partial", [b["kn2"], b["cos"], b["sin"]],
                  [c_uint(2), c_uint(256), c_uint(64)], [2 * 32, 1, 1])
@@ -396,7 +398,7 @@ class Qwen4Metal:
                  offsets=[0, coff, 0])
         self._gemv(50, l, b["x"], b["iq"], 512, 2048)
         W52, off52 = self._wbuf(52, l)
-        g.encode("q4_rmsnorm", [b["iq"], W52, b["iq"]],
+        g.encode("q4_rmsnorm_shared", [b["iq"], W52, b["iq"]],
                  [c_uint(128), c_float(self.EPS)], [4, 1, 1], offsets=[0, off52, 0])
         g.encode("q4_rope_partial", [b["iq"], b["cos"], b["sin"]],
                  [c_uint(4), c_uint(128), c_uint(64)], [4 * 32, 1, 1])
@@ -410,7 +412,7 @@ class Qwen4Metal:
             self._rope_cs(pos - 3, b["cos2"], b["sin2"])
             g.encode("q4_pool_pk", [b["ikr_hist"], W53, b["cos2"], b["sin2"], b["pk"]],
                      [c_uint(ql), c_uint(pos)], [128, 1, 1], offsets=[0, off53, 0, 0, 0])
-            g.encode("q4_rmsnorm", [b["pk"], W53, b["pk"]],
+            g.encode("q4_rmsnorm_shared", [b["pk"], W53, b["pk"]],
                      [c_uint(128), c_float(self.EPS)], [1, 1, 1])
             g.encode("q4_rope_partial", [b["pk"], b["cos2"], b["sin2"]],
                      [c_uint(1), c_uint(128), c_uint(64)], [32, 1, 1])
