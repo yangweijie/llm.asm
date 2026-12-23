@@ -47,6 +47,10 @@ static inline uint q4_row_bytes(uint dtype, uint K) {
 }
 
 // Accumulate dot(dequant(W_row), x) for a single row of any GGML block type.
+static inline uint q4_u32_c(constant const uchar *p) {
+    return uint(p[0]) | (uint(p[1]) << 8) | (uint(p[2]) << 16) | (uint(p[3]) << 24);
+}
+
 static inline float q4_dot_block(device const uchar *b, device const float *x, uint dtype, uint j0) {
     float acc = 0.0f;
     switch (dtype) {
@@ -154,13 +158,30 @@ static inline float q4_dot_block(device const uchar *b, device const float *x, u
                 uint qh = q4_u16(b + 34u + 2u * ib);
                 float dl = d * (2.0f * float((qh >> 12) & 7u) + 1.0f);
                 float delta = ((qh & 0x8000u) != 0u) ? -0.125f : 0.125f;
+                uint qs4 = q4_u32(b + 2u + 4u * ib);
                 for (uint il = 0; il < 4u; ++il) {
-                    uint idx = uint(b[2u + 4u * ib + il]) | (((qh >> (3u * il)) & 7u) << 8);
-                    for (uint j = 0; j < 8u; ++j) {
-                        float g = float(int((signed char)iq1s_grid[idx * 8u + j]));
-                        float w = dl * (g + delta);
-                        acc = fma(w, x[j0 + 32u * ib + 8u * il + j], acc);
-                    }
+                    uint idx = ((qs4 >> (8u * il)) & 255u) | (((qh >> (3u * il)) & 7u) << 8);
+                    uint lo = q4_u32_c(iq1s_grid + idx * 8u);
+                    uint hi = q4_u32_c(iq1s_grid + idx * 8u + 4u);
+                    float g0 = float(int((signed char)(lo & 255u)));
+                    float g1 = float(int((signed char)((lo >> 8) & 255u)));
+                    float g2 = float(int((signed char)((lo >> 16) & 255u)));
+                    float g3 = float(int((signed char)((lo >> 24) & 255u)));
+                    float g4 = float(int((signed char)(hi & 255u)));
+                    float g5 = float(int((signed char)((hi >> 8) & 255u)));
+                    float g6 = float(int((signed char)((hi >> 16) & 255u)));
+                    float g7 = float(int((signed char)((hi >> 24) & 255u)));
+                    device const float *xp = x + j0 + 32u * ib + 8u * il;
+                    float a0 = xp[0], a1 = xp[1], a2 = xp[2], a3 = xp[3];
+                    float a4 = xp[4], a5 = xp[5], a6 = xp[6], a7 = xp[7];
+                    float w0 = dl * (g0 + delta), w1 = dl * (g1 + delta);
+                    float w2 = dl * (g2 + delta), w3 = dl * (g3 + delta);
+                    float w4 = dl * (g4 + delta), w5 = dl * (g5 + delta);
+                    float w6 = dl * (g6 + delta), w7 = dl * (g7 + delta);
+                    acc = fma(w0, a0, acc); acc = fma(w1, a1, acc);
+                    acc = fma(w2, a2, acc); acc = fma(w3, a3, acc);
+                    acc = fma(w4, a4, acc); acc = fma(w5, a5, acc);
+                    acc = fma(w6, a6, acc); acc = fma(w7, a7, acc);
                 }
             }
             break;
@@ -944,14 +965,37 @@ static inline float2 q4_dot_block2(device const uchar *b, device const float *x,
                 uint qh = q4_u16(b + 34u + 2u * ib);
                 float dl = d * (2.0f * float((qh >> 12) & 7u) + 1.0f);
                 float delta = ((qh & 0x8000u) != 0u) ? -0.125f : 0.125f;
+                uint qs4 = q4_u32(b + 2u + 4u * ib);
                 for (uint il = 0; il < 4u; ++il) {
-                    uint idx = uint(b[2u + 4u * ib + il]) | (((qh >> (3u * il)) & 7u) << 8);
-                    for (uint j = 0; j < 8u; ++j) {
-                        float g = float(int((signed char)iq1s_grid[idx * 8u + j]));
-                        float w = dl * (g + delta);
-                        acc = fma(w, x[j0 + 32u * ib + 8u * il + j], acc);
-                        acc1 = fma(w, x1[j0 + 32u * ib + 8u * il + j], acc1);
-                    }
+                    uint idx = ((qs4 >> (8u * il)) & 255u) | (((qh >> (3u * il)) & 7u) << 8);
+                    uint lo = q4_u32_c(iq1s_grid + idx * 8u);
+                    uint hi = q4_u32_c(iq1s_grid + idx * 8u + 4u);
+                    float g0 = float(int((signed char)(lo & 255u)));
+                    float g1 = float(int((signed char)((lo >> 8) & 255u)));
+                    float g2 = float(int((signed char)((lo >> 16) & 255u)));
+                    float g3 = float(int((signed char)((lo >> 24) & 255u)));
+                    float g4 = float(int((signed char)(hi & 255u)));
+                    float g5 = float(int((signed char)((hi >> 8) & 255u)));
+                    float g6 = float(int((signed char)((hi >> 16) & 255u)));
+                    float g7 = float(int((signed char)((hi >> 24) & 255u)));
+                    device const float *xp = x + j0 + 32u * ib + 8u * il;
+                    device const float *xp1 = x1 + j0 + 32u * ib + 8u * il;
+                    float a0 = xp[0], a1 = xp[1], a2 = xp[2], a3 = xp[3];
+                    float a4 = xp[4], a5 = xp[5], a6 = xp[6], a7 = xp[7];
+                    float b0 = xp1[0], b1 = xp1[1], b2 = xp1[2], b3 = xp1[3];
+                    float b4 = xp1[4], b5 = xp1[5], b6 = xp1[6], b7 = xp1[7];
+                    float w0 = dl * (g0 + delta), w1 = dl * (g1 + delta);
+                    float w2 = dl * (g2 + delta), w3 = dl * (g3 + delta);
+                    float w4 = dl * (g4 + delta), w5 = dl * (g5 + delta);
+                    float w6 = dl * (g6 + delta), w7 = dl * (g7 + delta);
+                    acc = fma(w0, a0, acc); acc1 = fma(w0, b0, acc1);
+                    acc = fma(w1, a1, acc); acc1 = fma(w1, b1, acc1);
+                    acc = fma(w2, a2, acc); acc1 = fma(w2, b2, acc1);
+                    acc = fma(w3, a3, acc); acc1 = fma(w3, b3, acc1);
+                    acc = fma(w4, a4, acc); acc1 = fma(w4, b4, acc1);
+                    acc = fma(w5, a5, acc); acc1 = fma(w5, b5, acc1);
+                    acc = fma(w6, a6, acc); acc1 = fma(w6, b6, acc1);
+                    acc = fma(w7, a7, acc); acc1 = fma(w7, b7, acc1);
                 }
             }
             break;
