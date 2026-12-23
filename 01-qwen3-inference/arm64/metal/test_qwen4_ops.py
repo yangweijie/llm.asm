@@ -179,7 +179,29 @@ def main():
     wr = p[order] / p[order].sum()
     assert np.array_equal(sel, order), f"moe_route sel {sel} vs {order}"
     check("q4_moe_route w", ww3, wr.astype(np.float32))
-    print("PASS all qwen4 Metal norm/activation/hc/ple/gdn/moe ops")
+
+    # qsa_attn
+    qh_nh, qh_nkv, qh_hd, cl = 16, 2, 256, 5
+    qq2 = rng.normal(0, 0.5, (qh_nh, qh_hd)).astype(np.float32)
+    gg2 = rng.normal(0, 1, (qh_nh, qh_hd)).astype(np.float32)
+    kc = rng.normal(0, 0.5, (8, qh_nkv, qh_hd)).astype(np.float32)
+    vc = rng.normal(0, 0.5, (8, qh_nkv, qh_hd)).astype(np.float32)
+    cells = np.array([0, 2, 3, 5, 7], np.uint32)
+    scale = np.float32(0.0625)
+    grp = qh_nh // qh_nkv
+    want_a = np.zeros((qh_nh, qh_hd), np.float32)
+    for h in range(qh_nh):
+        kv = h // grp
+        sc = np.array([np.dot(kc[t, kv], qq2[h]) * scale for t in cells], np.float32)
+        p = np.exp(sc - sc.max()); p /= p.sum()
+        o = sum(p[i] * vc[cells[i], kv] for i in range(cl))
+        want_a[h] = o * sig(gg2[h])
+    bqo = gpu.buffer(np.zeros((qh_nh, qh_hd), np.float32))
+    gpu.run("q4_qsa_attn", [gpu.buffer(qq2), gpu.buffer(gg2), gpu.buffer(kc), gpu.buffer(vc),
+                            gpu.buffer(cells), bqo],
+            [u(cl), u(qh_nh), u(qh_nkv), u(qh_hd), fl(scale)], [qh_nh, 1, 1], [1, 1, 1])
+    check("q4_qsa_attn", np.frombuffer(gpu.read(bqo, qh_nh * qh_hd * 4), np.float32).reshape(qh_nh, qh_hd), want_a)
+    print("PASS all qwen4 Metal norm/activation/hc/ple/gdn/moe/qsa ops")
 
 
 if __name__ == "__main__":

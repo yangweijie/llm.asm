@@ -477,3 +477,40 @@ kernel void q4_moe_route(device const float *logits [[buffer(0)]], device uint *
     }
     for (uint k = 0; k < topk; ++k) w[k] = w[k] / psum;
 }
+
+// QSA attention over selected cells (hd=256, GQA 16/2, sigmoid output gate).
+// One thread per query head; kcache/vcache layout [t, nkv, hd] float32.
+kernel void q4_qsa_attn(device const float *q [[buffer(0)]], device const float *gate [[buffer(1)]],
+                        device const float *kcache [[buffer(2)]], device const float *vcache [[buffer(3)]],
+                        device const uint *cells [[buffer(4)]], device float *out [[buffer(5)]],
+                        constant uint &cell_len [[buffer(6)]], constant uint &nh [[buffer(7)]],
+                        constant uint &nkv [[buffer(8)]], constant uint &hd [[buffer(9)]],
+                        constant float &scale [[buffer(10)]], uint h [[thread_position_in_grid]]) {
+    if (h >= nh) return;
+    uint grp = nh / nkv;
+    uint kv = h / grp;
+    uint stride = nkv * hd;
+    device const float *qh = q + h * hd;
+    device const float *gh = gate + h * hd;
+    device float *oh = out + h * hd;
+    // local scores (cell_len <= 2051 in the CPU workspace; sparse uses 2048)
+    float sc[2051];
+    float mx = -1e30f;
+    for (uint t = 0; t < cell_len; ++t) {
+        device const float *kc = kcache + cells[t] * stride + kv * hd;
+        float dot = 0.0f;
+        for (uint j = 0; j < hd; ++j) dot = fma(kc[j], qh[j], dot);
+        sc[t] = dot * scale;
+        mx = fmax(mx, sc[t]);
+    }
+    float sum = 0.0f;
+    for (uint t = 0; t < cell_len; ++t) { sc[t] = q4_fast_expf(sc[t] - mx); sum += sc[t]; }
+    for (uint t = 0; t < cell_len; ++t) sc[t] = sc[t] / sum;
+    for (uint j = 0; j < hd; ++j) oh[j] = 0.0f;
+    for (uint t = 0; t < cell_len; ++t) {
+        float p = sc[t];
+        device const float *vc = vcache + cells[t] * stride + kv * hd;
+        for (uint j = 0; j < hd; ++j) oh[j] = fma(p, vc[j], oh[j]);
+    }
+    for (uint j = 0; j < hd; ++j) oh[j] = oh[j] * q4_sigmoid(gh[j]);
+}
