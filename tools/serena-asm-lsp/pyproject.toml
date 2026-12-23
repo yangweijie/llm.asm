@@ -1,0 +1,15 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "serena-asm-lsp"
+version = "0.1.0"
+description = "Serena / solidlsp adapter for asm-lsp (.S/.s/.asm assembly sources)"
+requires-python = ">=3.11"
+
+[project.entry-points."solidlsp.language_server_registration"]
+asm = "serena_asm_lsp:register"
+
+[tool.setuptools.packages.find]
+include = ["serena_asm_lsp*"]

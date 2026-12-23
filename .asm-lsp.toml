@@ -1,0 +1,11 @@
+# asm-lsp configuration for llm.asm2 (Apple M4 / Darwin arm64 GAS assembly).
+# Symbol, hover, definition and reference features use gas + arm64 docs;
+# compiler-based diagnostics are disabled because the sources rely on
+# clang -Wa,-defsym,DARWIN=1 and local .include files.
+[default_config]
+assembler = "gas"
+instruction_set = "arm64"
+
+[opts]
+diagnostics = false
+default_diagnostics = false

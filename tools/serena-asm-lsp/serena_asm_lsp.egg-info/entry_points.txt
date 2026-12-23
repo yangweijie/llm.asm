@@ -1,0 +1,2 @@
+[solidlsp.language_server_registration]
+asm = serena_asm_lsp:register

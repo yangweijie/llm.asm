@@ -1,0 +1,7 @@
+pyproject.toml
+serena_asm_lsp/__init__.py
+serena_asm_lsp.egg-info/PKG-INFO
+serena_asm_lsp.egg-info/SOURCES.txt
+serena_asm_lsp.egg-info/dependency_links.txt
+serena_asm_lsp.egg-info/entry_points.txt
+serena_asm_lsp.egg-info/top_level.txt
