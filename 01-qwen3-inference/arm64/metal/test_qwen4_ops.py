@@ -127,7 +127,59 @@ def main():
     s = (key * qry).sum(axis=1) / np.sqrt(D)
     g = sig(np.sign(s) * np.sqrt(np.maximum(np.abs(s), 1e-6)))
     check("q4_ple_gate", gated, val[None, :] * g[:, None])
-    print("PASS all qwen4 Metal norm/activation/hc/ple ops")
+
+    # conv1d_silu (GDN)
+    C = 8192
+    seq = rng.normal(0, 0.5, (4, C)).astype(np.float32)
+    ww = rng.normal(0, 0.2, (4, C)).astype(np.float32)
+    co = np.zeros(C, np.float32)
+    bco = gpu.buffer(co)
+    gpu.run("q4_conv1d_silu", [gpu.buffer(seq), gpu.buffer(ww), bco], [u(C)], [C, 1, 1], [1, 1, 1])
+    co[:] = np.frombuffer(gpu.read(bco, co.nbytes), np.float32)
+    acc = (seq * ww).sum(axis=0)
+    check("q4_conv1d_silu", co, acc * sig(acc))
+
+    # ple_conv (dilated)
+    ww2 = rng.normal(0, 0.2, (C, 4)).astype(np.float32)
+    po = np.zeros(C, np.float32)
+    seq10 = rng.normal(0, 0.5, (10, C)).astype(np.float32)
+    bpo = gpu.buffer(po)
+    gpu.run("q4_ple_conv", [gpu.buffer(seq10), gpu.buffer(ww2), bpo], [u(C)], [C, 1, 1], [1, 1, 1])
+    po[:] = np.frombuffer(gpu.read(bpo, po.nbytes), np.float32)
+    acc2 = sum(ww2[:, k] * seq10[9 - 3 * k, :] for k in range(4))
+    check("q4_ple_conv", po, acc2 * sig(acc2))
+
+    # gdn_rec
+    qq = rng.normal(0, 0.5, 128).astype(np.float32)
+    kk = rng.normal(0, 0.5, 128).astype(np.float32)
+    vv = rng.normal(0, 0.5, 128).astype(np.float32)
+    S = rng.normal(0, 0.1, (128, 128)).astype(np.float32)
+    beta = np.float32(0.4); eg = np.float32(0.97)
+    bS = gpu.buffer(S.copy()); bo2 = gpu.buffer(np.zeros(128, np.float32))
+    gpu.run("q4_gdn_rec", [bS, gpu.buffer(qq), gpu.buffer(kk), gpu.buffer(vv), bo2],
+            [fl(beta), fl(eg)], [128, 1, 1], [1, 1, 1])
+    Sr = S * eg
+    mem = (kk[:, None] * Sr).sum(axis=0)
+    delta = (vv - mem) * beta
+    Sr = Sr + kk[:, None] * delta[None, :]
+    out2 = (qq[:, None] * Sr).sum(axis=0) * np.float32(1.0 / np.sqrt(128.0))
+    check("q4_gdn_rec out", np.frombuffer(gpu.read(bo2, 128 * 4), np.float32), out2)
+    check("q4_gdn_rec S", np.frombuffer(gpu.read(bS, S.nbytes), np.float32).reshape(128, 128), Sr)
+
+    # moe_route
+    E, topk = 256, 8
+    lg = rng.normal(0, 3, E).astype(np.float32)
+    sel = np.zeros(topk, np.uint32); ww3 = np.zeros(topk, np.float32)
+    bsel = gpu.buffer(sel); bw3 = gpu.buffer(ww3)
+    gpu.run("q4_moe_route", [gpu.buffer(lg), bsel, bw3], [u(E), u(topk)], [1, 1, 1], [1, 1, 1])
+    sel[:] = np.frombuffer(gpu.read(bsel, sel.nbytes), np.uint32)
+    ww3[:] = np.frombuffer(gpu.read(bw3, ww3.nbytes), np.float32)
+    p = np.exp(lg - lg.max()).astype(np.float64); p /= p.sum()
+    order = np.argsort(-p, kind="stable")[:topk]
+    wr = p[order] / p[order].sum()
+    assert np.array_equal(sel, order), f"moe_route sel {sel} vs {order}"
+    check("q4_moe_route w", ww3, wr.astype(np.float32))
+    print("PASS all qwen4 Metal norm/activation/hc/ple/gdn/moe ops")
 
 
 if __name__ == "__main__":

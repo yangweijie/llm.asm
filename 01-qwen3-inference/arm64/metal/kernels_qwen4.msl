@@ -397,3 +397,83 @@ kernel void q4_ple_gate(device const float *key [[buffer(0)]], device const floa
     device float *y = gated + c * D;
     for (uint i = 0; i < D; ++i) y[i] = val[i] * g;
 }
+
+// ---------------------------------------------------------------------------
+// GDN conv / recurrence and MoE routing kernels (M8.2c).
+// ---------------------------------------------------------------------------
+
+// conv1d_silu(seq[4,C], w[4,C], out[C]): sum_k seq[k*C+i]*w[k*C+i], SiLU.
+kernel void q4_conv1d_silu(device const float *seq [[buffer(0)]], device const float *w [[buffer(1)]],
+                           device float *out [[buffer(2)]], constant uint &C [[buffer(3)]],
+                           uint i [[thread_position_in_grid]]) {
+    if (i >= C) return;
+    float acc = 0.0f;
+    for (uint k = 0; k < 4u; ++k) acc = fma(seq[k * C + i], w[k * C + i], acc);
+    out[i] = acc * q4_sigmoid(acc);
+}
+
+// PLE dilated conv: sum_k seq[(9-3*k)*C+i] * w[i*4+k], SiLU.
+kernel void q4_ple_conv(device const float *seq [[buffer(0)]], device const float *w [[buffer(1)]],
+                        device float *out [[buffer(2)]], constant uint &C [[buffer(3)]],
+                        uint i [[thread_position_in_grid]]) {
+    if (i >= C) return;
+    float acc = 0.0f;
+    for (uint k = 0; k < 4u; ++k) {
+        uint row = 9u - 3u * k;
+        acc = fma(seq[row * C + i], w[i * 4u + k], acc);
+    }
+    out[i] = acc * q4_sigmoid(acc);
+}
+
+// gdn_rec_head: DeltaNet 128x128 state recurrence, one thread per column j.
+// S[i*128+j] updated in place; q,k,v,out are 128 floats; eg=exp(g), beta scalars.
+kernel void q4_gdn_rec(device float *S [[buffer(0)]], device const float *q [[buffer(1)]],
+                       device const float *k [[buffer(2)]], device const float *v [[buffer(3)]],
+                       device float *out [[buffer(4)]], constant float &beta [[buffer(5)]],
+                       constant float &eg [[buffer(6)]], uint j [[thread_position_in_grid]]) {
+    if (j >= 128u) return;
+    float mem = 0.0f;
+    for (uint i = 0; i < 128u; ++i) {
+        uint ofs = i * 128u + j;
+        float s = S[ofs] * eg;
+        S[ofs] = s;
+        mem = fma(k[i], s, mem);
+    }
+    float delta = (v[j] - mem) * beta;
+    for (uint i = 0; i < 128u; ++i) {
+        uint ofs = i * 128u + j;
+        S[ofs] = fma(k[i], delta, S[ofs]);
+    }
+    float acc = 0.0f;
+    for (uint i = 0; i < 128u; ++i) acc = fma(q[i], S[i * 128u + j], acc);
+    out[j] = acc * 0.08838834764831845f;  // 1/sqrt(128)
+}
+
+// moe_route: stable softmax + top-8 (one thread, strict >, lowest index wins).
+kernel void q4_moe_route(device const float *logits [[buffer(0)]], device uint *sel [[buffer(1)]],
+                         device float *w [[buffer(2)]], constant uint &E [[buffer(3)]],
+                         constant uint &topk [[buffer(4)]], uint tid [[thread_position_in_grid]]) {
+    if (tid != 0u) return;
+    float mx = logits[0];
+    for (uint i = 1; i < E; ++i) mx = fmax(mx, logits[i]);
+    float sum = 0.0f;
+    for (uint i = 0; i < E; ++i) sum += q4_fast_expf(logits[i] - mx);
+    uint chosen[8];
+    float psum = 0.0f;
+    for (uint k = 0; k < topk; ++k) {
+        int best = -1;
+        float bp = -1.0f;
+        for (uint i = 0; i < E; ++i) {
+            bool used = false;
+            for (uint m = 0; m < k; ++m) used = used || (chosen[m] == i);
+            if (used) continue;
+            float pr = q4_fast_expf(logits[i] - mx) / sum;
+            if (pr > bp) { bp = pr; best = int(i); }
+        }
+        chosen[k] = uint(best);
+        sel[k] = uint(best);
+        w[k] = bp;
+        psum += bp;
+    }
+    for (uint k = 0; k < topk; ++k) w[k] = w[k] / psum;
+}
