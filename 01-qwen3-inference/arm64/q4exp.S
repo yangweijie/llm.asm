@@ -25,7 +25,7 @@
     .global dequant_row_bf16, dequant_row_iq4_nl, dequant_row_iq1_s
     .global dequant_row_iq1_m, dequant_row_iq2_xxs, dequant_row_iq2_xs
     .global matmul_iq1_s, matmul_iq1_m, matmul_iq2_xxs, matmul_iq2_xs
-    .global gdn_rec_head, conv1d_silu, q4exp_expf, rmsnorm_f32
+    .global gdn_rec_head, conv1d_silu, q4exp_expf, rmsnorm_f32, moe_route
 
     .macro adrl reg, sym
     .ifdef DARWIN
@@ -871,6 +871,106 @@ rmsnorm_f32:
     subs    x6, x6, #1
     b.ne    .Lrms_out
 .Lrms_ret:
+    ret
+
+
+/* ---------------------------------------------------------------------------
+ * MoE routing: softmax over E logits, stable top-8, renormalized weights.
+ * moe_route(x0=logits (f32 E), x1=sel (u32 8), x2=w (f32 8), x3=E)
+ * Spec (float32):
+ *   mx = max(logits)                                   (first occurrence)
+ *   p[i] = fl(fast_expf(fl(logits[i] - mx)))
+ *   sum = fl(sum + p[i]) over i ascending from +0.0f; p[i] = fl(p[i] / sum)
+ *   sel[k]: k = 0..7, argmax over unused entries, strict >, lowest index wins
+ *           (chosen entries are set to -1.0f)
+ *   wsum = fl(sum of the 8 selected p) ascending; w[k] = fl(p[sel[k]] / wsum)
+ * Uses a stack buffer for p (16-byte aligned); keeps LR around the expf calls.
+ * Clobbers x4-x8, x10-x12, s0-s3, s7, s8, NZCV.
+ * ------------------------------------------------------------------------- */
+moe_route:
+    str     x30, [sp, #-16]!
+    lsl     x4, x3, #2
+    add     x4, x4, #15
+    bic     x4, x4, #15
+    sub     sp, sp, x4
+    /* mx */
+    ldr     s7, [x0]
+    mov     x5, #1
+.Lmr_max:
+    cmp     x5, x3
+    b.hs    .Lmr_max_done
+    ldr     s1, [x0, x5, lsl #2]
+    fcmp    s1, s7
+    b.le    .Lmr_max_next
+    fmov    s7, s1
+.Lmr_max_next:
+    add     x5, x5, #1
+    b       .Lmr_max
+.Lmr_max_done:
+    /* p[i] = exp(logits[i] - mx), sum */
+    fmov    s8, wzr
+    mov     x5, #0
+.Lmr_exp:
+    ldr     s1, [x0, x5, lsl #2]
+    fsub    s0, s1, s7
+    bl      q4exp_expf
+    str     s0, [sp, x5, lsl #2]
+    fadd    s8, s8, s0
+    add     x5, x5, #1
+    cmp     x5, x3
+    b.ne    .Lmr_exp
+    /* p[i] /= sum */
+    mov     x5, #0
+.Lmr_norm:
+    ldr     s1, [sp, x5, lsl #2]
+    fdiv    s1, s1, s8
+    str     s1, [sp, x5, lsl #2]
+    add     x5, x5, #1
+    cmp     x5, x3
+    b.ne    .Lmr_norm
+    /* top-8 selection */
+    mov     x6, #0
+.Lmr_sel:
+    movz    w12, #0xbf80, lsl #16       /* -1.0f */
+    fmov    s0, w12
+    mov     x10, #0
+    mov     x11, #0
+.Lmr_scan:
+    ldr     s1, [sp, x11, lsl #2]
+    fcmp    s1, s0
+    b.le    .Lmr_scan_next
+    fmov    s0, s1
+    mov     x10, x11
+.Lmr_scan_next:
+    add     x11, x11, #1
+    cmp     x11, x3
+    b.ne    .Lmr_scan
+    str     w10, [x1, x6, lsl #2]
+    str     s0, [x2, x6, lsl #2]
+    fmov    s2, w12
+    str     s2, [sp, x10, lsl #2]
+    add     x6, x6, #1
+    cmp     x6, #8
+    b.ne    .Lmr_sel
+    /* renormalize w */
+    fmov    s3, wzr
+    mov     x6, #0
+.Lmr_wsum:
+    ldr     s1, [x2, x6, lsl #2]
+    fadd    s3, s3, s1
+    add     x6, x6, #1
+    cmp     x6, #8
+    b.ne    .Lmr_wsum
+    mov     x6, #0
+.Lmr_wnorm:
+    ldr     s1, [x2, x6, lsl #2]
+    fdiv    s1, s1, s3
+    str     s1, [x2, x6, lsl #2]
+    add     x6, x6, #1
+    cmp     x6, #8
+    b.ne    .Lmr_wnorm
+    add     sp, sp, x4
+    ldr     x30, [sp], #16
     ret
 
 

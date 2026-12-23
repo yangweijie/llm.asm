@@ -37,6 +37,8 @@ void t_conv(const float *seq, const float *w, float *out, u64 C) { conv1d_silu(s
 float t_expf(float x) { return q4exp_expf(x); }
 extern void rmsnorm_f32(const float *x, const float *w, float *out, u64 n, float eps) __asm__("rmsnorm_f32");
 void t_rms(const float *x, const float *w, float *out, u64 n, float eps) { rmsnorm_f32(x, w, out, n, eps); }
+extern void moe_route(const float *logits, unsigned *sel, float *w, u64 E) __asm__("moe_route");
+void t_route(const float *logits, unsigned *sel, float *w, u64 E) { moe_route(logits, sel, w, E); }
 """
 
 MATH_S = os.path.join(HERE, "..", "..", "shared", "arm64", "math.S")
@@ -73,6 +75,7 @@ class Lib:
         self.lib.t_expf.argtypes = [ctypes.c_float]
         self.lib.t_expf.restype = ctypes.c_float
         self.lib.t_rms.argtypes = [ctypes.c_void_p] * 3 + [ctypes.c_uint64, ctypes.c_float]
+        self.lib.t_route.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint64]
 
 
 def gdn_ref(S, q, k, v, beta, eg):
@@ -168,6 +171,47 @@ def check_rms(lib, rng, label, n):
     print(f"PASS rmsnorm_f32 {label} n={n}: bit-exact")
 
 
+def route_ref(logits, E, expf):
+    mx = np.max(logits)
+    p = np.zeros(E, np.float32)
+    s = np.float32(0.0)
+    for i in range(E):
+        p[i] = np.float32(expf(float(np.float32(logits[i] - np.float32(mx)))))
+        s = np.float32(s + p[i])
+    for i in range(E):
+        p[i] = np.float32(p[i] / s)
+    q = p.copy()
+    sel, pw = [], []
+    for _ in range(8):
+        best = np.float32(-1.0)
+        bi = 0
+        for i in range(E):
+            if q[i] > best:
+                best = q[i]
+                bi = i
+        sel.append(bi)
+        pw.append(best)
+        q[bi] = np.float32(-1.0)
+    wsum = np.float32(0.0)
+    for k in range(8):
+        wsum = np.float32(wsum + pw[k])
+    w = np.array([np.float32(x / wsum) for x in pw], np.float32)
+    return sel, w
+
+
+def check_route(lib, label, logits):
+    E = logits.size
+    sel = np.zeros(8, np.uint32)
+    w = np.zeros(8, np.float32)
+    lib.lib.t_route(logits.ctypes.data, sel.ctypes.data, w.ctypes.data, E)
+    want_sel, want_w = route_ref(logits, E, lib.lib.t_expf)
+    if list(sel) != want_sel:
+        raise AssertionError(f"moe_route {label}: sel {list(sel)} vs {want_sel}")
+    if not np.array_equal(w.view(np.uint32), want_w.view(np.uint32)):
+        raise AssertionError(f"moe_route {label}: w {w} vs {want_w}")
+    print(f"PASS moe_route {label} E={E}: sel + w bit-exact")
+
+
 def main():
     with tempfile.TemporaryDirectory(prefix="q4exp-ops-") as temp:
         import pathlib
@@ -191,6 +235,12 @@ def main():
         check_rms(lib, rng, "random", 4)
         check_rms(lib, rng, "random", 128)
         check_rms(lib, rng, "random", 8192)
+        check_route(lib, "random", rng.normal(0, 1.0, 256).astype(np.float32))
+        check_route(lib, "random", rng.normal(0, 2.0, 256).astype(np.float32))
+        ties = np.zeros(256, np.float32)
+        ties[5] = 3.0; ties[10] = 3.0; ties[200] = 2.0
+        check_route(lib, "ties", ties)
+        check_route(lib, "small E", np.array([0.1, -1.0, 2.0, 2.0, 0.5, -0.5, 1.0, 1.0], np.float32))
         print("PASS all qwen4 arm64 ops bit-exact")
 
 
