@@ -88,10 +88,26 @@ static inline float q4_dot_block(device const uchar *b, device const float *x, u
                 float mn = dmin * float(m[j]);
                 uint c = j >> 1;
                 uint shift = (j & 1u) << 2;
-                for (uint k = 0; k < 32u; ++k) {
-                    uint q = (uint(b[qs_ofs + 32u * c + k]) >> shift) & 15u;
-                    if (dtype == 13u) q |= ((uint(b[qh_ofs + k]) >> j) & 1u) << 4;
-                    acc = fma(scale * float(q) - mn, x[j0 + 32u * j + k], acc);
+                device const uchar *qp = b + qs_ofs + 32u * c;
+                for (uint k = 0; k < 32u; k += 4u) {
+                    uint w = q4_u32(qp + k);
+                    device const float *xp = x + j0 + 32u * j + k;
+                    float xv0 = xp[0], xv1 = xp[1], xv2 = xp[2], xv3 = xp[3];
+                    uint q0 = ((w >> shift) & 15u);
+                    uint q1 = (((w >> 8) >> shift) & 15u);
+                    uint q2 = (((w >> 16) >> shift) & 15u);
+                    uint q3 = (((w >> 24) >> shift) & 15u);
+                    if (dtype == 13u) {
+                        uint qh4 = q4_u32(b + qh_ofs + k);
+                        q0 |= (((qh4 >> 0) >> j) & 1u) << 4;
+                        q1 |= (((qh4 >> 8) >> j) & 1u) << 4;
+                        q2 |= (((qh4 >> 16) >> j) & 1u) << 4;
+                        q3 |= (((qh4 >> 24) >> j) & 1u) << 4;
+                    }
+                    acc = fma(scale * float(q0) - mn, xv0, acc);
+                    acc = fma(scale * float(q1) - mn, xv1, acc);
+                    acc = fma(scale * float(q2) - mn, xv2, acc);
+                    acc = fma(scale * float(q3) - mn, xv3, acc);
                 }
             }
             break;
