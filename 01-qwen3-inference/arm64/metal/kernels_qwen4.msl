@@ -2022,6 +2022,59 @@ kernel void q4_gemv2_sg(device const uchar *W [[buffer(0)]],
     if (lane == 0u) { out0[r] = t0; out1[r] = t1; }
 }
 
+// Q8_0 two-token GEMV: one warp per 4 output rows, reusing each x0/x1 value
+// across the 4 rows (cuts activation traffic 4x; bit-identical to
+// q4_gemv2_sg: same per-lane block order and simd_sum tree).
+kernel void q4_gemv2_sg4(device const uchar *W [[buffer(0)]],
+                         device const float *x0 [[buffer(1)]], device const float *x1 [[buffer(2)]],
+                         device float *out0 [[buffer(3)]], device float *out1 [[buffer(4)]],
+                         constant uint &rows [[buffer(5)]], constant uint &K [[buffer(6)]],
+                         constant uint &dtype [[buffer(7)]], constant uint &row_offset [[buffer(8)]],
+                         uint g [[threadgroup_position_in_grid]],
+                         uint lane [[thread_index_in_threadgroup]]) {
+    uint r0 = g * 4u;
+    if (r0 >= rows) return;
+    uint nb = K / 32u;
+    uint rb = nb * 34u;
+    uint r1 = (r0 + 1u < rows) ? r0 + 1u : r0;
+    uint r2 = (r0 + 2u < rows) ? r0 + 2u : r0;
+    uint r3 = (r0 + 3u < rows) ? r0 + 3u : r0;
+    device const uchar *w0 = W + (row_offset + r0) * rb;
+    device const uchar *w1 = W + (row_offset + r1) * rb;
+    device const uchar *w2 = W + (row_offset + r2) * rb;
+    device const uchar *w3 = W + (row_offset + r3) * rb;
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    float b0 = 0.0f, b1 = 0.0f, b2 = 0.0f, b3 = 0.0f;
+    for (uint b = 0; b < nb; ++b) {
+        uint o = b * 34u;
+        uint j = b * 32u + lane;
+        float xv0 = x0[j];
+        float xv1 = x1[j];
+        float d0 = q4_f16(q4_u16(w0 + o));
+        float v0 = float(int((signed char)w0[o + 2u + lane])) * d0;
+        a0 = fma(v0, xv0, a0); b0 = fma(v0, xv1, b0);
+        float d1 = q4_f16(q4_u16(w1 + o));
+        float v1 = float(int((signed char)w1[o + 2u + lane])) * d1;
+        a1 = fma(v1, xv0, a1); b1 = fma(v1, xv1, b1);
+        float d2 = q4_f16(q4_u16(w2 + o));
+        float v2 = float(int((signed char)w2[o + 2u + lane])) * d2;
+        a2 = fma(v2, xv0, a2); b2 = fma(v2, xv1, b2);
+        float d3 = q4_f16(q4_u16(w3 + o));
+        float v3 = float(int((signed char)w3[o + 2u + lane])) * d3;
+        a3 = fma(v3, xv0, a3); b3 = fma(v3, xv1, b3);
+    }
+    float s0 = simd_sum(a0), t0 = simd_sum(b0);
+    float s1 = simd_sum(a1), t1 = simd_sum(b1);
+    float s2 = simd_sum(a2), t2 = simd_sum(b2);
+    float s3 = simd_sum(a3), t3 = simd_sum(b3);
+    if (lane == 0u) {
+        out0[r0] = s0; out1[r0] = t0;
+        if (r0 + 1u < rows) { out0[r1] = s1; out1[r1] = t1; }
+        if (r0 + 2u < rows) { out0[r2] = s2; out1[r2] = t2; }
+        if (r0 + 3u < rows) { out0[r3] = s3; out1[r3] = t3; }
+    }
+}
+
 // Warp-per-row RMSNorm variants (32 lanes per row, simd_sum for the squares).
 kernel void q4_hc_norm4_w(device const float *res [[buffer(0)]], device const float *w [[buffer(1)]],
                           device float *xn [[buffer(2)]], constant uint &D [[buffer(3)]],

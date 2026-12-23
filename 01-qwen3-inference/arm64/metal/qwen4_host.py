@@ -588,7 +588,11 @@ class Qwen4Metal:
     def _gemv2(self, role, layer, x0, x1, o0, o1, rows, K, row_offset=0):
         dtype = self._t(role, layer)[0]
         Wbuf, off = self._wbuf(role, layer)
-        if dtype in (0, 8) and K % 256 == 0:
+        if dtype == 8 and K % 256 == 0:
+            self.gpu.encode("q4_gemv2_sg4", [Wbuf, x0, x1, o0, o1],
+                            [c_uint(rows), c_uint(K), c_uint(dtype), c_uint(row_offset)],
+                            [(rows + 3) // 4, 1, 1], threads=(32, 1, 1), offsets=[off, 0, 0, 0, 0])
+        elif dtype == 0 and K % 256 == 0:
             self.gpu.encode("q4_gemv2_sg", [Wbuf, x0, x1, o0, o1],
                             [c_uint(rows), c_uint(K), c_uint(dtype), c_uint(row_offset)],
                             [rows, 1, 1], threads=(32, 1, 1), offsets=[off, 0, 0, 0, 0])
