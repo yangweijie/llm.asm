@@ -33,6 +33,7 @@
     .global rope_partial, l2norm_rows
     .global hc_norm4, hc_scale4, hc_mix_gate, hc_combine, ple_gate
     .global ple_hash, qsa_attn, indexer_scores, topk_blocks
+    .global dequant_row_f16
 
     .macro adrl reg, sym
     .ifdef DARWIN
@@ -1940,6 +1941,18 @@ qsa_attn:
     ldp     x21, x22, [sp, #16]
     ldp     x19, x20, [sp, #0]
     add     sp, sp, #128
+    ret
+
+/* dequant_row_f16(x0=row, x1=out f32, x2=K) */
+dequant_row_f16:
+    cbz     x2, .Ldf16_done
+.Ldf16_lp:
+    ldr     h3, [x0], #2
+    fcvt    s0, h3
+    str     s0, [x1], #4
+    subs    x2, x2, #1
+    b.ne    .Ldf16_lp
+.Ldf16_done:
     ret
 
     .ifdef DARWIN
