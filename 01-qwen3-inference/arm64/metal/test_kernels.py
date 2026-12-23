@@ -688,6 +688,54 @@ def test_gemv_q4_x4(m: Metal, rng):
     print("PASS gemv_q4_0_x4 / _w8 bit-exact vs 4x gemv_q4_0")
 
 
+def test_gemv_q4k(m: Metal, rng):
+    """gemv_q4_k and gemv_q4_k_x4 == the Q4_K reference order (bit-exact)."""
+    import test_q4k_metal as tq
+    # single token
+    for K in (256, 512, 1024):
+        for rows in (4, 5, 7, 9):
+            for w_off in (0, 1, 4):
+                wb, x = tq.random_case(rng, rows, K)
+                _, _, px = tq.quantize_x_q8_0(x)
+                want = tq.matmul_ref(wb, px, rows, K).view(np.uint32)
+                wbuf = m.buffer(bytes(w_off) + wb)
+                xbuf = m.buffer(px)
+                ybuf = m.buffer(bytes(rows * 4 + 32))
+                m.run("gemv_q4_k", [wbuf, xbuf, ybuf],
+                      [c_uint64(w_off), c_uint64(0), c_uint64(0), c_uint(K), c_uint(rows)],
+                      (max(1, (rows + 3) // 4), 1, 1), (128, 1, 1))
+                got = np.frombuffer(m.read(ybuf, rows * 4), dtype=np.uint32)
+                if not np.array_equal(got, want):
+                    print(f"FAIL gemv_q4_k K={K} rows={rows} w_off={w_off}")
+                    raise SystemExit(1)
+    # four tokens sharing one weight read
+    for K in (256, 512, 1024):
+        for rows in (4, 5, 9):
+            wb, _ = tq.random_case(rng, rows, K)
+            xs = []
+            for _ in range(4):
+                x = (rng.standard_normal(K) * 0.7).astype(np.float32)
+                _, _, px = tq.quantize_x_q8_0(x)
+                xs.append(px)
+            stride = max(len(b) for b in xs)
+            stride = (stride + 7) // 8 * 8
+            xq4 = b"".join(b.ljust(stride, b"\0") for b in xs)
+            want = np.concatenate([tq.matmul_ref(wb, px, rows, K).view(np.uint32) for px in xs])
+            y_stride = rows + 3
+            wbuf, xbuf = m.buffer(wb), m.buffer(xq4)
+            ybuf = m.buffer(bytes(4 * y_stride * 4))
+            m.run("gemv_q4_k_x4", [wbuf, xbuf, ybuf],
+                  [c_uint64(0), c_uint64(0), c_uint64(0), c_uint(K), c_uint(rows),
+                   c_uint(stride), c_uint(y_stride)],
+                  (max(1, (rows + 15) // 16), 1, 1), (128, 1, 1))
+            raw = np.frombuffer(m.read(ybuf, 4 * y_stride * 4), dtype=np.uint32).reshape(4, y_stride)
+            got = raw[:, :rows].reshape(-1)
+            if not np.array_equal(got, want) or np.any(raw[:, rows:] != 0):
+                print(f"FAIL gemv_q4_k_x4 K={K} rows={rows}")
+                raise SystemExit(1)
+    print("PASS gemv_q4_k / gemv_q4_k_x4 bit-exact vs Q4_K reference")
+
+
 def test_offsets(m: Metal, rng):
     """Byte offsets must address bytes, not elements (caught a x4 scaling bug)."""
     n = 48
@@ -743,6 +791,7 @@ def main() -> int:
     test_argmax(m, rng)
     test_gemv_q4(m, rng)
     test_gemv_q4_x4(m, rng)
+    test_gemv_q4k(m, rng)
     print("PASS all M2 kernel tests")
     return 0
 
