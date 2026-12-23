@@ -43,8 +43,10 @@ extern void matmul_q8_0_ggml(const void *W, const void *x, float *out, u64 rows,
 void t_mm_q8(const void *W, const void *x, float *out, u64 rows, u64 K) { matmul_q8_0_ggml(W, x, out, rows, K); }
 extern void matmul_f32(const float *W, const float *x, float *out, u64 rows, u64 K) __asm__("matmul_f32");
 extern void matmul_bf16(const void *W, const float *x, float *out, u64 rows, u64 K) __asm__("matmul_bf16");
+extern void matmul_f16(const void *W, const float *x, float *out, u64 rows, u64 K) __asm__("matmul_f16");
 void t_mm_f32(const float *W, const float *x, float *out, u64 rows, u64 K) { matmul_f32(W, x, out, rows, K); }
 void t_mm_bf16(const void *W, const float *x, float *out, u64 rows, u64 K) { matmul_bf16(W, x, out, rows, K); }
+void t_mm_f16(const void *W, const float *x, float *out, u64 rows, u64 K) { matmul_f16(W, x, out, rows, K); }
 """
 
 MATH_S = os.path.join(HERE, "..", "..", "shared", "arm64", "math.S")
@@ -83,7 +85,7 @@ class Lib:
         self.lib.t_rms.argtypes = [ctypes.c_void_p] * 3 + [ctypes.c_uint64, ctypes.c_float]
         self.lib.t_route.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint64]
         self.lib.t_mm_q8.argtypes = [ctypes.c_void_p] * 3 + [ctypes.c_uint64, ctypes.c_uint64]
-        for name in ("t_mm_f32", "t_mm_bf16"):
+        for name in ("t_mm_f32", "t_mm_bf16", "t_mm_f16"):
             getattr(self.lib, name).argtypes = [ctypes.c_void_p] * 3 + [ctypes.c_uint64, ctypes.c_uint64]
 
 
@@ -272,7 +274,7 @@ def mm_float_ref(W, x, rows, K):
     return out
 
 
-def check_mm_float(lib, rng, label, rows, K, bf16=False):
+def check_mm_float(lib, rng, label, rows, K, bf16=False, f16=False):
     W = rng.normal(0, 0.05, (rows, K)).astype(np.float32)
     x = rng.normal(0, 1.0, K).astype(np.float32)
     out = np.zeros(rows, np.float32)
@@ -281,6 +283,11 @@ def check_mm_float(lib, rng, label, rows, K, bf16=False):
         Wr = (u.astype(np.uint32) << 16).view(np.float32)     # bf16 round-trip
         wbuf = np.ascontiguousarray(u)
         lib.lib.t_mm_bf16(wbuf.ctypes.data, x.ctypes.data, out.ctypes.data, rows, K)
+        want = mm_float_ref(Wr, x, rows, K)
+    elif f16:
+        Wr = W.astype(np.float16).astype(np.float32)          # f16 round-trip
+        wbuf = np.ascontiguousarray(W.astype(np.float16))
+        lib.lib.t_mm_f16(wbuf.ctypes.data, x.ctypes.data, out.ctypes.data, rows, K)
         want = mm_float_ref(Wr, x, rows, K)
     else:
         lib.lib.t_mm_f32(W.ctypes.data, x.ctypes.data, out.ctypes.data, rows, K)
@@ -326,6 +333,8 @@ def main():
         check_mm_float(lib, rng, "matmul_f32", 4, 1024)
         check_mm_float(lib, rng, "matmul_bf16", 1, 256, bf16=True)
         check_mm_float(lib, rng, "matmul_bf16", 4, 1024, bf16=True)
+        check_mm_float(lib, rng, "matmul_f16", 1, 256, f16=True)
+        check_mm_float(lib, rng, "matmul_f16", 4, 1024, f16=True)
         print("PASS all qwen4 arm64 ops bit-exact")
 
 

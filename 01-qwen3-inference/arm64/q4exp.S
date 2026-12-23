@@ -26,7 +26,8 @@
     .global dequant_row_iq1_m, dequant_row_iq2_xxs, dequant_row_iq2_xs
     .global matmul_iq1_s, matmul_iq1_m, matmul_iq2_xxs, matmul_iq2_xs
     .global gdn_rec_head, conv1d_silu, q4exp_expf, rmsnorm_f32, moe_route
-    .global matmul_q8_0_ggml, matmul_f32, matmul_bf16
+    .global matmul_q8_0_ggml, matmul_f32, matmul_bf16, matmul_f16
+    .global dequant_row_q4_k_ggml, dequant_row_q5_k_ggml, matmul_f32_q8_0
 
     .macro adrl reg, sym
     .ifdef DARWIN
@@ -1075,11 +1076,205 @@ matmul_bf16:
     ret
 
 
-    .ifdef DARWIN
-    .const
+/* matmul_f16(x0=W, x1=x, x2=out, x3=rows, x4=K): W rows of K f16.
+ * Spec (float32, sequential k ascending, F from +0.0f):
+ *   F = fma(w[r][k], x[k], F); out[r] = F
+ * Clobbers x5-x9, s0-s2, NZCV.
+ * ------------------------------------------------------------------------- */
+matmul_f16:
+    cbz     x3, .Lmh_ret
+    lsl     x5, x4, #1
+.Lmh_row:
+    mov     x6, x0
+    mov     x7, x1
+    fmov    s0, wzr
+    mov     x8, x4
+.Lmh_k:
+    ldrh    w9, [x6], #2
+    fmov    h1, w9
+    fcvt    s1, h1
+    ldr     s2, [x7], #4
+    fmadd   s0, s1, s2, s0
+    subs    x8, x8, #1
+    b.ne    .Lmh_k
+    str     s0, [x2], #4
+    add     x0, x0, x5
+    subs    x3, x3, #1
+    b.ne    .Lmh_row
+.Lmh_ret:
+    ret
+
+
+/* sc_byte(lo_off, lo_shift, mask, hi_off, dst_off):
+ *   [sp, #dst_off] = (([sp, #lo_off] >> lo_shift) & mask) |
+ *                    (([sp, #hi_off] >> 2) & 0x30)
+ * Clobbers w5, w6. */
+    .macro sc_byte_lo off, shift, mask, dst_off
+    ldrb    w5, [sp, #\off]
+    lsr     w5, w5, #\shift
+    and     w5, w5, #\mask
+    strb    w5, [sp, #\dst_off]
+    .endm
+
+/* sc_byte(lo_off, lo_shift, mask, hi_off, dst_off):
+ *   [sp, #dst_off] = (([sp, #lo_off] >> lo_shift) & mask) |
+ *                    (([sp, #hi_off] >> 2) & 0x30)
+ * Clobbers w5, w6. */
+    .macro sc_byte lo_off, lo_shift, mask, hi_off, dst_off
+    ldrb    w5, [sp, #\lo_off]
+    lsr     w5, w5, #\lo_shift
+    and     w5, w5, #\mask
+    ldrb    w6, [sp, #\hi_off]
+    lsr     w6, w6, #2
+    and     w6, w6, #0x30
+    orr     w5, w5, w6
+    strb    w5, [sp, #\dst_off]
+    .endm
+
+/* ---------------------------------------------------------------------------
+ * GGML K-quant dequant rows + unified float32-W x packed-Q8_0-x dot.
+ *
+ * dequant_row_q4_k_ggml(x0=row, x1=FP32 out, x2=K)   144 B / 256 values
+ * dequant_row_q5_k_ggml(x0=row, x1=FP32 out, x2=K)   176 B / 256 values
+ *   [0:2] d f16, [2:4] dmin f16, [4:16] 12 bytes of 8x6-bit s/m scales,
+ *   [16:144] (Q4_K) or [48:176] (Q5_K) qs[128] (4 chunks of 32 B;
+ *   chunk c = j>>1 holds sub-block 2c in its low nibble, 2c+1 in its high),
+ *   Q5_K additionally has qh[32] at [16:48] (byte 16+k bit j).
+ *   Spec (float32, matches scripts/qwen4_quants.py deq_q4_k / deq_q5_k):
+ *     s[0..3] = sc[0..3] & 63, m[0..3] = sc[4..7] & 63
+ *     s[4..7] = (sc[8..11] & 15) | ((sc[0..3] >> 6) << 4)
+ *     m[4..7] = (sc[8..11] >> 4) | ((sc[4..7] >> 6) << 4)
+ *     q = nibble (Q4_K) | (high bit << 4) (Q5_K)
+ *     out[32*j + k] = fl(fl(fl(d * s[j]) * float(q)) - fl(dmin * m[j]))
+ *
+ * Clobbers x3-x15, s0-s4, NZCV; uses a 48-byte stack frame.
+ * ------------------------------------------------------------------------- */
+    .macro deq_kq_ggml q5, bsz
+    sub     sp, sp, #48
+    str     x30, [sp, #40]
+.Lkq_hdr\@:
+    ldr     h3, [x0], #2
+    fcvt    s0, h3                      /* d */
+    ldr     h3, [x0], #2
+    fcvt    s1, h3                      /* dmin */
+    /* decode sc[0..11] into s[8] at [sp], m[8] at [sp, #8] */
+    .irp j, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11
+    ldrb    w5, [x0], #1
+    strb    w5, [sp, #(16+\j)]
+    .endr
+    .irp j, 0, 1, 2, 3
+    /* s[j] = sc[j] & 63 */
+    sc_byte_lo (16+\j), 0, 63, \j
+    /* s[j+4] = (sc[8+j] & 15) | ((sc[j] >> 6) << 4) */
+    sc_byte (24+\j), 0, 15, (16+\j), (4+\j)
+    /* m[j] = sc[4+j] & 63 */
+    sc_byte_lo (20+\j), 0, 63, (8+\j)
+    /* m[j+4] = (sc[8+j] >> 4) | ((sc[4+j] >> 6) << 4) */
+    sc_byte (24+\j), 4, 15, (20+\j), (12+\j)
+    .endr
+    /* x0 now points to qh (Q5_K) or qs (Q4_K) */
+    mov     x5, #0                      /* sub-block j = 0..7 */
+.Lkq_blk\@:
+    add     x3, sp, x5
+    ldrb    w3, [x3]
+    scvtf   s2, w3
+    fmul    s2, s0, s2                 /* fl(d * s[j]) */
+    add     x3, sp, #8
+    add     x3, x3, x5
+    ldrb    w3, [x3]
+    scvtf   s3, w3
+    fmul    s3, s1, s3                 /* fl(dmin * m[j]) */
+    lsr     x4, x5, #1                  /* c = j >> 1 */
+    and     x6, x5, #1                  /* half = j & 1 */
+    lsl     x6, x6, #2                  /* half * 4 */
+    mov     x11, x5                     /* 2*c + half = j */
+    .if \q5
+    mov     x7, x0                      /* qh[32] at row+16 */
+    add     x8, x0, #32                 /* qs[128] at row+48 */
     .else
-    .section .rodata
+    mov     x7, x0
+    mov     x8, x0
     .endif
+    add     x8, x8, x4, lsl #5          /* &qs[32*c] */
+    mov     x9, #0                      /* k = 0..31 */
+.Lkq_val\@:
+    ldrb    w10, [x8, x9]
+    lsr     w10, w10, w6
+    and     w10, w10, #15
+    .if \q5
+    ldrb    w12, [x7, x9]
+    lsr     w12, w12, w11
+    and     w12, w12, #1
+    orr     w10, w10, w12, lsl #4
+    .endif
+    scvtf   s4, w10
+    fmul    s4, s2, s4                 /* fl(fl(d*s[j]) * q) */
+    fsub    s4, s4, s3                 /* - fl(dmin*m[j]) */
+    str     s4, [x1], #4
+    add     x9, x9, #1
+    cmp     x9, #32
+    b.ne    .Lkq_val\@
+    add     x5, x5, #1
+    cmp     x5, #8
+    b.ne    .Lkq_blk\@
+    add     x0, x0, #(\bsz - 16)        /* post-header -> next block start */
+    subs    x2, x2, #256
+    b.eq    .Lkq_done\@
+    b       .Lkq_hdr\@
+.Lkq_done\@:
+    ldr     x30, [sp, #40]
+    add     sp, sp, #48
+    ret
+    .endm
+
+dequant_row_q4_k_ggml:
+    deq_kq_ggml 0, 144
+
+dequant_row_q5_k_ggml:
+    deq_kq_ggml 1, 176
+
+/* ---------------------------------------------------------------------------
+ * Unified float32-W x packed-Q8_0-x dot (any K multiple of 32).
+ * matmul_f32_q8_0(x0=W f32, x1=packed Q8_0 x, x2=out, x3=rows, x4=K)
+ *   x: K int8 codes then K/32 fp32 scales (arm64 engine layout).
+ * Spec (float32; 32-value blocks ascending, F from +0.0f):
+ *   T_b = fma(W[r][32b+k], float(xq[32b+k]), T_b)  for k = 0..31 (from +0.0f)
+ *   F   = fma(T_b, xs_b, F)
+ *   out = F
+ * Clobbers x5-x13, s0-s3, NZCV.
+ * ------------------------------------------------------------------------- */
+matmul_f32_q8_0:
+    cbz     x3, .Lmfq_ret
+    lsr     x13, x4, #5                 /* nb = K/32 */
+    lsl     x6, x4, #2                  /* row stride in bytes */
+    add     x5, x1, x4                  /* xs base */
+.Lmfq_row:
+    mov     x7, x0                      /* W row */
+    mov     x8, x1                      /* codes */
+    mov     x9, x5                      /* scales */
+    fmov    s0, wzr                     /* F */
+    mov     x11, x13                    /* nb */
+.Lmfq_blk:
+    fmov    s1, wzr                     /* T */
+    mov     x10, #32
+.Lmfq_k:
+    ldr     s2, [x7], #4
+    ldrsb   w12, [x8], #1
+    scvtf   s3, w12
+    fmadd   s1, s2, s3, s1
+    subs    x10, x10, #1
+    b.ne    .Lmfq_k
+    ldr     s2, [x9], #4
+    fmadd   s0, s1, s2, s0
+    subs    x11, x11, #1
+    b.ne    .Lmfq_blk
+    str     s0, [x2], #4
+    add     x0, x0, x6
+    subs    x3, x3, #1
+    b.ne    .Lmfq_row
+.Lmfq_ret:
+    ret
+
     .align 4
 gdn_inv_sqrt128:
     .word   0x3db504f3            /* fl(1/sqrt(128)) */
