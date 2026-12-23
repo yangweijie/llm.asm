@@ -591,6 +591,38 @@ kernel void q4_gdn_rec(device float *S [[buffer(0)]], device const float *q [[bu
     out[h * 128u + j] = (acc + delta * qk) * 0.08838834764831845f;  // 1/sqrt(128)
 }
 
+// Out-of-place variant of q4_gdn_rec (separate S_in / S_out): lets the two-token
+// verify pass ping-pong the SSM state between ssm and snap_ssm, so the post-token0
+// rollback state needs no 2MB copy. Same 2-pass arithmetic as q4_gdn_rec.
+kernel void q4_gdn_rec_io(device const float *Sin [[buffer(0)]], device float *Sout [[buffer(1)]],
+                          device const float *q [[buffer(2)]], device const float *k [[buffer(3)]],
+                          device const float *v [[buffer(4)]], device float *out [[buffer(5)]],
+                          device const float *beta [[buffer(6)]], device const float *eg [[buffer(7)]],
+                          uint2 gid [[thread_position_in_grid]]) {
+    uint j = gid.x, h = gid.y;
+    if (j >= 128u || h >= 32u) return;
+    uint kh = h % 16u;
+    device const float *qh = q + kh * 128u;
+    device const float *kk = k + kh * 128u;
+    device const float *Si = Sin + h * 128u * 128u;
+    device float *So = Sout + h * 128u * 128u;
+    float decay = exp(eg[h]);
+    float mem = 0.0f;
+    for (uint i = 0; i < 128u; ++i)
+        mem = fma(kk[i], Si[i * 128u + j] * decay, mem);
+    float delta = (v[h * 128u + j] - mem) * beta[h];
+    float acc = 0.0f;
+    float qk = 0.0f;
+    for (uint i = 0; i < 128u; ++i) {
+        uint ofs = i * 128u + j;
+        float s = Si[ofs] * decay;
+        acc = fma(qh[i], s, acc);
+        qk = fma(qh[i], kk[i], qk);
+        So[ofs] = fma(kk[i], delta, s);
+    }
+    out[h * 128u + j] = (acc + delta * qk) * 0.08838834764831845f;
+}
+
 // moe_route: stable softmax + top-8 (one thread, strict >, lowest index wins).
 kernel void q4_moe_route(device const float *logits [[buffer(0)]], device uint *sel [[buffer(1)]],
                          device float *w [[buffer(2)]], constant uint &E [[buffer(3)]],

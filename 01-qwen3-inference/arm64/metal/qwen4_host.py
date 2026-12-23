@@ -704,13 +704,15 @@ class Qwen4Metal:
         g.encode("q4_l2norm_rows2", [b["co"][0], b["co"][1], b["co"][0], b["kn"][0], b["kn"][1]],
                  [c_uint(16), c_uint(128), c_float(self.EPS), c_uint(0)], [16, 1, 1],
                  threads=(32, 1, 1), offsets=[8192, 8192, 0, 0, 0])
-        for t in (0, 1):  # ssm recurrence is sequential in position order
-            g.encode("q4_gdn_rec", [self.b["ssm"], b["qn"][t], b["kn"][t], b["co"][t], b["o"][t],
-                                    b["beta"][t], b["g"][t]],
-                     [], [4, 32, 1], threads=(32, 1, 1), offsets=[sbase, 0, 0, 16384, 0, 0, 0])
-            if t == 0:  # ssm state after token 0, for rollback on draft reject
-                g.encode("q4_copy", [self.b["ssm"], self.snap_ssm], [c_uint(32 * 128 * 128)],
-                         [32 * 128 * 128, 1, 1], offsets=[sbase, sbase, 0])
+        # Ping-pong the SSM state: token 0's post-state lands in snap_ssm (the
+        # rollback target) and token 1's in ssm, so no 2MB snapshot copy.
+        for t in (0, 1):
+            sin_buf = self.b["ssm"] if t == 0 else self.snap_ssm
+            sout_buf = self.snap_ssm if t == 0 else self.b["ssm"]
+            g.encode("q4_gdn_rec_io", [sin_buf, sout_buf, b["qn"][t], b["kn"][t], b["co"][t],
+                                       b["o"][t], b["beta"][t], b["g"][t]],
+                     [], [4, 32, 1], threads=(32, 1, 1),
+                     offsets=[sbase, sbase, 0, 0, 16384, 0, 0, 0])
         g.encode("q4_vec_sigmoid2", [b["qkvz"][0], b["qkvz"][1], b["zsig"][0], b["zsig"][1]],
                  [c_uint(4096)], [4096, 1, 1], offsets=[32768, 32768, 0, 0])
         g.encode("q4_rmsnorm_shared_w2", [b["o"][0], b["o"][1], W34, b["o"][0], b["o"][1]],
