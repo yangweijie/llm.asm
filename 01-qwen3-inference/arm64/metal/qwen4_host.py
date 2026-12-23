@@ -63,11 +63,11 @@ def _sel(name):
 
 def _send(obj, sel, restype, argtypes, *args):
     key = (sel, restype, tuple(argtypes))
-    proto = _PROTO.get(key)
-    if proto is None:
-        proto = ctypes.CFUNCTYPE(restype, c_void_p, c_void_p, *argtypes)
-        _PROTO[key] = proto
-    return proto(_msg_addr)(obj, _sel(sel), *args)
+    fn = _PROTO.get(key)
+    if fn is None:
+        fn = ctypes.CFUNCTYPE(restype, c_void_p, c_void_p, *argtypes)(_msg_addr)
+        _PROTO[key] = fn
+    return fn(obj, _sel(sel), *args)
 
 
 def _nsstr(text):
