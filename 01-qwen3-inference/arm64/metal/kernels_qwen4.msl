@@ -56,9 +56,18 @@ static inline float q4_dot_block(device const uchar *b, device const float *x, u
     switch (dtype) {
         case 8: {  // Q8_0: d f16 + 32 int8
             float d = q4_f16(q4_u16(b));
-            for (uint j = 0; j < 32u; ++j) {
-                float w = float(int((signed char)b[2u + j])) * d;
-                acc = fma(w, x[j0 + j], acc);
+            device const float *xp = x + j0;
+            for (uint j = 0; j < 32u; j += 4u) {
+                uint w4 = q4_u32(b + 2u + j);
+                float w0 = float(int((signed char)(w4 & 255u))) * d;
+                float w1 = float(int((signed char)((w4 >> 8) & 255u))) * d;
+                float w2 = float(int((signed char)((w4 >> 16) & 255u))) * d;
+                float w3 = float(int((signed char)((w4 >> 24) & 255u))) * d;
+                float a0 = xp[j], a1 = xp[j + 1u], a2 = xp[j + 2u], a3 = xp[j + 3u];
+                acc = fma(w0, a0, acc);
+                acc = fma(w1, a1, acc);
+                acc = fma(w2, a2, acc);
+                acc = fma(w3, a3, acc);
             }
             break;
         }
@@ -852,10 +861,24 @@ static inline float2 q4_dot_block2(device const uchar *b, device const float *x,
     switch (dtype) {
         case 8: {  // Q8_0: d f16 + 32 int8
             float d = q4_f16(q4_u16(b));
-            for (uint j = 0; j < 32u; ++j) {
-                float w = float(int((signed char)b[2u + j])) * d;
-                acc = fma(w, x[j0 + j], acc);
-                acc1 = fma(w, x1[j0 + j], acc1);
+            device const float *xp = x + j0;
+            device const float *xp1 = x1 + j0;
+            for (uint j = 0; j < 32u; j += 4u) {
+                uint w4 = q4_u32(b + 2u + j);
+                float w0 = float(int((signed char)(w4 & 255u))) * d;
+                float w1 = float(int((signed char)((w4 >> 8) & 255u))) * d;
+                float w2 = float(int((signed char)((w4 >> 16) & 255u))) * d;
+                float w3 = float(int((signed char)((w4 >> 24) & 255u))) * d;
+                float a0 = xp[j], a1 = xp[j + 1u], a2 = xp[j + 2u], a3 = xp[j + 3u];
+                float b0 = xp1[j], b1 = xp1[j + 1u], b2 = xp1[j + 2u], b3 = xp1[j + 3u];
+                acc = fma(w0, a0, acc);
+                acc = fma(w1, a1, acc);
+                acc = fma(w2, a2, acc);
+                acc = fma(w3, a3, acc);
+                acc1 = fma(w0, b0, acc1);
+                acc1 = fma(w1, b1, acc1);
+                acc1 = fma(w2, b2, acc1);
+                acc1 = fma(w3, b3, acc1);
             }
             break;
         }
