@@ -1,0 +1,138 @@
+#include <metal_stdlib>
+using namespace metal;
+
+// Prototype: gemv_q8_0_v2 = gemv_q8_0 with the 4-byte int8 dot product computed
+// through the vector FP path instead of scalar integer unpack + multiply + add.
+// Everything else (parameter list, 4 rows/threadgroup of 128 threads, grid-stride,
+// 8-lane/block xor 1/2/4 reduction, 4-block groups with one accumulator each,
+// tail handling, unaligned fallback, float FMA order) is identical to
+// kernels.msl:gemv_q8_0, so the outputs are bit-identical.
+//
+// Same IEEE-order pragmas as kernels.msl: the host path depends on exact
+// operation order and rounding.
+#pragma clang fp reassociate(off)
+#pragma clang fp contract(off)
+
+// Same 4-byte loader as kernels.msl (little-endian: byte 0 = low 8 bits).
+static inline int load4_bytes(device const char *p, bool aligned) {
+    if (aligned) return *(device const int *)p;
+    return int(uint(p[0]) & 0xffu) | (int(uint(p[1]) & 0xffu) << 8)
+         | (int(uint(p[2]) & 0xffu) << 16) | (int(uint(p[3]) & 0xffu) << 24);
+}
+
+// Vectorized 4-byte int8 dot product.
+//
+// This MSL has no integer dot(): dot() only has floating-point / geometric
+// overloads (metal_geometric), and as_type<int4>(scalar int) is not allowed.
+// int4/char4 vector multiply is lowered to scalar integer ops on the GPU, and
+// char4 * char4 truncates to 8 bits, so neither is usable.
+//
+// Instead bitcast the loaded int to char4 (x = byte 0 = low 8 bits, ..., w =
+// byte 3, little-endian) and widen to float4. The 4 products and their sum are
+// exact integers: |byte| <= 128, so |product| <= 16384, |sum| <= 65536 << 2^24.
+// Hence the float result is exactly the integer dot product, and no rounding
+// or reassociation can change it -- the pragmas above keep it plain mul/add.
+// The sum is returned as float: the kernel already does float(p) before the
+// FMA, and int -> float is exact for this range, so bit parity is preserved
+// (this also removes the float->int and int->float conversions per block).
+// Using the FP pipe also frees the integer ALU that the scalar unpack/multiply
+// chain saturates.
+static inline float dot4_bytes_f(int a, int b) {
+    float4 fa = float4(as_type<char4>(a));
+    float4 fb = float4(as_type<char4>(b));
+    float4 p = fa * fb;
+    return (p.x + p.y) + (p.z + p.w);
+}
+
+// ---------------------------------------------------------------------------
+// Q8_0 GEMV v2: same contract as kernels.msl:gemv_q8_0.
+//   w  : rows x row_stride, each row = K signed bytes, then nb = K/32 scales
+//   xq : K signed bytes, then nb fp32 scales
+// One 32-lane simdgroup per output row, 4 rows per 128-thread threadgroup,
+// grid-stride over rows (host caps the grid).
+// ---------------------------------------------------------------------------
+kernel void gemv_q8_0_v2(device const char *w_buf [[buffer(0)]],
+                         device const char *xq_buf [[buffer(1)]],
+                         device float *y_buf [[buffer(2)]],
+                         constant ulong &w_off [[buffer(3)]],
+                         constant ulong &xq_off [[buffer(4)]],
+                         constant ulong &y_off [[buffer(5)]],
+                         constant uint &K [[buffer(6)]],
+                         constant uint &rows [[buffer(7)]],
+                         constant uint &fp16_scales [[buffer(8)]],
+                         uint tg [[threadgroup_position_in_grid]],
+                         uint tid [[thread_index_in_threadgroup]],
+                         uint ntg [[threadgroups_per_grid]]) {
+    uint lane = tid & 31;
+    uint nb = K >> 5;
+    uint sb = fp16_scales ? 2u : 4u;
+    uint row_stride = K + nb * sb;
+    device const char *xq = xq_buf + xq_off;
+    device const char *xs = xq + K;
+    device float *y = (device float *)((device char *)y_buf + y_off);
+    uint gidx = lane >> 3;
+    uint lidx = lane & 7;
+    uint ngroups = nb >> 2;
+    uint tail0 = ngroups * 4;
+    uint tail_n = nb - tail0;
+    for (uint row = tg * 4 + (tid >> 5); row < rows; row += ntg * 4) {
+        ulong row_off = w_off + (ulong)row * row_stride;
+        device const char *wr = w_buf + row_off;
+        device const char *ws = wr + K;
+        bool aligned = (row_off & 3) == 0;
+        float acc = 0.0f;
+        for (uint g = 0; g < ngroups; g++) {
+            uint b = g * 4 + gidx;
+            ulong off = (ulong)g * 128 + (ulong)lane * 4;
+            int wv = load4_bytes(wr + off, aligned);
+            int xv = *(device const int *)(xq + off);
+            float p = dot4_bytes_f(wv, xv);
+            p += simd_shuffle_xor(p, ushort(1));
+            p += simd_shuffle_xor(p, ushort(2));
+            p += simd_shuffle_xor(p, ushort(4));
+            float ws_f = fp16_scales ? float(*(device const half *)(ws + b * 2))
+                                     : *(device const float *)(ws + b * 4);
+            float xs_f = *(device const float *)(xs + b * 4);
+            acc = fma(p, ws_f * xs_f, acc);
+        }
+        float tl = 0.0f;
+        if (tail_n > 0) {
+            float p = 0.0f;
+            float s = 0.0f;
+            if (gidx < tail_n) {
+                uint b = tail0 + gidx;
+                ulong off = (ulong)b * 32 + (ulong)lidx * 4;
+                int wv = load4_bytes(wr + off, aligned);
+                int xv = *(device const int *)(xq + off);
+                p = dot4_bytes_f(wv, xv);
+                float ws_f = fp16_scales ? float(*(device const half *)(ws + b * 2))
+                                         : *(device const float *)(ws + b * 4);
+                s = ws_f * *(device const float *)(xs + b * 4);
+            }
+            p += simd_shuffle_xor(p, ushort(1));
+            p += simd_shuffle_xor(p, ushort(2));
+            p += simd_shuffle_xor(p, ushort(4));
+            float d0 = simd_shuffle(p, ushort(0));
+            float s0 = simd_shuffle(s, ushort(0));
+            tl = fma(d0, s0, tl);
+            if (tail_n > 1) {
+                float d1 = simd_shuffle(p, ushort(8));
+                float s1 = simd_shuffle(s, ushort(8));
+                tl = fma(d1, s1, tl);
+            }
+            if (tail_n > 2) {
+                float d2 = simd_shuffle(p, ushort(16));
+                float s2 = simd_shuffle(s, ushort(16));
+                tl = fma(d2, s2, tl);
+            }
+        }
+        float a0 = simd_shuffle(acc, ushort(0));
+        float a1 = simd_shuffle(acc, ushort(8));
+        float a2 = simd_shuffle(acc, ushort(16));
+        float a3 = simd_shuffle(acc, ushort(24));
+        if (lane == 0) {
+            float sum = (a0 + a1) + (a2 + a3);
+            y[row] = sum + tl;
+        }
+    }
+}

@@ -1,0 +1,372 @@
+#include <metal_stdlib>
+using namespace metal;
+
+// Small-kernel latency prototypes for rmsnorm_quantize and qk_norm_rope.
+// Bit-exact contract with kernels.msl: identical tree32 reduction order,
+// identical precise::divide / precise::sqrt calls, identical RoPE operation
+// order and KV cache writes. Only scheduling and memory access change.
+#pragma clang fp reassociate(off)
+#pragma clang fp contract(off)
+
+static inline float tree32(float acc) {
+    acc += simd_shuffle_xor(acc, ushort(8));
+    acc += simd_shuffle_xor(acc, ushort(16));
+    acc += simd_shuffle_xor(acc, ushort(4));
+    acc += simd_shuffle_xor(acc, ushort(1));
+    acc += simd_shuffle_xor(acc, ushort(2));
+    return acc;
+}
+
+// ---------------------------------------------------------------------------
+// rmsnorm_quantize_v1
+// Same single-row contract, but the threadgroup runs NSG simdgroups
+// (NSG = threads_per_threadgroup / 32). Every simdgroup redundantly computes
+// the same phase-1 sum/inv (n floats, L2-resident; no threadgroup barrier),
+// then processes blocks b = sg, sg + nsg, ... in parallel. Each simdgroup
+// still runs the exact tree32 order and per-block precise::divide path of the
+// baseline, and simd_max stays within one 32-lane simdgroup == one block.
+// ---------------------------------------------------------------------------
+kernel void rmsnorm_quantize_v1(device const float *x_buf [[buffer(0)]],
+                                device const float *w_buf [[buffer(1)]],
+                                device float *o_buf [[buffer(2)]],
+                                device char *q_buf [[buffer(3)]],
+                                constant ulong &x_off [[buffer(4)]],
+                                constant ulong &w_off [[buffer(5)]],
+                                constant ulong &o_off [[buffer(6)]],
+                                constant ulong &q_off [[buffer(7)]],
+                                constant uint &n [[buffer(8)]],
+                                constant float &eps [[buffer(9)]],
+                                uint tid [[thread_index_in_threadgroup]],
+                                uint tgsize [[threads_per_threadgroup]]) {
+    uint lane = tid & 31;
+    uint sg = tid >> 5;
+    uint nsg = tgsize >> 5;
+    device const float *x = (device const float *)((device const char *)x_buf + x_off);
+    device const float *w = (device const float *)((device const char *)w_buf + w_off);
+    device float *o = (device float *)((device char *)o_buf + o_off);
+    device char *q = (device char *)q_buf + q_off;
+    device float *scales = (device float *)(q + n);
+    float acc = 0.0f;
+    uint i0 = lane;
+    for (; i0 + 96 < n; i0 += 128) {
+        float a0 = x[i0], a1 = x[i0 + 32], a2 = x[i0 + 64], a3 = x[i0 + 96];
+        acc = fma(a0, a0, acc);
+        acc = fma(a1, a1, acc);
+        acc = fma(a2, a2, acc);
+        acc = fma(a3, a3, acc);
+    }
+    for (; i0 < n; i0 += 32) {
+        float v = x[i0];
+        acc = fma(v, v, acc);
+    }
+    float sum = tree32(acc);
+    float inv = precise::divide(1.0f, precise::sqrt(precise::divide(sum, float(n)) + eps));
+    float inv127 = precise::divide(1.0f, 127.0f);
+    uint nb = n >> 5;
+    uint b = sg;
+    uint i = (b << 5) + lane;
+    float xv = 0.0f, wv = 0.0f;
+    if (b < nb) {
+        xv = x[i];
+        wv = w[i];
+    }
+    while (b < nb) {
+        uint bn = b + nsg;
+        uint in = (bn << 5) + lane;
+        float xvn = 0.0f, wvn = 0.0f;
+        if (bn < nb) {
+            xvn = x[in];
+            wvn = w[in];
+        }
+        float v = (xv * inv) * wv;
+        o[i] = v;
+        float amax = simd_max(fabs(v));
+        float scale = amax * inv127;
+        if (lane == 0) scales[b] = scale;
+        int qi = 0;
+        if (amax != 0.0f) {
+            float qf;
+            if (as_type<uint>(amax) < (6u << 23)) {
+                qf = precise::divide(v, amax) * 127.0f;
+            } else {
+                qf = v * precise::divide(127.0f, amax);
+            }
+            qi = clamp(int(rint(qf)), -128, 127);
+        }
+        q[i] = char(qi);
+        b = bn;
+        i = in;
+        xv = xvn;
+        wv = wvn;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// rmsnorm_quantize_v2
+// Same multi-simdgroup split, but simdgroup 0 computes inv once and publishes
+// it through threadgroup memory (one barrier) instead of every simdgroup
+// redoing phase 1. The phase-2 loop explicitly prefetches the next block's
+// x/w values before the per-block precise::divide chain.
+// ---------------------------------------------------------------------------
+kernel void rmsnorm_quantize_v2(device const float *x_buf [[buffer(0)]],
+                                device const float *w_buf [[buffer(1)]],
+                                device float *o_buf [[buffer(2)]],
+                                device char *q_buf [[buffer(3)]],
+                                constant ulong &x_off [[buffer(4)]],
+                                constant ulong &w_off [[buffer(5)]],
+                                constant ulong &o_off [[buffer(6)]],
+                                constant ulong &q_off [[buffer(7)]],
+                                constant uint &n [[buffer(8)]],
+                                constant float &eps [[buffer(9)]],
+                                uint tid [[thread_index_in_threadgroup]],
+                                uint tgsize [[threads_per_threadgroup]]) {
+    uint lane = tid & 31;
+    uint sg = tid >> 5;
+    uint nsg = tgsize >> 5;
+    device const float *x = (device const float *)((device const char *)x_buf + x_off);
+    device const float *w = (device const float *)((device const char *)w_buf + w_off);
+    device float *o = (device float *)((device char *)o_buf + o_off);
+    device char *q = (device char *)q_buf + q_off;
+    device float *scales = (device float *)(q + n);
+    threadgroup float s_inv;
+    if (sg == 0) {
+        float acc = 0.0f;
+        uint i0 = lane;
+        for (; i0 + 96 < n; i0 += 128) {
+            float a0 = x[i0], a1 = x[i0 + 32], a2 = x[i0 + 64], a3 = x[i0 + 96];
+            acc = fma(a0, a0, acc);
+            acc = fma(a1, a1, acc);
+            acc = fma(a2, a2, acc);
+            acc = fma(a3, a3, acc);
+        }
+        for (; i0 < n; i0 += 32) {
+            float v = x[i0];
+            acc = fma(v, v, acc);
+        }
+        float sum = tree32(acc);
+        if (lane == 0) {
+            s_inv = precise::divide(1.0f, precise::sqrt(precise::divide(sum, float(n)) + eps));
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float inv = s_inv;
+    float inv127 = precise::divide(1.0f, 127.0f);
+    uint nb = n >> 5;
+    uint b = sg;
+    uint i = (b << 5) + lane;
+    float xv = 0.0f, wv = 0.0f;
+    if (b < nb) {
+        xv = x[i];
+        wv = w[i];
+    }
+    while (b < nb) {
+        uint bn = b + nsg;
+        uint in = (bn << 5) + lane;
+        float xvn = 0.0f, wvn = 0.0f;
+        if (bn < nb) {
+            xvn = x[in];
+            wvn = w[in];
+        }
+        float v = (xv * inv) * wv;
+        o[i] = v;
+        float amax = simd_max(fabs(v));
+        float scale = amax * inv127;
+        if (lane == 0) scales[b] = scale;
+        int qi = 0;
+        if (amax != 0.0f) {
+            float qf;
+            if (as_type<uint>(amax) < (6u << 23)) {
+                qf = precise::divide(v, amax) * 127.0f;
+            } else {
+                qf = v * precise::divide(127.0f, amax);
+            }
+            qi = clamp(int(rint(qf)), -128, 127);
+        }
+        q[i] = char(qi);
+        b = bn;
+        i = in;
+        xv = xvn;
+        wv = wvn;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// qk_norm_rope shared per-head body.
+// Differences vs kernels.msl: the KV cache store is fused into the RoPE loop
+// (each lane writes exactly the indices it computed, so no simdgroup barrier
+// and no x reload are needed), all independent loads (x, w, cos, sin, v) are
+// hoisted before the norm reduction, and head_dim == 128 is fully unrolled.
+// ---------------------------------------------------------------------------
+static inline void qk_norm_rope_head(device float *q_buf,
+                                     device float *k_buf,
+                                     device const float *v_buf,
+                                     device const float *qn_buf,
+                                     device const float *kn_buf,
+                                     device const float *cos_buf,
+                                     device const float *sin_buf,
+                                     device float *kc_buf,
+                                     device float *vc_buf,
+                                     ulong q_off, ulong k_off, ulong v_off,
+                                     ulong qn_off, ulong kn_off,
+                                     ulong cos_off, ulong sin_off,
+                                     ulong kc_off, ulong vc_off,
+                                     uint head_dim, uint n_heads, uint n_kv_heads,
+                                     uint max_seq, uint pos, float eps,
+                                     uint h, uint lane) {
+    bool is_k = h >= n_heads;
+    uint kh = is_k ? (h - n_heads) : h;
+    device float *x = (device float *)((device char *)(is_k ? k_buf : q_buf) + (is_k ? k_off : q_off)) + (ulong)kh * head_dim;
+    device const float *w = (device const float *)((device const char *)(is_k ? kn_buf : qn_buf) + (is_k ? kn_off : qn_off));
+    device const float *cos_t = (device const float *)((device const char *)cos_buf + cos_off);
+    device const float *sin_t = (device const float *)((device const char *)sin_buf + sin_off);
+    uint hd2 = head_dim >> 1;
+    if (head_dim == 128) {
+        float x0 = x[lane], x1 = x[lane + 32], x2 = x[lane + 64], x3 = x[lane + 96];
+        float w0 = w[lane], w1 = w[lane + 32], w2 = w[lane + 64], w3 = w[lane + 96];
+        float c0 = cos_t[lane], s0 = sin_t[lane];
+        float c1 = cos_t[lane + 32], s1 = sin_t[lane + 32];
+        float acc = 0.0f;
+        acc = fma(x0, x0, acc);
+        acc = fma(x1, x1, acc);
+        acc = fma(x2, x2, acc);
+        acc = fma(x3, x3, acc);
+        float sum = tree32(acc);
+        float inv = precise::divide(1.0f, precise::sqrt(precise::divide(sum, float(head_dim)) + eps));
+        float a0 = (x0 * inv) * w0;
+        float b0 = (x2 * inv) * w2;
+        float ac0 = a0 * c0;
+        float bc0 = b0 * c0;
+        float lo0 = fma(-b0, s0, ac0);
+        float hi0 = fma(a0, s0, bc0);
+        float a1 = (x1 * inv) * w1;
+        float b1 = (x3 * inv) * w3;
+        float ac1 = a1 * c1;
+        float bc1 = b1 * c1;
+        float lo1 = fma(-b1, s1, ac1);
+        float hi1 = fma(a1, s1, bc1);
+        x[lane] = lo0;
+        x[lane + 64] = hi0;
+        x[lane + 32] = lo1;
+        x[lane + 96] = hi1;
+        if (is_k) {
+            device float *kc = (device float *)((device char *)kc_buf + kc_off) + ((ulong)kh * max_seq + pos) * head_dim;
+            device float *vc = (device float *)((device char *)vc_buf + vc_off) + ((ulong)kh * max_seq + pos) * head_dim;
+            device const float *v = (device const float *)((device const char *)v_buf + v_off) + (ulong)kh * head_dim;
+            float v0 = v[lane], v1 = v[lane + 32], v2 = v[lane + 64], v3 = v[lane + 96];
+            kc[lane] = lo0;
+            kc[lane + 64] = hi0;
+            kc[lane + 32] = lo1;
+            kc[lane + 96] = hi1;
+            vc[lane] = v0;
+            vc[lane + 32] = v1;
+            vc[lane + 64] = v2;
+            vc[lane + 96] = v3;
+        }
+    } else {
+        float acc = 0.0f;
+        for (uint i = lane; i < head_dim; i += 32) {
+            float v = x[i];
+            acc = fma(v, v, acc);
+        }
+        float sum = tree32(acc);
+        float inv = precise::divide(1.0f, precise::sqrt(precise::divide(sum, float(head_dim)) + eps));
+        device float *kc = (device float *)((device char *)kc_buf + kc_off) + ((ulong)kh * max_seq + pos) * head_dim;
+        device float *vc = (device float *)((device char *)vc_buf + vc_off) + ((ulong)kh * max_seq + pos) * head_dim;
+        device const float *v = (device const float *)((device const char *)v_buf + v_off) + (ulong)kh * head_dim;
+        for (uint i = lane; i < hd2; i += 32) {
+            float a = (x[i] * inv) * w[i];
+            float b = (x[i + hd2] * inv) * w[i + hd2];
+            float c = cos_t[i];
+            float s = sin_t[i];
+            float ac = a * c;
+            float bc = b * c;
+            float lo = fma(-b, s, ac);
+            float hi = fma(a, s, bc);
+            x[i] = lo;
+            x[i + hd2] = hi;
+            if (is_k) {
+                kc[i] = lo;
+                kc[i + hd2] = hi;
+                vc[i] = v[i];
+                vc[i + hd2] = v[i + hd2];
+            }
+        }
+    }
+}
+
+// qk_norm_rope_v1: one simdgroup per head, same grid/threads as kernels.msl
+// (grid = n_heads + n_kv_heads, threads = 32). Optimized per-head body only.
+kernel void qk_norm_rope_v1(device float *q_buf [[buffer(0)]],
+                            device float *k_buf [[buffer(1)]],
+                            device const float *v_buf [[buffer(2)]],
+                            device const float *qn_buf [[buffer(3)]],
+                            device const float *kn_buf [[buffer(4)]],
+                            device const float *cos_buf [[buffer(5)]],
+                            device const float *sin_buf [[buffer(6)]],
+                            device float *kc_buf [[buffer(7)]],
+                            device float *vc_buf [[buffer(8)]],
+                            constant ulong &q_off [[buffer(9)]],
+                            constant ulong &k_off [[buffer(10)]],
+                            constant ulong &v_off [[buffer(11)]],
+                            constant ulong &qn_off [[buffer(12)]],
+                            constant ulong &kn_off [[buffer(13)]],
+                            constant ulong &cos_off [[buffer(14)]],
+                            constant ulong &sin_off [[buffer(15)]],
+                            constant ulong &kc_off [[buffer(16)]],
+                            constant ulong &vc_off [[buffer(17)]],
+                            constant uint &head_dim [[buffer(18)]],
+                            constant uint &n_heads [[buffer(19)]],
+                            constant uint &n_kv_heads [[buffer(20)]],
+                            constant uint &max_seq [[buffer(21)]],
+                            constant uint &pos [[buffer(22)]],
+                            constant float &eps [[buffer(23)]],
+                            uint h [[threadgroup_position_in_grid]],
+                            uint lane [[thread_index_in_threadgroup]]) {
+    qk_norm_rope_head(q_buf, k_buf, v_buf, qn_buf, kn_buf, cos_buf, sin_buf,
+                      kc_buf, vc_buf, q_off, k_off, v_off, qn_off, kn_off,
+                      cos_off, sin_off, kc_off, vc_off, head_dim, n_heads,
+                      n_kv_heads, max_seq, pos, eps, h, lane);
+}
+
+// qk_norm_rope_v2: NSG simdgroups per threadgroup (NSG = threads / 32), each
+// handling one head. Grid = ceil(H / NSG) threadgroups with
+// h = sg * ntg + tg (strided) so every threadgroup gets a balanced mix of
+// light Q heads and heavier K heads (which also write the KV cache).
+kernel void qk_norm_rope_v2(device float *q_buf [[buffer(0)]],
+                            device float *k_buf [[buffer(1)]],
+                            device const float *v_buf [[buffer(2)]],
+                            device const float *qn_buf [[buffer(3)]],
+                            device const float *kn_buf [[buffer(4)]],
+                            device const float *cos_buf [[buffer(5)]],
+                            device const float *sin_buf [[buffer(6)]],
+                            device float *kc_buf [[buffer(7)]],
+                            device float *vc_buf [[buffer(8)]],
+                            constant ulong &q_off [[buffer(9)]],
+                            constant ulong &k_off [[buffer(10)]],
+                            constant ulong &v_off [[buffer(11)]],
+                            constant ulong &qn_off [[buffer(12)]],
+                            constant ulong &kn_off [[buffer(13)]],
+                            constant ulong &cos_off [[buffer(14)]],
+                            constant ulong &sin_off [[buffer(15)]],
+                            constant ulong &kc_off [[buffer(16)]],
+                            constant ulong &vc_off [[buffer(17)]],
+                            constant uint &head_dim [[buffer(18)]],
+                            constant uint &n_heads [[buffer(19)]],
+                            constant uint &n_kv_heads [[buffer(20)]],
+                            constant uint &max_seq [[buffer(21)]],
+                            constant uint &pos [[buffer(22)]],
+                            constant float &eps [[buffer(23)]],
+                            uint tg [[threadgroup_position_in_grid]],
+                            uint tid [[thread_index_in_threadgroup]],
+                            uint ntg [[threadgroups_per_grid]],
+                            uint tgsize [[threads_per_threadgroup]]) {
+    uint lane = tid & 31;
+    uint sg = tid >> 5;
+    uint H = n_heads + n_kv_heads;
+    uint h = sg * ntg + tg;
+    if (h >= H) return;
+    qk_norm_rope_head(q_buf, k_buf, v_buf, qn_buf, kn_buf, cos_buf, sin_buf,
+                      kc_buf, vc_buf, q_off, k_off, v_off, qn_off, kn_off,
+                      cos_off, sin_off, kc_off, vc_off, head_dim, n_heads,
+                      n_kv_heads, max_seq, pos, eps, h, lane);
+}

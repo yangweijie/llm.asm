@@ -1,0 +1,157 @@
+#include <metal_stdlib>
+using namespace metal;
+
+// Prototype: multi-simdgroup residual_rmsnorm_quantize for the Qwen3 decode
+// path. Same buffers/params as residual_rmsnorm_quantize_128 (kernels.msl,
+// buffers 0-11), but the RMSNorm + quantize passes run on ALL simdgroups of
+// the threadgroup instead of only the first one:
+//   1. res[i] += add[i], spread over the whole threadgroup (i = tid, tid+tg, ...)
+//   2. threadgroup_barrier(mem_flags::mem_device)
+//   3. every simdgroup redundantly computes the same phase-1 sum/inv (4-way
+//      unrolled fma in the exact rmsnorm_quantize order, tree32 reduction),
+//      then processes blocks b = sg, sg + nsg, ... in parallel (nsg =
+//      tgsize / 32), each block still owned by one 32-lane simdgroup with the
+//      identical amax / scale / rint / clamp branch as the baseline.
+// Because the 4-way unroll visits the same elements in the same order as the
+// sequential loop of residual_rmsnorm_quantize_128, and every block keeps its
+// lane ownership and arithmetic, the output (res, o, q int8 + fp32 scales) is
+// bit-identical to residual_rmsnorm_quantize_128.
+#pragma clang fp reassociate(off)
+#pragma clang fp contract(off)
+
+// CPU 8-accumulator reduction tree over 32 lanes (same as kernels.msl).
+static inline float tree32(float acc) {
+    acc += simd_shuffle_xor(acc, ushort(8));
+    acc += simd_shuffle_xor(acc, ushort(16));
+    acc += simd_shuffle_xor(acc, ushort(4));
+    acc += simd_shuffle_xor(acc, ushort(1));
+    acc += simd_shuffle_xor(acc, ushort(2));
+    return acc;
+}
+
+// Shared body for the multi-simdgroup variants. tgsize must be a multiple of 32.
+static inline void rrq_multi_sg(device float *res,
+                                device const float *add,
+                                device const float *w,
+                                device float *o,
+                                device char *q,
+                                uint n, float eps,
+                                uint tid, uint tgsize) {
+    device float *scales = (device float *)(q + n);
+
+    // vec_add: res[i] += add[i], spread over the whole threadgroup.
+    for (uint i = tid; i < n; i += tgsize) {
+        res[i] += add[i];
+    }
+    threadgroup_barrier(mem_flags::mem_device);
+
+    uint lane = tid & 31;
+    uint sg = tid >> 5;
+    uint nsg = tgsize >> 5;
+
+    // --- rmsnorm_quantize on the updated res (unchanged arithmetic) ---
+    // Same 4-way unrolled fma order as rmsnorm_quantize; for n a multiple of
+    // 32 it visits blocks 0,1,2,3, 4,5,6,7, ... which is exactly the
+    // sequential order of residual_rmsnorm_quantize_128.
+    float acc = 0.0f;
+    uint i0 = lane;
+    for (; i0 + 96 < n; i0 += 128) {
+        float a0 = res[i0], a1 = res[i0 + 32], a2 = res[i0 + 64], a3 = res[i0 + 96];
+        acc = fma(a0, a0, acc);
+        acc = fma(a1, a1, acc);
+        acc = fma(a2, a2, acc);
+        acc = fma(a3, a3, acc);
+    }
+    for (; i0 < n; i0 += 32) {
+        float v = res[i0];
+        acc = fma(v, v, acc);
+    }
+    float sum = tree32(acc);
+    float inv = precise::divide(1.0f, precise::sqrt(precise::divide(sum, float(n)) + eps));
+    float inv127 = precise::divide(1.0f, 127.0f);
+    uint nb = n >> 5;
+
+    // Phase 2: simdgroup sg owns blocks b = sg, sg + nsg, ... (interleaved).
+    uint b = sg;
+    uint i = (b << 5) + lane;
+    float xv = 0.0f, wv = 0.0f;
+    if (b < nb) {
+        xv = res[i];
+        wv = w[i];
+    }
+    while (b < nb) {
+        uint bn = b + nsg;
+        uint in = (bn << 5) + lane;
+        float xvn = 0.0f, wvn = 0.0f;
+        if (bn < nb) {
+            xvn = res[in];
+            wvn = w[in];
+        }
+        float v = (xv * inv) * wv;
+        o[i] = v;
+        float amax = simd_max(fabs(v));
+        float scale = amax * inv127;
+        if (lane == 0) scales[b] = scale;
+        int qi = 0;
+        if (amax != 0.0f) {
+            float qf;
+            if (as_type<uint>(amax) < (6u << 23)) {
+                qf = precise::divide(v, amax) * 127.0f;
+            } else {
+                qf = v * precise::divide(127.0f, amax);
+            }
+            qi = clamp(int(rint(qf)), -128, 127);
+        }
+        q[i] = char(qi);
+        b = bn;
+        i = in;
+        xv = xvn;
+        wv = wvn;
+    }
+}
+
+// 256-thread variant (nsg = 8): dispatch (1,1,1) x (256,1,1).
+kernel void residual_rmsnorm_quantize_v2(device float *res_buf [[buffer(0)]],
+                                         device const float *add_buf [[buffer(1)]],
+                                         device const float *w_buf [[buffer(2)]],
+                                         device float *o_buf [[buffer(3)]],
+                                         device char *q_buf [[buffer(4)]],
+                                         constant ulong &res_off [[buffer(5)]],
+                                         constant ulong &add_off [[buffer(6)]],
+                                         constant ulong &w_off [[buffer(7)]],
+                                         constant ulong &o_off [[buffer(8)]],
+                                         constant ulong &q_off [[buffer(9)]],
+                                         constant uint &n [[buffer(10)]],
+                                         constant float &eps [[buffer(11)]],
+                                         uint tid [[thread_index_in_threadgroup]],
+                                         uint tgsize [[threads_per_threadgroup]]) {
+    device float *res = (device float *)((device char *)res_buf + res_off);
+    device const float *add = (device const float *)((device const char *)add_buf + add_off);
+    device const float *w = (device const float *)((device const char *)w_buf + w_off);
+    device float *o = (device float *)((device char *)o_buf + o_off);
+    device char *q = (device char *)q_buf + q_off;
+    rrq_multi_sg(res, add, w, o, q, n, eps, tid, tgsize);
+}
+
+// 512-thread variant (nsg = 16): dispatch (1,1,1) x (512,1,1).
+kernel void residual_rmsnorm_quantize_v3(device float *res_buf [[buffer(0)]],
+                                         device const float *add_buf [[buffer(1)]],
+                                         device const float *w_buf [[buffer(2)]],
+                                         device float *o_buf [[buffer(3)]],
+                                         device char *q_buf [[buffer(4)]],
+                                         constant ulong &res_off [[buffer(5)]],
+                                         constant ulong &add_off [[buffer(6)]],
+                                         constant ulong &w_off [[buffer(7)]],
+                                         constant ulong &o_off [[buffer(8)]],
+                                         constant ulong &q_off [[buffer(9)]],
+                                         constant uint &n [[buffer(10)]],
+                                         constant float &eps [[buffer(11)]],
+                                         uint tid [[thread_index_in_threadgroup]],
+                                         uint tgsize [[threads_per_threadgroup]]) {
+    device float *res = (device float *)((device char *)res_buf + res_off);
+    device const float *add = (device const float *)((device const char *)add_buf + add_off);
+    device const float *w = (device const float *)((device const char *)w_buf + w_off);
+    device float *o = (device float *)((device char *)o_buf + o_off);
+    device char *q = (device char *)q_buf + q_off;
+    rrq_multi_sg(res, add, w, o, q, n, eps, tid, tgsize);
+}

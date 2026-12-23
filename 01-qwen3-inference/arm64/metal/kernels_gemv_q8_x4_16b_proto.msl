@@ -1,0 +1,245 @@
+#include <metal_stdlib>
+using namespace metal;
+
+// Prototype: gemv_q8_0_x4_16b — 16-byte-load 4-token Q8_0 GEMV. Parameter list
+// is identical to kernels.msl:gemv_q8_0_x4 (buffers 0..10 + grid/thread
+// indices) so the host can swap kernels; y[tok*y_stride + row] must be
+// bit-identical to gemv_q8_0_x4 (and therefore to 4x gemv_q8_0).
+//
+// Geometry (vs. gemv_q8_0_x4: 8-byte loads, 16 lanes/row, 2 rows/simdgroup,
+// 8 rows per 128-thread threadgroup):
+//   4 lanes per row, 8 rows per simdgroup, 32 rows per 128-thread threadgroup,
+//   grid-stride over rows (rp += ntg*32). Lane rl = lane & 3: half_blk =
+//   rl >> 1 picks the block inside a 2-block half, (rl & 1) picks the 16-byte
+//   half of that block (the partner lane covers the other 16 bytes, so one
+//   xor-1 shuffle finishes a 32-byte block dot). Per 128-byte group each lane
+//   does two 16-byte weight loads: bytes [0,64) -> blocks 0,1 (lo acc) and
+//   bytes [64,128) -> blocks 2,3 (hi acc). One xor-2 shuffle then fetches the
+//   partner block for the final ((a0+a1)+(a2+a3)) tree.
+//   Per row per group the w8 kernel issues 16 weight loads + 64 x loads (4
+//   tokens) + 32 shuffles + 16 fma across 16 lanes; this kernel issues 8
+//   weight loads + 32 x loads + 8 shuffles + 8 fma across 4 lanes. The
+//   integer dot work is unchanged (same int8 multiplies); the load, shuffle
+//   and fma instruction count per row is halved or better.
+//
+// Float order (identical to gemv_q8_0_x4 / gemv_q8_0 / CPU matmul_q8_0):
+//   integer block dots are exact, so the byte reduction tree is free. Block
+//   b = 4g + j accumulates acc_j = fma(float(p_b), ws_b*xs_b, acc_j) over g
+//   ascending: lane rl = 0 holds blocks 0 (lo) and 2 (hi), lane rl = 2 holds
+//   blocks 1 and 3. The (nb & 3) tail blocks are folded sequentially into tl
+//   with fma in ascending block order; result = ((a0+a1)+(a2+a3)) + tl.
+//
+// Same IEEE-order pragmas as kernels.msl.
+#pragma clang fp reassociate(off)
+#pragma clang fp contract(off)
+
+// --- 4-byte helper ----------------------------------------------------------
+static inline uint load4_u(device const char *p, bool aligned) {
+    if (aligned) return *(device const uint *)p;
+    return (uint(p[0]) & 0xffu) | ((uint(p[1]) & 0xffu) << 8)
+         | ((uint(p[2]) & 0xffu) << 16) | ((uint(p[3]) & 0xffu) << 24);
+}
+
+// --- 16-byte loader: uint4 when 16-aligned, else 2x uint2 when 8-aligned,
+//     else 4x uint when 4-aligned, else byte-wise.
+//     Little-endian: .x = bytes 0..3, ... .w = 12..15.
+static inline uint4 load16_bytes(device const char *p, bool a16, bool a8, bool a4) {
+    if (a16) return *(device const uint4 *)p;
+    if (a8) {
+        uint2 lo = *(device const uint2 *)p;
+        uint2 hi = *(device const uint2 *)(p + 8);
+        return uint4(lo.x, lo.y, hi.x, hi.y);
+    }
+    if (a4) return uint4(*(device const uint *)p, *(device const uint *)(p + 4),
+                         *(device const uint *)(p + 8), *(device const uint *)(p + 12));
+    return uint4(load4_u(p, false), load4_u(p + 4, false),
+                 load4_u(p + 8, false), load4_u(p + 12, false));
+}
+
+static inline float load_f32(device const char *p, bool a4) {
+    if (a4) return *(device const float *)p;
+    uint v = uint((uchar)p[0]) | (uint((uchar)p[1]) << 8)
+           | (uint((uchar)p[2]) << 16) | (uint((uchar)p[3]) << 24);
+    return as_type<float>(v);
+}
+
+static inline int dot4_int(uint wv, uint xv) {
+    return int(char(wv & 0xff)) * int(char(xv & 0xff))
+         + int(char((wv >> 8) & 0xff)) * int(char((xv >> 8) & 0xff))
+         + int(char((wv >> 16) & 0xff)) * int(char((xv >> 16) & 0xff))
+         + int(char((wv >> 24) & 0xff)) * int(char((xv >> 24) & 0xff));
+}
+
+static inline int dot16_int(uint4 w, uint4 x) {
+    return (dot4_int(w.x, x.x) + dot4_int(w.y, x.y))
+         + (dot4_int(w.z, x.z) + dot4_int(w.w, x.w));
+}
+
+// One 128-value group step for one token: wl covers block blkLo (16 bytes),
+// wh covers block blkHi = blkLo + 2. xor 1 completes each 32-byte block dot
+// (the lane pair holds the two 16-byte halves); each block dot is fused once
+// into its own accumulator with the shared weight scale and this token's
+// activation scale, exactly like gemv_q8_0_x4's group body.
+static inline void q8_16b_group(uint4 wl, uint4 wh,
+                                device const char *xq, uint off,
+                                float wsLo, float wsHi,
+                                uint xsLo, uint xsHi,
+                                bool a16, bool a8, bool a4,
+                                thread float &accLo, thread float &accHi) {
+    int pLo = dot16_int(wl, load16_bytes(xq + off, a16, a8, a4));
+    pLo += simd_shuffle_xor(pLo, ushort(1));
+    accLo = fma(float(pLo), wsLo * load_f32(xq + xsLo, a4), accLo);
+    int pHi = dot16_int(wh, load16_bytes(xq + off + 64, a16, a8, a4));
+    pHi += simd_shuffle_xor(pHi, ushort(1));
+    accHi = fma(float(pHi), wsHi * load_f32(xq + xsHi, a4), accHi);
+}
+
+// Tail fold for one block (nb & 3 blocks): xor 1 completes the block dot, then
+// one fma into tl. Called in ascending block order, so the fma chain matches
+// gemv_q8_0_x4's q8_tail_token.
+static inline float q8_16b_tail(int p, float s, float tl) {
+    p += simd_shuffle_xor(p, ushort(1));
+    return fma(float(p), s, tl);
+}
+
+// ---------------------------------------------------------------------------
+// gemv_q8_0_x4_16b: 4-token Q8_0 GEMV with the 16-byte lane structure.
+//   w  : rows x row_stride (row_stride = K + nb*sb), sb = 2 (fp16) or 4 (fp32)
+//   xq : 4 quantized tokens at xq_off + t * xq_stride; each token = K bytes
+//        then nb fp32 scales at + K
+//   y  : y[tok * y_stride + row]
+// ---------------------------------------------------------------------------
+kernel void gemv_q8_0_x4_16b(device const char *w_buf [[buffer(0)]],
+                             device const char *xq_buf [[buffer(1)]],
+                             device float *y_buf [[buffer(2)]],
+                             constant ulong &w_off [[buffer(3)]],
+                             constant ulong &xq_off [[buffer(4)]],
+                             constant ulong &y_off [[buffer(5)]],
+                             constant uint &K [[buffer(6)]],
+                             constant uint &rows [[buffer(7)]],
+                             constant uint &fp16_scales [[buffer(8)]],
+                             constant uint &xq_stride [[buffer(9)]],
+                             constant uint &y_stride [[buffer(10)]],
+                             uint tg [[threadgroup_position_in_grid]],
+                             uint tid [[thread_index_in_threadgroup]],
+                             uint ntg [[threadgroups_per_grid]]) {
+    uint lane = tid & 31;
+    uint nb = K >> 5;
+    uint sb = fp16_scales ? 2u : 4u;
+    uint row_stride = K + nb * sb;
+    uint rl = lane & 3;            // lane inside the 4-lane row group
+    uint rsel = lane >> 2;         // which of the 8 rows in this simdgroup
+    uint half_blk = rl >> 1;       // 0: blocks 0/2, 1: blocks 1/3
+    uint sub = rl * 16;            // 16-byte slot inside a 64-byte half-group
+    uint ngroups = nb >> 2;
+    uint tail0 = ngroups * 4;
+    uint tail_n = nb - tail0;
+    // Per-token row bases and alignment flags (xq rows may be strided).
+    ulong xo0 = xq_off;
+    ulong xo1 = xq_off + (ulong)xq_stride;
+    ulong xo2 = xq_off + 2ul * (ulong)xq_stride;
+    ulong xo3 = xq_off + 3ul * (ulong)xq_stride;
+    device const char *xq0 = xq_buf + xo0;
+    device const char *xq1 = xq_buf + xo1;
+    device const char *xq2 = xq_buf + xo2;
+    device const char *xq3 = xq_buf + xo3;
+    bool x16_0 = (xo0 & 15) == 0, x8_0 = (xo0 & 7) == 0, x4_0 = (xo0 & 3) == 0;
+    bool x16_1 = (xo1 & 15) == 0, x8_1 = (xo1 & 7) == 0, x4_1 = (xo1 & 3) == 0;
+    bool x16_2 = (xo2 & 15) == 0, x8_2 = (xo2 & 7) == 0, x4_2 = (xo2 & 3) == 0;
+    bool x16_3 = (xo3 & 15) == 0, x8_3 = (xo3 & 7) == 0, x4_3 = (xo3 & 3) == 0;
+    device float *y = (device float *)((device char *)y_buf + y_off);
+    // Whole simdgroup walks rows in lockstep (rp is uniform inside it); a
+    // trailing partial 8-row group recomputes the last valid row but only
+    // rl == 0 lanes of valid rows store.
+    for (uint rp = tg * 32 + (tid >> 5) * 8; rp < rows; rp += ntg * 32) {
+        uint row = rp + rsel;
+        bool valid = row < rows;
+        uint reff = valid ? row : rows - 1;
+        ulong row_off = w_off + (ulong)reff * row_stride;
+        device const char *wr = w_buf + row_off;
+        device const char *ws = wr + K;
+        bool w16 = (row_off & 15) == 0;
+        bool w8 = (row_off & 7) == 0;
+        bool w4 = (row_off & 3) == 0;
+        float lo0 = 0.0f, hi0 = 0.0f, lo1 = 0.0f, hi1 = 0.0f;
+        float lo2 = 0.0f, hi2 = 0.0f, lo3 = 0.0f, hi3 = 0.0f;
+        for (uint g = 0; g < ngroups; g++) {
+            uint off = g * 128 + sub;
+            uint4 wl = load16_bytes(wr + off, w16, w8, w4);
+            uint4 wh = load16_bytes(wr + off + 64, w16, w8, w4);
+            uint blkLo = g * 4 + half_blk;
+            uint blkHi = blkLo + 2;
+            // Weight scales are read with the same unguarded typed loads as
+            // gemv_q8_0_x4 so that odd / non-4-aligned w_off stays bit-exact
+            // with the reference (aligned w_off is the production case).
+            float wsLo = fp16_scales ? float(*(device const half *)(ws + blkLo * 2))
+                                     : *(device const float *)(ws + blkLo * 4);
+            float wsHi = fp16_scales ? float(*(device const half *)(ws + blkHi * 2))
+                                     : *(device const float *)(ws + blkHi * 4);
+            uint xsLo = K + blkLo * 4;
+            uint xsHi = K + blkHi * 4;
+            // token 0
+            q8_16b_group(wl, wh, xq0, off, wsLo, wsHi, xsLo, xsHi,
+                         x16_0, x8_0, x4_0, lo0, hi0);
+            // token 1
+            q8_16b_group(wl, wh, xq1, off, wsLo, wsHi, xsLo, xsHi,
+                         x16_1, x8_1, x4_1, lo1, hi1);
+            // token 2
+            q8_16b_group(wl, wh, xq2, off, wsLo, wsHi, xsLo, xsHi,
+                         x16_2, x8_2, x4_2, lo2, hi2);
+            // token 3
+            q8_16b_group(wl, wh, xq3, off, wsLo, wsHi, xsLo, xsHi,
+                         x16_3, x8_3, x4_3, lo3, hi3);
+        }
+        // Tail: (nb & 3) blocks folded in ascending block order. All four
+        // lanes read the same block (lanes 0/1 the two 16-byte halves, lanes
+        // 2/3 the same addresses again), so xor 1 leaves every lane with the
+        // full block dot and no lane masking is needed.
+        float tl0 = 0.0f, tl1 = 0.0f, tl2 = 0.0f, tl3 = 0.0f;
+        for (uint t = 0; t < tail_n; t++) {
+            uint b = tail0 + t;
+            uint off = b * 32 + (rl & 1) * 16;
+            uint4 wv = load16_bytes(wr + off, w16, w8, w4);
+            float ws_f = fp16_scales ? float(*(device const half *)(ws + b * 2))
+                                     : *(device const float *)(ws + b * 4);
+            uint xs_off = K + b * 4;
+            int p0 = dot16_int(wv, load16_bytes(xq0 + off, x16_0, x8_0, x4_0));
+            int p1 = dot16_int(wv, load16_bytes(xq1 + off, x16_1, x8_1, x4_1));
+            int p2 = dot16_int(wv, load16_bytes(xq2 + off, x16_2, x8_2, x4_2));
+            int p3 = dot16_int(wv, load16_bytes(xq3 + off, x16_3, x8_3, x4_3));
+            tl0 = q8_16b_tail(p0, ws_f * load_f32(xq0 + xs_off, x4_0), tl0);
+            tl1 = q8_16b_tail(p1, ws_f * load_f32(xq1 + xs_off, x4_1), tl1);
+            tl2 = q8_16b_tail(p2, ws_f * load_f32(xq2 + xs_off, x4_2), tl2);
+            tl3 = q8_16b_tail(p3, ws_f * load_f32(xq3 + xs_off, x4_3), tl3);
+        }
+        // lane rl == 0 holds block 0 (lo) and block 2 (hi); xor 2 gives lane
+        // rl == 2's lo/hi = blocks 1 and 3 of the same row.
+        float r0, r1, r2, r3;
+        {
+            float a1 = simd_shuffle_xor(lo0, ushort(2));
+            float a3 = simd_shuffle_xor(hi0, ushort(2));
+            r0 = ((lo0 + a1) + (hi0 + a3)) + tl0;
+        }
+        {
+            float a1 = simd_shuffle_xor(lo1, ushort(2));
+            float a3 = simd_shuffle_xor(hi1, ushort(2));
+            r1 = ((lo1 + a1) + (hi1 + a3)) + tl1;
+        }
+        {
+            float a1 = simd_shuffle_xor(lo2, ushort(2));
+            float a3 = simd_shuffle_xor(hi2, ushort(2));
+            r2 = ((lo2 + a1) + (hi2 + a3)) + tl2;
+        }
+        {
+            float a1 = simd_shuffle_xor(lo3, ushort(2));
+            float a3 = simd_shuffle_xor(hi3, ushort(2));
+            r3 = ((lo3 + a1) + (hi3 + a3)) + tl3;
+        }
+        if (rl == 0 && valid) {
+            y[(ulong)reff] = r0;
+            y[(ulong)y_stride + reff] = r1;
+            y[2ul * y_stride + reff] = r2;
+            y[3ul * y_stride + reff] = r3;
+        }
+    }
+}

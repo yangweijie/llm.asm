@@ -1,0 +1,341 @@
+#include <metal_stdlib>
+using namespace metal;
+
+// Prototypes for gemv_q8_0 variants. Parameter list (buffers 0..8 + grid/thread
+// indices) is identical to kernels.msl:gemv_q8_0 so the host can swap kernels.
+// All variants must produce bit-identical output to gemv_q8_0:
+//   - integer dot products are exact, so the reduction tree over bytes is free;
+//   - float order is NOT free: per 128-value group each block position k has
+//     its own accumulator acc_k = fma(dot_k, ws_k*xs_k, acc_k) in ascending
+//     group order, then result = ((a0+a1)+(a2+a3)) + tl;
+//   - the tail (nb & 3 blocks) fma order and merge code are copied verbatim.
+//
+// Same IEEE-order pragmas as kernels.msl.
+#pragma clang fp reassociate(off)
+#pragma clang fp contract(off)
+
+// --- 4-byte helpers (same semantics as kernels.msl:gemv_q8_0) --------------
+static inline int load4_bytes(device const char *p, bool aligned) {
+    if (aligned) return *(device const int *)p;
+    return int(uint(p[0]) & 0xffu) | (int(uint(p[1]) & 0xffu) << 8)
+         | (int(uint(p[2]) & 0xffu) << 16) | (int(uint(p[3]) & 0xffu) << 24);
+}
+
+static inline int dot4_int(int wv, int xv) {
+    return int(char(wv & 0xff)) * int(char(xv & 0xff))
+         + int(char((wv >> 8) & 0xff)) * int(char((xv >> 8) & 0xff))
+         + int(char((wv >> 16) & 0xff)) * int(char((xv >> 16) & 0xff))
+         + int(char((wv >> 24) & 0xff)) * int(char((xv >> 24) & 0xff));
+}
+
+// --- 8-byte helpers ---------------------------------------------------------
+// Little-endian: .x = bytes 0..3 (low 32 bits), .y = bytes 4..7.
+static inline int2 load8_bytes(device const char *p, bool a8, bool a4) {
+    if (a8) return *(device const int2 *)p;
+    if (a4) return int2(*(device const int *)p, *(device const int *)(p + 4));
+    int lo = int(uint(p[0]) & 0xffu) | (int(uint(p[1]) & 0xffu) << 8)
+           | (int(uint(p[2]) & 0xffu) << 16) | (int(uint(p[3]) & 0xffu) << 24);
+    int hi = int(uint(p[4]) & 0xffu) | (int(uint(p[5]) & 0xffu) << 8)
+           | (int(uint(p[6]) & 0xffu) << 16) | (int(uint(p[7]) & 0xffu) << 24);
+    return int2(lo, hi);
+}
+
+static inline int dot8_int(int2 w, int2 x) {
+    return dot4_int(w.x, x.x) + dot4_int(w.y, x.y);
+}
+
+// ---------------------------------------------------------------------------
+// gemv_q8_0_r2: 2 rows per threadgroup (64 threads = 2 simdgroups, one row
+// each), otherwise byte-for-byte the same arithmetic as gemv_q8_0. Doubles
+// the threadgroup count for small row counts (o/down projections, 1024 rows).
+// ---------------------------------------------------------------------------
+kernel void gemv_q8_0_r2(device const char *w_buf [[buffer(0)]],
+                         device const char *xq_buf [[buffer(1)]],
+                         device float *y_buf [[buffer(2)]],
+                         constant ulong &w_off [[buffer(3)]],
+                         constant ulong &xq_off [[buffer(4)]],
+                         constant ulong &y_off [[buffer(5)]],
+                         constant uint &K [[buffer(6)]],
+                         constant uint &rows [[buffer(7)]],
+                         constant uint &fp16_scales [[buffer(8)]],
+                         uint tg [[threadgroup_position_in_grid]],
+                         uint tid [[thread_index_in_threadgroup]],
+                         uint ntg [[threadgroups_per_grid]]) {
+    uint lane = tid & 31;
+    uint nb = K >> 5;
+    uint sb = fp16_scales ? 2u : 4u;
+    uint row_stride = K + nb * sb;
+    device const char *xq = xq_buf + xq_off;
+    device const char *xs = xq + K;
+    device float *y = (device float *)((device char *)y_buf + y_off);
+    uint gidx = lane >> 3;
+    uint lidx = lane & 7;
+    uint ngroups = nb >> 2;
+    uint tail0 = ngroups * 4;
+    uint tail_n = nb - tail0;
+    // Whole threadgroup iterates in lockstep (base is uniform); a trailing odd
+    // row recomputes the last valid row but only the owner stores.
+    for (uint base = tg * 2; base < rows; base += ntg * 2) {
+        uint row = base + (tid >> 5);
+        bool valid = row < rows;
+        uint r = valid ? row : base;
+        ulong row_off = w_off + (ulong)r * row_stride;
+        device const char *wr = w_buf + row_off;
+        device const char *ws = wr + K;
+        bool aligned = (row_off & 3) == 0;
+        float acc = 0.0f;
+        for (uint g = 0; g < ngroups; g++) {
+            uint b = g * 4 + gidx;
+            ulong off = (ulong)g * 128 + (ulong)lane * 4;
+            int wv = load4_bytes(wr + off, aligned);
+            int xv = *(device const int *)(xq + off);
+            int p = dot4_int(wv, xv);
+            p += simd_shuffle_xor(p, ushort(1));
+            p += simd_shuffle_xor(p, ushort(2));
+            p += simd_shuffle_xor(p, ushort(4));
+            float ws_f = fp16_scales ? float(*(device const half *)(ws + b * 2))
+                                     : *(device const float *)(ws + b * 4);
+            float xs_f = *(device const float *)(xs + b * 4);
+            acc = fma(float(p), ws_f * xs_f, acc);
+        }
+        float tl = 0.0f;
+        if (tail_n > 0) {
+            int p = 0;
+            float s = 0.0f;
+            if (gidx < tail_n) {
+                uint b = tail0 + gidx;
+                ulong off = (ulong)b * 32 + (ulong)lidx * 4;
+                int wv = load4_bytes(wr + off, aligned);
+                int xv = *(device const int *)(xq + off);
+                p = dot4_int(wv, xv);
+                float ws_f = fp16_scales ? float(*(device const half *)(ws + b * 2))
+                                         : *(device const float *)(ws + b * 4);
+                s = ws_f * *(device const float *)(xs + b * 4);
+            }
+            p += simd_shuffle_xor(p, ushort(1));
+            p += simd_shuffle_xor(p, ushort(2));
+            p += simd_shuffle_xor(p, ushort(4));
+            float d0 = float(simd_shuffle(p, ushort(0)));
+            float s0 = simd_shuffle(s, ushort(0));
+            tl = fma(d0, s0, tl);
+            if (tail_n > 1) {
+                float d1 = float(simd_shuffle(p, ushort(8)));
+                float s1 = simd_shuffle(s, ushort(8));
+                tl = fma(d1, s1, tl);
+            }
+            if (tail_n > 2) {
+                float d2 = float(simd_shuffle(p, ushort(16)));
+                float s2 = simd_shuffle(s, ushort(16));
+                tl = fma(d2, s2, tl);
+            }
+        }
+        float a0 = simd_shuffle(acc, ushort(0));
+        float a1 = simd_shuffle(acc, ushort(8));
+        float a2 = simd_shuffle(acc, ushort(16));
+        float a3 = simd_shuffle(acc, ushort(24));
+        if (lane == 0 && valid) {
+            float sum = (a0 + a1) + (a2 + a3);
+            y[r] = sum + tl;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// gemv_q8_0_w8: wide (8-byte) loads, 16 lanes per row, 2 rows per simdgroup.
+//   - lane l of a 32-lane simdgroup: half = l >> 4 (row within the pair),
+//     l16 = l & 15. Per 128-byte group (4 blocks) the 16 lanes of a row load
+//     8 bytes each: block = l16 >> 2 (0..3), chunk = l16 & 3 (8 bytes inside
+//     the 32-byte block). A block dot is the sum of 4 lanes' 8-element dots:
+//     2 xor shuffles (1, 2) instead of 3, and 16 fmas per group instead of 32.
+//   - float order preserved: lane (l16 & 3) == 0 of block k holds acc_k, fma'd
+//     once per group in ascending g; final (a0+a1)+(a2+a3) via xor 4/8/12,
+//     which stays inside the 16-lane half. Tail copied from gemv_q8_0.
+// 128 threads = 4 simdgroups = 8 rows per threadgroup.
+// ---------------------------------------------------------------------------
+kernel void gemv_q8_0_w8(device const char *w_buf [[buffer(0)]],
+                         device const char *xq_buf [[buffer(1)]],
+                         device float *y_buf [[buffer(2)]],
+                         constant ulong &w_off [[buffer(3)]],
+                         constant ulong &xq_off [[buffer(4)]],
+                         constant ulong &y_off [[buffer(5)]],
+                         constant uint &K [[buffer(6)]],
+                         constant uint &rows [[buffer(7)]],
+                         constant uint &fp16_scales [[buffer(8)]],
+                         uint tg [[threadgroup_position_in_grid]],
+                         uint tid [[thread_index_in_threadgroup]],
+                         uint ntg [[threadgroups_per_grid]]) {
+    uint lane = tid & 31;
+    uint nb = K >> 5;
+    uint sb = fp16_scales ? 2u : 4u;
+    uint row_stride = K + nb * sb;
+    device const char *xq = xq_buf + xq_off;
+    device const char *xs = xq + K;
+    device float *y = (device float *)((device char *)y_buf + y_off);
+    uint l16 = lane & 15;
+    uint gidx = l16 >> 2;          // block within the 4-block group
+    uint lidx = l16 & 3;           // 8-byte chunk within the 32-byte block
+    uint ngroups = nb >> 2;
+    uint tail0 = ngroups * 4;
+    uint tail_n = nb - tail0;
+    bool xq8 = (xq_off & 7) == 0;
+    for (uint base = tg * 8; base < rows; base += ntg * 8) {
+        uint row = base + (tid >> 4);
+        bool valid = row < rows;
+        uint r = valid ? row : base;
+        ulong row_off = w_off + (ulong)r * row_stride;
+        device const char *wr = w_buf + row_off;
+        device const char *ws = wr + K;
+        bool a8 = (row_off & 7) == 0;
+        bool a4 = (row_off & 3) == 0;
+        float acc = 0.0f;
+        for (uint g = 0; g < ngroups; g++) {
+            uint b = g * 4 + gidx;
+            ulong off = (ulong)g * 128 + (ulong)l16 * 8;
+            int2 wv = load8_bytes(wr + off, a8, a4);
+            int2 xv = load8_bytes(xq + off, xq8, true);
+            int p = dot8_int(wv, xv);
+            p += simd_shuffle_xor(p, ushort(1));
+            p += simd_shuffle_xor(p, ushort(2));
+            float ws_f = fp16_scales ? float(*(device const half *)(ws + b * 2))
+                                     : *(device const float *)(ws + b * 4);
+            float xs_f = *(device const float *)(xs + b * 4);
+            acc = fma(float(p), ws_f * xs_f, acc);
+        }
+        float tl = 0.0f;
+        if (tail_n > 0) {
+            int p = 0;
+            float s = 0.0f;
+            if (gidx < tail_n) {
+                uint b = tail0 + gidx;
+                ulong off = (ulong)b * 32 + (ulong)lidx * 8;
+                int2 wv = load8_bytes(wr + off, a8, a4);
+                int2 xv = load8_bytes(xq + off, xq8, true);
+                p = dot8_int(wv, xv);
+                float ws_f = fp16_scales ? float(*(device const half *)(ws + b * 2))
+                                         : *(device const float *)(ws + b * 4);
+                s = ws_f * *(device const float *)(xs + b * 4);
+            }
+            p += simd_shuffle_xor(p, ushort(1));
+            p += simd_shuffle_xor(p, ushort(2));
+            // xor 0/4/8 read the block owners of this 16-lane half: for lane
+            // l16 == 0 these are exactly tail blocks 0, 1, 2.
+            float d0 = float(simd_shuffle_xor(p, ushort(0)));
+            float s0 = simd_shuffle_xor(s, ushort(0));
+            tl = fma(d0, s0, tl);
+            if (tail_n > 1) {
+                float d1 = float(simd_shuffle_xor(p, ushort(4)));
+                float s1 = simd_shuffle_xor(s, ushort(4));
+                tl = fma(d1, s1, tl);
+            }
+            if (tail_n > 2) {
+                float d2 = float(simd_shuffle_xor(p, ushort(8)));
+                float s2 = simd_shuffle_xor(s, ushort(8));
+                tl = fma(d2, s2, tl);
+            }
+        }
+        // lane l16 == 0 holds block 0, xor 4 -> block 1, xor 8 -> block 2,
+        // xor 12 -> block 3; xor stays inside this row's 16-lane half.
+        float a0 = acc;
+        float a1 = simd_shuffle_xor(acc, ushort(4));
+        float a2 = simd_shuffle_xor(acc, ushort(8));
+        float a3 = simd_shuffle_xor(acc, ushort(12));
+        if (l16 == 0 && valid) {
+            float sum = (a0 + a1) + (a2 + a3);
+            y[r] = sum + tl;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// gemv_q8_0_w8_r2: w8 arithmetic with 2 rows per threadgroup (32 threads =
+// 1 simdgroup, both halves busy) -> max threadgroup count for small shapes.
+// ---------------------------------------------------------------------------
+kernel void gemv_q8_0_w8_r2(device const char *w_buf [[buffer(0)]],
+                            device const char *xq_buf [[buffer(1)]],
+                            device float *y_buf [[buffer(2)]],
+                            constant ulong &w_off [[buffer(3)]],
+                            constant ulong &xq_off [[buffer(4)]],
+                            constant ulong &y_off [[buffer(5)]],
+                            constant uint &K [[buffer(6)]],
+                            constant uint &rows [[buffer(7)]],
+                            constant uint &fp16_scales [[buffer(8)]],
+                            uint tg [[threadgroup_position_in_grid]],
+                            uint tid [[thread_index_in_threadgroup]],
+                            uint ntg [[threadgroups_per_grid]]) {
+    uint lane = tid & 31;
+    uint nb = K >> 5;
+    uint sb = fp16_scales ? 2u : 4u;
+    uint row_stride = K + nb * sb;
+    device const char *xq = xq_buf + xq_off;
+    device const char *xs = xq + K;
+    device float *y = (device float *)((device char *)y_buf + y_off);
+    uint l16 = lane & 15;
+    uint gidx = l16 >> 2;
+    uint lidx = l16 & 3;
+    uint ngroups = nb >> 2;
+    uint tail0 = ngroups * 4;
+    uint tail_n = nb - tail0;
+    bool xq8 = (xq_off & 7) == 0;
+    for (uint base = tg * 2; base < rows; base += ntg * 2) {
+        uint row = base + (tid >> 4);
+        bool valid = row < rows;
+        uint r = valid ? row : base;
+        ulong row_off = w_off + (ulong)r * row_stride;
+        device const char *wr = w_buf + row_off;
+        device const char *ws = wr + K;
+        bool a8 = (row_off & 7) == 0;
+        bool a4 = (row_off & 3) == 0;
+        float acc = 0.0f;
+        for (uint g = 0; g < ngroups; g++) {
+            uint b = g * 4 + gidx;
+            ulong off = (ulong)g * 128 + (ulong)l16 * 8;
+            int2 wv = load8_bytes(wr + off, a8, a4);
+            int2 xv = load8_bytes(xq + off, xq8, true);
+            int p = dot8_int(wv, xv);
+            p += simd_shuffle_xor(p, ushort(1));
+            p += simd_shuffle_xor(p, ushort(2));
+            float ws_f = fp16_scales ? float(*(device const half *)(ws + b * 2))
+                                     : *(device const float *)(ws + b * 4);
+            float xs_f = *(device const float *)(xs + b * 4);
+            acc = fma(float(p), ws_f * xs_f, acc);
+        }
+        float tl = 0.0f;
+        if (tail_n > 0) {
+            int p = 0;
+            float s = 0.0f;
+            if (gidx < tail_n) {
+                uint b = tail0 + gidx;
+                ulong off = (ulong)b * 32 + (ulong)lidx * 8;
+                int2 wv = load8_bytes(wr + off, a8, a4);
+                int2 xv = load8_bytes(xq + off, xq8, true);
+                p = dot8_int(wv, xv);
+                float ws_f = fp16_scales ? float(*(device const half *)(ws + b * 2))
+                                         : *(device const float *)(ws + b * 4);
+                s = ws_f * *(device const float *)(xs + b * 4);
+            }
+            p += simd_shuffle_xor(p, ushort(1));
+            p += simd_shuffle_xor(p, ushort(2));
+            float d0 = float(simd_shuffle_xor(p, ushort(0)));
+            float s0 = simd_shuffle_xor(s, ushort(0));
+            tl = fma(d0, s0, tl);
+            if (tail_n > 1) {
+                float d1 = float(simd_shuffle_xor(p, ushort(4)));
+                float s1 = simd_shuffle_xor(s, ushort(4));
+                tl = fma(d1, s1, tl);
+            }
+            if (tail_n > 2) {
+                float d2 = float(simd_shuffle_xor(p, ushort(8)));
+                float s2 = simd_shuffle_xor(s, ushort(8));
+                tl = fma(d2, s2, tl);
+            }
+        }
+        float a0 = acc;
+        float a1 = simd_shuffle_xor(acc, ushort(4));
+        float a2 = simd_shuffle_xor(acc, ushort(8));
+        float a3 = simd_shuffle_xor(acc, ushort(12));
+        if (l16 == 0 && valid) {
+            float sum = (a0 + a1) + (a2 + a3);
+            y[r] = sum + tl;
+        }
+    }
+}

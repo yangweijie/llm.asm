@@ -1,0 +1,244 @@
+#include <metal_stdlib>
+using namespace metal;
+
+// Prototype: 4-token batched Q4_0 GEMV (prefill batching for the Q4 model).
+//
+// Mirrors kernels.msl:gemv_q8_0_x4 (4 rows/threadgroup of 128 threads, one
+// 32-lane simdgroup per row, grid-stride over rows, weights loaded once per
+// row and reused for 4 activation vectors) but uses the Q4_0 row layout of
+// kernels.msl:gemv_q4_0:
+//   row = K/2 packed bytes (64-value chunk = 32 bytes: low nibble = block 2c,
+//         high nibble = block 2c+1, stored value = q + 8, q in [-8,7])
+//         then K/32 fp16 scales.  Row stride = K/2 + K/16.
+//   xq  = K int8 bytes + K/32 fp32 scales, token t at xq_off + t * xq_stride.
+//   y   = token t row r at y_off + (t * y_stride + r) * 4 bytes.
+//
+// Per token the arithmetic order is exactly the single-token gemv_q4_0 /
+// CPU matmul_q4_0 order: groups of 128 values (4 blocks) FMA into two
+// accumulators (low-nibble block pair and high-nibble block pair per lane
+// half), the optional (K & 64) tail pair FMA sequentially into tl, final
+// result ((a0 + a1) + (a2 + a3)) + tl. Only the loop structure differs, so
+// the output is bit-identical to running gemv_q4_0 once per token.
+#pragma clang fp reassociate(off)
+#pragma clang fp contract(off)
+
+kernel void gemv_q4_0_x4(device const char *w_buf [[buffer(0)]],
+                         device const char *xq_buf [[buffer(1)]],
+                         device float *y_buf [[buffer(2)]],
+                         constant ulong &w_off [[buffer(3)]],
+                         constant ulong &xq_off [[buffer(4)]],
+                         constant ulong &y_off [[buffer(5)]],
+                         constant uint &K [[buffer(6)]],
+                         constant uint &rows [[buffer(7)]],
+                         constant uint &xq_stride [[buffer(8)]],
+                         constant uint &y_stride [[buffer(9)]],
+                         uint tg [[threadgroup_position_in_grid]],
+                         uint tid [[thread_index_in_threadgroup]],
+                         uint ntg [[threadgroups_per_grid]]) {
+    uint lane = tid & 31;
+    uint half_blk = K >> 1;
+    uint nb = K >> 5;
+    uint row_stride = half_blk + nb * 2;          // K/2 + K/16 (fp16 scales)
+    device const char *xq0 = xq_buf + xq_off;
+    device float *y = (device float *)((device char *)y_buf + y_off);
+    uint hsel = lane >> 4;                         // 0: blocks 0,1   1: blocks 2,3
+    uint w = (lane & 15) * 2;                      // byte offset inside the 32-byte chunk
+    uint ngroups = K >> 7;
+    uint blkLo = hsel * 2;                         // 0 or 2
+    uint blkHi = blkLo + 1;
+    uint xlo = blkLo * 32 + w;                     // xq byte offset of the low-nibble block
+    uint xhi = blkHi * 32 + w;
+    for (uint row = tg * 4 + (tid >> 5); row < rows; row += ntg * 4) {
+        device const char *wr = w_buf + w_off + (ulong)row * row_stride;
+        device const char *ws = wr + half_blk;
+        float lo0a = 0.0f, hi0a = 0.0f;
+        float lo1a = 0.0f, hi1a = 0.0f;
+        float lo2a = 0.0f, hi2a = 0.0f;
+        float lo3a = 0.0f, hi3a = 0.0f;
+        for (uint g = 0; g < ngroups; g++) {
+            uint pv = (uint)(*(device const ushort *)(wr + g * 64 + lane * 2));
+            int n0 = int(pv & 0xff);
+            int n1 = int((pv >> 8) & 0xff);
+            int lo0 = (n0 & 15) - 8, lo1 = (n1 & 15) - 8;
+            int hi0 = ((n0 >> 4) & 15) - 8, hi1 = ((n1 >> 4) & 15) - 8;
+            uint blk = g * 4 + blkLo;
+            float wsLo = float(*(device const half *)(ws + blk * 2));
+            float wsHi = float(*(device const half *)(ws + (blk + 1) * 2));
+            uint gbase = g * 128;
+            // token 0
+            {
+                device const char *xq = xq0;
+                uint pvLo = (uint)(*(device const ushort *)(xq + gbase + xlo));
+                uint pvHi = (uint)(*(device const ushort *)(xq + gbase + xhi));
+                int dLo = lo0 * int(char(pvLo & 0xff)) + lo1 * int(char((pvLo >> 8) & 0xff));
+                int dHi = hi0 * int(char(pvHi & 0xff)) + hi1 * int(char((pvHi >> 8) & 0xff));
+                dLo += simd_shuffle_xor(dLo, ushort(1)); dLo += simd_shuffle_xor(dLo, ushort(2));
+                dLo += simd_shuffle_xor(dLo, ushort(4)); dLo += simd_shuffle_xor(dLo, ushort(8));
+                dHi += simd_shuffle_xor(dHi, ushort(1)); dHi += simd_shuffle_xor(dHi, ushort(2));
+                dHi += simd_shuffle_xor(dHi, ushort(4)); dHi += simd_shuffle_xor(dHi, ushort(8));
+                lo0a = fma(float(dLo), wsLo * *(device const float *)(xq + K + blk * 4), lo0a);
+                hi0a = fma(float(dHi), wsHi * *(device const float *)(xq + K + (blk + 1) * 4), hi0a);
+            }
+            // token 1
+            {
+                device const char *xq = xq0 + (ulong)xq_stride;
+                uint pvLo = (uint)(*(device const ushort *)(xq + gbase + xlo));
+                uint pvHi = (uint)(*(device const ushort *)(xq + gbase + xhi));
+                int dLo = lo0 * int(char(pvLo & 0xff)) + lo1 * int(char((pvLo >> 8) & 0xff));
+                int dHi = hi0 * int(char(pvHi & 0xff)) + hi1 * int(char((pvHi >> 8) & 0xff));
+                dLo += simd_shuffle_xor(dLo, ushort(1)); dLo += simd_shuffle_xor(dLo, ushort(2));
+                dLo += simd_shuffle_xor(dLo, ushort(4)); dLo += simd_shuffle_xor(dLo, ushort(8));
+                dHi += simd_shuffle_xor(dHi, ushort(1)); dHi += simd_shuffle_xor(dHi, ushort(2));
+                dHi += simd_shuffle_xor(dHi, ushort(4)); dHi += simd_shuffle_xor(dHi, ushort(8));
+                lo1a = fma(float(dLo), wsLo * *(device const float *)(xq + K + blk * 4), lo1a);
+                hi1a = fma(float(dHi), wsHi * *(device const float *)(xq + K + (blk + 1) * 4), hi1a);
+            }
+            // token 2
+            {
+                device const char *xq = xq0 + 2ul * xq_stride;
+                uint pvLo = (uint)(*(device const ushort *)(xq + gbase + xlo));
+                uint pvHi = (uint)(*(device const ushort *)(xq + gbase + xhi));
+                int dLo = lo0 * int(char(pvLo & 0xff)) + lo1 * int(char((pvLo >> 8) & 0xff));
+                int dHi = hi0 * int(char(pvHi & 0xff)) + hi1 * int(char((pvHi >> 8) & 0xff));
+                dLo += simd_shuffle_xor(dLo, ushort(1)); dLo += simd_shuffle_xor(dLo, ushort(2));
+                dLo += simd_shuffle_xor(dLo, ushort(4)); dLo += simd_shuffle_xor(dLo, ushort(8));
+                dHi += simd_shuffle_xor(dHi, ushort(1)); dHi += simd_shuffle_xor(dHi, ushort(2));
+                dHi += simd_shuffle_xor(dHi, ushort(4)); dHi += simd_shuffle_xor(dHi, ushort(8));
+                lo2a = fma(float(dLo), wsLo * *(device const float *)(xq + K + blk * 4), lo2a);
+                hi2a = fma(float(dHi), wsHi * *(device const float *)(xq + K + (blk + 1) * 4), hi2a);
+            }
+            // token 3
+            {
+                device const char *xq = xq0 + 3ul * xq_stride;
+                uint pvLo = (uint)(*(device const ushort *)(xq + gbase + xlo));
+                uint pvHi = (uint)(*(device const ushort *)(xq + gbase + xhi));
+                int dLo = lo0 * int(char(pvLo & 0xff)) + lo1 * int(char((pvLo >> 8) & 0xff));
+                int dHi = hi0 * int(char(pvHi & 0xff)) + hi1 * int(char((pvHi >> 8) & 0xff));
+                dLo += simd_shuffle_xor(dLo, ushort(1)); dLo += simd_shuffle_xor(dLo, ushort(2));
+                dLo += simd_shuffle_xor(dLo, ushort(4)); dLo += simd_shuffle_xor(dLo, ushort(8));
+                dHi += simd_shuffle_xor(dHi, ushort(1)); dHi += simd_shuffle_xor(dHi, ushort(2));
+                dHi += simd_shuffle_xor(dHi, ushort(4)); dHi += simd_shuffle_xor(dHi, ushort(8));
+                lo3a = fma(float(dLo), wsLo * *(device const float *)(xq + K + blk * 4), lo3a);
+                hi3a = fma(float(dHi), wsHi * *(device const float *)(xq + K + (blk + 1) * 4), hi3a);
+            }
+        }
+        float tl0 = 0.0f, tl1 = 0.0f, tl2 = 0.0f, tl3 = 0.0f;
+        if (K & 64) {
+            uint base = ngroups * 4;               // first tail block (even)
+            int lo0 = 0, lo1 = 0, hi0 = 0, hi1 = 0;
+            if (lane < 16) {
+                uint pv = (uint)(*(device const ushort *)(wr + ngroups * 64 + lane * 2));
+                int n0 = int(pv & 0xff);
+                int n1 = int((pv >> 8) & 0xff);
+                lo0 = (n0 & 15) - 8; lo1 = (n1 & 15) - 8;
+                hi0 = ((n0 >> 4) & 15) - 8; hi1 = ((n1 >> 4) & 15) - 8;
+            }
+            uint tbase = base * 32 + w;
+            float ws0 = float(*(device const half *)(ws + base * 2));
+            float ws1 = float(*(device const half *)(ws + (base + 1) * 2));
+            // token 0
+            {
+                device const char *xq = xq0;
+                int dLo = 0, dHi = 0;
+                if (lane < 16) {
+                    uint pvLo = (uint)(*(device const ushort *)(xq + tbase));
+                    uint pvHi = (uint)(*(device const ushort *)(xq + tbase + 32));
+                    dLo = lo0 * int(char(pvLo & 0xff)) + lo1 * int(char((pvLo >> 8) & 0xff));
+                    dHi = hi0 * int(char(pvHi & 0xff)) + hi1 * int(char((pvHi >> 8) & 0xff));
+                }
+                dLo += simd_shuffle_xor(dLo, ushort(1)); dLo += simd_shuffle_xor(dLo, ushort(2));
+                dLo += simd_shuffle_xor(dLo, ushort(4)); dLo += simd_shuffle_xor(dLo, ushort(8));
+                dHi += simd_shuffle_xor(dHi, ushort(1)); dHi += simd_shuffle_xor(dHi, ushort(2));
+                dHi += simd_shuffle_xor(dHi, ushort(4)); dHi += simd_shuffle_xor(dHi, ushort(8));
+                float d0 = float(simd_shuffle(dLo, ushort(0)));
+                float d1 = float(simd_shuffle(dHi, ushort(0)));
+                float s0 = ws0 * *(device const float *)(xq + K + base * 4);
+                float s1 = ws1 * *(device const float *)(xq + K + (base + 1) * 4);
+                tl0 = fma(d0, s0, tl0);
+                tl0 = fma(d1, s1, tl0);
+            }
+            // token 1
+            {
+                device const char *xq = xq0 + (ulong)xq_stride;
+                int dLo = 0, dHi = 0;
+                if (lane < 16) {
+                    uint pvLo = (uint)(*(device const ushort *)(xq + tbase));
+                    uint pvHi = (uint)(*(device const ushort *)(xq + tbase + 32));
+                    dLo = lo0 * int(char(pvLo & 0xff)) + lo1 * int(char((pvLo >> 8) & 0xff));
+                    dHi = hi0 * int(char(pvHi & 0xff)) + hi1 * int(char((pvHi >> 8) & 0xff));
+                }
+                dLo += simd_shuffle_xor(dLo, ushort(1)); dLo += simd_shuffle_xor(dLo, ushort(2));
+                dLo += simd_shuffle_xor(dLo, ushort(4)); dLo += simd_shuffle_xor(dLo, ushort(8));
+                dHi += simd_shuffle_xor(dHi, ushort(1)); dHi += simd_shuffle_xor(dHi, ushort(2));
+                dHi += simd_shuffle_xor(dHi, ushort(4)); dHi += simd_shuffle_xor(dHi, ushort(8));
+                float d0 = float(simd_shuffle(dLo, ushort(0)));
+                float d1 = float(simd_shuffle(dHi, ushort(0)));
+                float s0 = ws0 * *(device const float *)(xq + K + base * 4);
+                float s1 = ws1 * *(device const float *)(xq + K + (base + 1) * 4);
+                tl1 = fma(d0, s0, tl1);
+                tl1 = fma(d1, s1, tl1);
+            }
+            // token 2
+            {
+                device const char *xq = xq0 + 2ul * xq_stride;
+                int dLo = 0, dHi = 0;
+                if (lane < 16) {
+                    uint pvLo = (uint)(*(device const ushort *)(xq + tbase));
+                    uint pvHi = (uint)(*(device const ushort *)(xq + tbase + 32));
+                    dLo = lo0 * int(char(pvLo & 0xff)) + lo1 * int(char((pvLo >> 8) & 0xff));
+                    dHi = hi0 * int(char(pvHi & 0xff)) + hi1 * int(char((pvHi >> 8) & 0xff));
+                }
+                dLo += simd_shuffle_xor(dLo, ushort(1)); dLo += simd_shuffle_xor(dLo, ushort(2));
+                dLo += simd_shuffle_xor(dLo, ushort(4)); dLo += simd_shuffle_xor(dLo, ushort(8));
+                dHi += simd_shuffle_xor(dHi, ushort(1)); dHi += simd_shuffle_xor(dHi, ushort(2));
+                dHi += simd_shuffle_xor(dHi, ushort(4)); dHi += simd_shuffle_xor(dHi, ushort(8));
+                float d0 = float(simd_shuffle(dLo, ushort(0)));
+                float d1 = float(simd_shuffle(dHi, ushort(0)));
+                float s0 = ws0 * *(device const float *)(xq + K + base * 4);
+                float s1 = ws1 * *(device const float *)(xq + K + (base + 1) * 4);
+                tl2 = fma(d0, s0, tl2);
+                tl2 = fma(d1, s1, tl2);
+            }
+            // token 3
+            {
+                device const char *xq = xq0 + 3ul * xq_stride;
+                int dLo = 0, dHi = 0;
+                if (lane < 16) {
+                    uint pvLo = (uint)(*(device const ushort *)(xq + tbase));
+                    uint pvHi = (uint)(*(device const ushort *)(xq + tbase + 32));
+                    dLo = lo0 * int(char(pvLo & 0xff)) + lo1 * int(char((pvLo >> 8) & 0xff));
+                    dHi = hi0 * int(char(pvHi & 0xff)) + hi1 * int(char((pvHi >> 8) & 0xff));
+                }
+                dLo += simd_shuffle_xor(dLo, ushort(1)); dLo += simd_shuffle_xor(dLo, ushort(2));
+                dLo += simd_shuffle_xor(dLo, ushort(4)); dLo += simd_shuffle_xor(dLo, ushort(8));
+                dHi += simd_shuffle_xor(dHi, ushort(1)); dHi += simd_shuffle_xor(dHi, ushort(2));
+                dHi += simd_shuffle_xor(dHi, ushort(4)); dHi += simd_shuffle_xor(dHi, ushort(8));
+                float d0 = float(simd_shuffle(dLo, ushort(0)));
+                float d1 = float(simd_shuffle(dHi, ushort(0)));
+                float s0 = ws0 * *(device const float *)(xq + K + base * 4);
+                float s1 = ws1 * *(device const float *)(xq + K + (base + 1) * 4);
+                tl3 = fma(d0, s0, tl3);
+                tl3 = fma(d1, s1, tl3);
+            }
+        }
+        float a0, a1, a2, a3;
+        a0 = simd_shuffle(lo0a, ushort(0)); a1 = simd_shuffle(hi0a, ushort(0));
+        a2 = simd_shuffle(lo0a, ushort(16)); a3 = simd_shuffle(hi0a, ushort(16));
+        float r0 = ((a0 + a1) + (a2 + a3)) + tl0;
+        a0 = simd_shuffle(lo1a, ushort(0)); a1 = simd_shuffle(hi1a, ushort(0));
+        a2 = simd_shuffle(lo1a, ushort(16)); a3 = simd_shuffle(hi1a, ushort(16));
+        float r1 = ((a0 + a1) + (a2 + a3)) + tl1;
+        a0 = simd_shuffle(lo2a, ushort(0)); a1 = simd_shuffle(hi2a, ushort(0));
+        a2 = simd_shuffle(lo2a, ushort(16)); a3 = simd_shuffle(hi2a, ushort(16));
+        float r2 = ((a0 + a1) + (a2 + a3)) + tl2;
+        a0 = simd_shuffle(lo3a, ushort(0)); a1 = simd_shuffle(hi3a, ushort(0));
+        a2 = simd_shuffle(lo3a, ushort(16)); a3 = simd_shuffle(hi3a, ushort(16));
+        float r3 = ((a0 + a1) + (a2 + a3)) + tl3;
+        if (lane == 0) {
+            y[(ulong)row] = r0;
+            y[(ulong)y_stride + row] = r1;
+            y[2ul * y_stride + row] = r2;
+            y[3ul * y_stride + row] = r3;
+        }
+    }
+}

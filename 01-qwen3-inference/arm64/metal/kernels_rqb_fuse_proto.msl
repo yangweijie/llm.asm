@@ -1,0 +1,128 @@
+#include <metal_stdlib>
+using namespace metal;
+
+// The CPU engine's results depend on exact operation order and rounding.
+// Keep IEEE order (same pragmas as kernels.msl).
+#pragma clang fp reassociate(off)
+#pragma clang fp contract(off)
+
+// CPU 8-accumulator reduction tree over 32 lanes (same as kernels.msl).
+static inline float tree32(float acc) {
+    acc += simd_shuffle_xor(acc, ushort(8));
+    acc += simd_shuffle_xor(acc, ushort(16));
+    acc += simd_shuffle_xor(acc, ushort(4));
+    acc += simd_shuffle_xor(acc, ushort(1));
+    acc += simd_shuffle_xor(acc, ushort(2));
+    return acc;
+}
+
+// ---------------------------------------------------------------------------
+// residual_rmsnorm_quantize_rows: prototype fusion of the prefill batch pair
+//   vec_add (4 rows: res[row*n + i] += add[row*n + i], in place)
+//   rmsnorm_quantize_rows (4 rows, 256 threads / row, nsg = 8 simdgroups)
+// into one dispatch: grid = (4, 1, 1) x (256, 1, 1), one threadgroup per row.
+//
+// Phase 0: the in-place add is spread over all 256 threads
+//          (i = tid, tid+256, ...); a device-scope threadgroup barrier makes
+//          the updated row visible before phase 1 re-reads it.
+// Phase 1/2: identical arithmetic, lane ownership, tree32 order, redundant
+//          per-simdgroup sum/inv, simdgroup-interleaved block order with
+//          prefetch, and precise::divide/sqrt + amax/scale/rint/clamp branches
+//          as the 256-thread rmsnorm_quantize_rows in kernels.msl, so the
+//          result is bit-identical to vec_add -> rmsnorm_quantize_rows.
+//          n must be a multiple of 32; xq_stride is the per-row byte stride
+//          in q_buf (n int8 bytes + n/32 fp32 scales at q + n).
+// ---------------------------------------------------------------------------
+kernel void residual_rmsnorm_quantize_rows(device float *res_buf [[buffer(0)]],
+                                           device const float *add_buf [[buffer(1)]],
+                                           device const float *w_buf [[buffer(2)]],
+                                           device float *o_buf [[buffer(3)]],
+                                           device char *q_buf [[buffer(4)]],
+                                           constant ulong &res_off [[buffer(5)]],
+                                           constant ulong &add_off [[buffer(6)]],
+                                           constant ulong &w_off [[buffer(7)]],
+                                           constant ulong &o_off [[buffer(8)]],
+                                           constant ulong &q_off [[buffer(9)]],
+                                           constant uint &n [[buffer(10)]],
+                                           constant float &eps [[buffer(11)]],
+                                           constant uint &xq_stride [[buffer(12)]],
+                                           uint row [[threadgroup_position_in_grid]],
+                                           uint tid [[thread_index_in_threadgroup]],
+                                           uint tgsize [[threads_per_threadgroup]]) {
+    device float *res = (device float *)((device char *)res_buf + res_off) + (ulong)row * n;
+    device const float *add = (device const float *)((device const char *)add_buf + add_off)
+                              + (ulong)row * n;
+    device const float *w = (device const float *)((device const char *)w_buf + w_off);
+    device float *o = (device float *)((device char *)o_buf + o_off) + (ulong)row * n;
+    device char *q = (device char *)q_buf + q_off + (ulong)row * xq_stride;
+    device float *scales = (device float *)(q + n);
+
+    // phase 0: vec_add res[i] += add[i], spread over the whole threadgroup
+    // (bit-identical to vec_add's dst[i] += src[i]).
+    for (uint i = tid; i < n; i += tgsize) {
+        res[i] += add[i];
+    }
+    // The updated row must be visible to every lane of every simdgroup before
+    // the reduction and quantization passes re-read it.
+    threadgroup_barrier(mem_flags::mem_device);
+
+    uint lane = tid & 31;
+    uint sg = tid >> 5;
+    uint nsg = tgsize >> 5;
+    // phase 1: same fma sequence as baseline (i = lane, lane+32, ...), unrolled
+    // by 4 into one accumulator; each simdgroup computes it redundantly.
+    float acc = 0.0f;
+    uint i0 = lane;
+    for (; i0 + 96 < n; i0 += 128) {
+        float a0 = res[i0], a1 = res[i0 + 32], a2 = res[i0 + 64], a3 = res[i0 + 96];
+        acc = fma(a0, a0, acc);
+        acc = fma(a1, a1, acc);
+        acc = fma(a2, a2, acc);
+        acc = fma(a3, a3, acc);
+    }
+    for (; i0 < n; i0 += 32) {
+        float v = res[i0];
+        acc = fma(v, v, acc);
+    }
+    float sum = tree32(acc);
+    float inv = precise::divide(1.0f, precise::sqrt(precise::divide(sum, float(n)) + eps));
+    float inv127 = precise::divide(1.0f, 127.0f);
+    // phase 2: blocks interleaved by simdgroup, next block prefetched.
+    uint nb = n >> 5;
+    uint b = sg;
+    uint i = (b << 5) + lane;
+    float xv = 0.0f, wv = 0.0f;
+    if (b < nb) {
+        xv = res[i];
+        wv = w[i];
+    }
+    while (b < nb) {
+        uint bn = b + nsg;
+        uint in = (bn << 5) + lane;
+        float xvn = 0.0f, wvn = 0.0f;
+        if (bn < nb) {
+            xvn = res[in];
+            wvn = w[in];
+        }
+        float v = (xv * inv) * wv;
+        o[i] = v;
+        float amax = simd_max(fabs(v));
+        float scale = amax * inv127;
+        if (lane == 0) scales[b] = scale;
+        int qi = 0;
+        if (amax != 0.0f) {
+            float qf;
+            if (as_type<uint>(amax) < (6u << 23)) {
+                qf = precise::divide(v, amax) * 127.0f;
+            } else {
+                qf = v * precise::divide(127.0f, amax);
+            }
+            qi = clamp(int(rint(qf)), -128, 127);
+        }
+        q[i] = char(qi);
+        b = bn;
+        i = in;
+        xv = xvn;
+        wv = wvn;
+    }
+}

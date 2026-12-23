@@ -1,0 +1,174 @@
+#include <metal_stdlib>
+using namespace metal;
+
+// Prototype fused kernels for the 4-token prefill batch path (metal_prefill).
+// Every arithmetic step mirrors kernels.msl exactly (same operation order,
+// same rounding) so results stay bit-identical to the unfused kernels:
+//   silu_mul_quantize_batch        == silu_mul_batch -> quantize_q8_0_batch
+//   residual_rmsnorm_quantize_rows == vec_add -> rmsnorm_quantize_rows
+#pragma clang fp reassociate(off)
+#pragma clang fp contract(off)
+
+// fast_expf: exact port of shared/arm64/math.S fast_expf (same as kernels.msl).
+static inline float fast_expf(float x) {
+    const float EXP_LO = -87.3365447504000f;
+    const float EXP_HI = 88.3762626647949f;
+    float xc = fmin(fmax(x, EXP_LO), EXP_HI);
+    float t = xc * 1.4426950408889634f;
+    float n = rint(t);
+    int ni = int(n);
+    float r = fma(-n, 0.693359375f, xc);
+    r = fma(-n, -0.000212194440f, r);
+    float p = 0.0013888889225199819f;           // C6
+    p = fma(p, r, 0.008333333767950535f);       // C5
+    p = fma(p, r, 0.0416666679084301f);         // C4
+    p = fma(p, r, 0.1666666716337204f);         // C3
+    p = fma(p, r, 0.5f);                        // C2
+    p = fma(p, r, 1.0f);
+    p = fma(p, r, 1.0f);
+    float scale = as_type<float>((ni + 127) << 23);
+    float res = p * scale;
+    return (x < EXP_LO) ? 0.0f : res;
+}
+
+// CPU 8-accumulator reduction tree over 32 lanes (same as kernels.msl).
+static inline float tree32(float acc) {
+    acc += simd_shuffle_xor(acc, ushort(8));
+    acc += simd_shuffle_xor(acc, ushort(16));
+    acc += simd_shuffle_xor(acc, ushort(4));
+    acc += simd_shuffle_xor(acc, ushort(1));
+    acc += simd_shuffle_xor(acc, ushort(2));
+    return acc;
+}
+
+// ---------------------------------------------------------------------------
+// silu_mul_quantize_batch: for each of the 4 token rows,
+//   gate[tok*stride + i] = silu(g) * up                (silu_mul_batch)
+// then quantize that row as q8_0:
+//   q_buf + q_off + tok*xq_stride: K int8 bytes, K/32 fp32 scales at +K
+//   (quantize_q8_0_batch, x_stride = stride*4 bytes).
+// `gate` and `up` live in the same buffer: up starts `hidden` floats after the
+// gate segment of the same row. Grid = tokens * (K/32) blocks, one 32-lane
+// simdgroup per block (threads_per_threadgroup = 32). K must be a multiple
+// of 32, K == hidden.
+// ---------------------------------------------------------------------------
+kernel void silu_mul_quantize_batch(device float *g_buf [[buffer(0)]],
+                                    device char *q_buf [[buffer(1)]],
+                                    constant ulong &g_off [[buffer(2)]],
+                                    constant ulong &q_off [[buffer(3)]],
+                                    constant uint &hidden [[buffer(4)]],
+                                    constant uint &stride [[buffer(5)]],
+                                    constant uint &K [[buffer(6)]],
+                                    constant uint &xq_stride [[buffer(7)]],
+                                    uint block [[threadgroup_position_in_grid]],
+                                    uint lane [[thread_index_in_threadgroup]]) {
+    uint nb = K >> 5;
+    uint tok = block / nb;
+    uint b = block - tok * nb;
+    device float *base = (device float *)((device char *)g_buf + g_off) + (ulong)tok * stride;
+    uint idx = (b << 5) + lane;
+
+    // silu_mul_batch arithmetic on this element (in-place write-back).
+    float g = base[idx];
+    float e = fast_expf(-fabs(g));
+    float s = (g < 0.0f) ? e : 1.0f;
+    float v = precise::divide(s * g, e + 1.0f) * base[hidden + idx];
+    base[idx] = v;
+
+    // quantize_q8_0_batch arithmetic on the value just written back.
+    device char *out = (device char *)q_buf + q_off + (ulong)tok * xq_stride;
+    device float *scales = (device float *)(out + K);
+    float amax = simd_max(fabs(v));
+    float inv127 = precise::divide(1.0f, 127.0f);
+    float scale = amax * inv127;
+    if (lane == 0) scales[b] = scale;
+    int qi = 0;
+    if (amax != 0.0f) {
+        float qf;
+        if (as_type<uint>(amax) < (6u << 23)) {
+            qf = precise::divide(v, amax) * 127.0f;
+        } else {
+            float invs = precise::divide(127.0f, amax);
+            qf = v * invs;
+        }
+        qi = clamp(int(rint(qf)), -128, 127);
+    }
+    out[(ulong)b * 32 + lane] = char(qi);
+}
+
+// ---------------------------------------------------------------------------
+// residual_rmsnorm_quantize_rows: for each of the 4 token rows,
+//   res[row*n + i] += add[row*n + i]                  (vec_add, in place)
+// then rmsnorm_quantize_rows on the updated row:
+//   o[row*n + i] = (res*inv) * w[i]
+//   q_buf + q_off + row*xq_stride: n int8 bytes, n/32 fp32 scales at +n.
+// Grid = (4, 1, 1) threadgroups x 128 threads. The in-place add is spread
+// over all 128 threads (as in residual_rmsnorm_quantize_128); after the
+// barrier only the first simdgroup (tid 0..31) runs the RMSNorm + quantize
+// passes with the exact lane ownership and tree32 order of
+// rmsnorm_quantize_rows, so the result is bit-identical to the 32-thread
+// kernel. n must be a multiple of 32.
+// ---------------------------------------------------------------------------
+kernel void residual_rmsnorm_quantize_rows(device float *res_buf [[buffer(0)]],
+                                           device const float *add_buf [[buffer(1)]],
+                                           device const float *w_buf [[buffer(2)]],
+                                           device float *o_buf [[buffer(3)]],
+                                           device char *q_buf [[buffer(4)]],
+                                           constant ulong &res_off [[buffer(5)]],
+                                           constant ulong &add_off [[buffer(6)]],
+                                           constant ulong &w_off [[buffer(7)]],
+                                           constant ulong &o_off [[buffer(8)]],
+                                           constant ulong &q_off [[buffer(9)]],
+                                           constant uint &n [[buffer(10)]],
+                                           constant float &eps [[buffer(11)]],
+                                           constant uint &xq_stride [[buffer(12)]],
+                                           uint row [[threadgroup_position_in_grid]],
+                                           uint tid [[thread_index_in_threadgroup]]) {
+    device float *res = (device float *)((device char *)res_buf + res_off) + (ulong)row * n;
+    device const float *add = (device const float *)((device const char *)add_buf + add_off) + (ulong)row * n;
+    device const float *w = (device const float *)((device const char *)w_buf + w_off);
+    device float *o = (device float *)((device char *)o_buf + o_off) + (ulong)row * n;
+    device char *q = (device char *)q_buf + q_off + (ulong)row * xq_stride;
+    device float *scales = (device float *)(q + n);
+
+    // vec_add: res[i] += add[i] (bit-identical to dst[i] += src[i]).
+    for (uint i = tid; i < n; i += 128) {
+        res[i] += add[i];
+    }
+    // The updated res must be visible to every lane of the first simdgroup
+    // before the reduction and quantization passes re-read it.
+    threadgroup_barrier(mem_flags::mem_device);
+    if (tid >= 32) return;
+    uint lane = tid;
+
+    // --- rmsnorm_quantize_rows arithmetic on the updated row ---
+    float acc = 0.0f;
+    for (uint i = lane; i < n; i += 32) {
+        float v = res[i];
+        acc = fma(v, v, acc);
+    }
+    float sum = tree32(acc);
+    float inv = precise::divide(1.0f, precise::sqrt(precise::divide(sum, float(n)) + eps));
+    float inv127 = precise::divide(1.0f, 127.0f);
+    uint nb = n >> 5;
+    for (uint b = 0; b < nb; b++) {
+        uint i = (b << 5) + lane;
+        float xv = res[i];
+        float v = (xv * inv) * w[i];
+        o[i] = v;
+        float amax = simd_max(fabs(v));
+        float scale = amax * inv127;
+        if (lane == 0) scales[b] = scale;
+        int qi = 0;
+        if (amax != 0.0f) {
+            float qf;
+            if (as_type<uint>(amax) < (6u << 23)) {
+                qf = precise::divide(v, amax) * 127.0f;
+            } else {
+                qf = v * precise::divide(127.0f, amax);
+            }
+            qi = clamp(int(rint(qf)), -128, 127);
+        }
+        q[i] = char(qi);
+    }
+}

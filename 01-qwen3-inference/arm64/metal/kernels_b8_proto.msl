@@ -1,0 +1,151 @@
+#include <metal_stdlib>
+using namespace metal;
+
+// B=8 batch-prefill GEMV prototype (see kernels.msl for the production B=4
+// kernel). This file is standalone: it carries its own copy of the fp pragmas
+// and the byte-dot helpers so the prototype can be compiled without the rest
+// of kernels.msl.
+//
+// Same bit-exact contract as gemv_q8_0_x4: every token's accumulator goes
+// through the identical FMA order as gemv_q8_0, only the loop structure
+// (8 tokens sharing one weight read) differs.
+#pragma clang fp reassociate(off)
+#pragma clang fp contract(off)
+
+static inline int dot4_bytes(int a, int b) {
+    return int(char(a & 0xff)) * int(char(b & 0xff))
+         + int(char((a >> 8) & 0xff)) * int(char((b >> 8) & 0xff))
+         + int(char((a >> 16) & 0xff)) * int(char((b >> 16) & 0xff))
+         + int(char((a >> 24) & 0xff)) * int(char((b >> 24) & 0xff));
+}
+
+static inline int load4_bytes(device const char *p, bool aligned) {
+    if (aligned) return *(device const int *)p;
+    return int(uint(p[0]) & 0xffu) | (int(uint(p[1]) & 0xffu) << 8)
+         | (int(uint(p[2]) & 0xffu) << 16) | (int(uint(p[3]) & 0xffu) << 24);
+}
+
+// Reduce one token's group accumulator the same way gemv_q8_0 does:
+// (a0+a1)+(a2+a3) + tail, with a0..a3 = lane 0/8/16/24 of acc.
+static inline float reduce_row(float acc, float tl) {
+    float a0 = simd_shuffle(acc, ushort(0));
+    float a1 = simd_shuffle(acc, ushort(8));
+    float a2 = simd_shuffle(acc, ushort(16));
+    float a3 = simd_shuffle(acc, ushort(24));
+    return ((a0 + a1) + (a2 + a3)) + tl;
+}
+
+// gemv for 8 activation vectors: weights read once, 8 exact dot products per row.
+//   w  : rows x row_stride (row_stride = K + nb*sb), sb = 2 (fp16) or 4 (fp32)
+//   xq : 8 quantized tokens at xq0 + t * xq_stride; each token = K bytes then
+//        nb fp32 scales at + K
+//   y  : y[tok * y_stride + row]
+// 4 rows per 128-thread threadgroup, grid-stride over rows.
+kernel void gemv_q8_0_x8(device const char *w_buf [[buffer(0)]],
+                         device const char *xq_buf [[buffer(1)]],
+                         device float *y_buf [[buffer(2)]],
+                         constant ulong &w_off [[buffer(3)]],
+                         constant ulong &xq_off [[buffer(4)]],
+                         constant ulong &y_off [[buffer(5)]],
+                         constant uint &K [[buffer(6)]],
+                         constant uint &rows [[buffer(7)]],
+                         constant uint &fp16_scales [[buffer(8)]],
+                         constant uint &xq_stride [[buffer(9)]],
+                         constant uint &y_stride [[buffer(10)]],
+                         uint tg [[threadgroup_position_in_grid]],
+                         uint tid [[thread_index_in_threadgroup]],
+                         uint ntg [[threadgroups_per_grid]]) {
+    uint lane = tid & 31;
+    uint nb = K >> 5;
+    uint sb = fp16_scales ? 2u : 4u;
+    uint row_stride = K + nb * sb;
+    device const char *xq0 = xq_buf + xq_off;
+    device float *y = (device float *)((device char *)y_buf + y_off);
+    uint gidx = lane >> 3;
+    uint lidx = lane & 7;
+    uint ngroups = nb >> 2;
+    uint tail0 = ngroups * 4;
+    uint tail_n = nb - tail0;
+    for (uint row = tg * 4 + (tid >> 5); row < rows; row += ntg * 4) {
+        ulong row_off = w_off + (ulong)row * row_stride;
+        device const char *wr = w_buf + row_off;
+        device const char *ws = wr + K;
+        bool aligned = (row_off & 3) == 0;
+        float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+        float acc4 = 0.0f, acc5 = 0.0f, acc6 = 0.0f, acc7 = 0.0f;
+        for (uint g = 0; g < ngroups; g++) {
+            uint b = g * 4 + gidx;
+            ulong off = (ulong)g * 128 + (ulong)lane * 4;
+            int wv = load4_bytes(wr + off, aligned);
+            float ws_f = fp16_scales ? float(*(device const half *)(ws + b * 2))
+                                     : *(device const float *)(ws + b * 4);
+            int p;
+            p = dot4_bytes(wv, *(device const int *)(xq0 + off));
+            p += simd_shuffle_xor(p, ushort(1)); p += simd_shuffle_xor(p, ushort(2)); p += simd_shuffle_xor(p, ushort(4));
+            acc0 = fma(float(p), ws_f * *(device const float *)(xq0 + K + b * 4), acc0);
+            p = dot4_bytes(wv, *(device const int *)(xq0 + xq_stride + off));
+            p += simd_shuffle_xor(p, ushort(1)); p += simd_shuffle_xor(p, ushort(2)); p += simd_shuffle_xor(p, ushort(4));
+            acc1 = fma(float(p), ws_f * *(device const float *)(xq0 + xq_stride + K + b * 4), acc1);
+            p = dot4_bytes(wv, *(device const int *)(xq0 + 2u * xq_stride + off));
+            p += simd_shuffle_xor(p, ushort(1)); p += simd_shuffle_xor(p, ushort(2)); p += simd_shuffle_xor(p, ushort(4));
+            acc2 = fma(float(p), ws_f * *(device const float *)(xq0 + 2u * xq_stride + K + b * 4), acc2);
+            p = dot4_bytes(wv, *(device const int *)(xq0 + 3u * xq_stride + off));
+            p += simd_shuffle_xor(p, ushort(1)); p += simd_shuffle_xor(p, ushort(2)); p += simd_shuffle_xor(p, ushort(4));
+            acc3 = fma(float(p), ws_f * *(device const float *)(xq0 + 3u * xq_stride + K + b * 4), acc3);
+            p = dot4_bytes(wv, *(device const int *)(xq0 + 4u * xq_stride + off));
+            p += simd_shuffle_xor(p, ushort(1)); p += simd_shuffle_xor(p, ushort(2)); p += simd_shuffle_xor(p, ushort(4));
+            acc4 = fma(float(p), ws_f * *(device const float *)(xq0 + 4u * xq_stride + K + b * 4), acc4);
+            p = dot4_bytes(wv, *(device const int *)(xq0 + 5u * xq_stride + off));
+            p += simd_shuffle_xor(p, ushort(1)); p += simd_shuffle_xor(p, ushort(2)); p += simd_shuffle_xor(p, ushort(4));
+            acc5 = fma(float(p), ws_f * *(device const float *)(xq0 + 5u * xq_stride + K + b * 4), acc5);
+            p = dot4_bytes(wv, *(device const int *)(xq0 + 6u * xq_stride + off));
+            p += simd_shuffle_xor(p, ushort(1)); p += simd_shuffle_xor(p, ushort(2)); p += simd_shuffle_xor(p, ushort(4));
+            acc6 = fma(float(p), ws_f * *(device const float *)(xq0 + 6u * xq_stride + K + b * 4), acc6);
+            p = dot4_bytes(wv, *(device const int *)(xq0 + 7u * xq_stride + off));
+            p += simd_shuffle_xor(p, ushort(1)); p += simd_shuffle_xor(p, ushort(2)); p += simd_shuffle_xor(p, ushort(4));
+            acc7 = fma(float(p), ws_f * *(device const float *)(xq0 + 7u * xq_stride + K + b * 4), acc7);
+        }
+        float tl0 = 0.0f, tl1 = 0.0f, tl2 = 0.0f, tl3 = 0.0f;
+        float tl4 = 0.0f, tl5 = 0.0f, tl6 = 0.0f, tl7 = 0.0f;
+        for (uint t = tail0; t < nb; t++) {
+            int wb = int(wr[(ulong)t * 32 + lane]);
+            float ws_f = fp16_scales ? float(*(device const half *)(ws + t * 2))
+                                     : *(device const float *)(ws + t * 4);
+            int d;
+            d = simd_sum(wb * int(xq0[(ulong)t * 32 + lane]));
+            tl0 = fma(float(d), ws_f * *(device const float *)(xq0 + K + t * 4), tl0);
+            d = simd_sum(wb * int(xq0[xq_stride + (ulong)t * 32 + lane]));
+            tl1 = fma(float(d), ws_f * *(device const float *)(xq0 + xq_stride + K + t * 4), tl1);
+            d = simd_sum(wb * int(xq0[2u * xq_stride + (ulong)t * 32 + lane]));
+            tl2 = fma(float(d), ws_f * *(device const float *)(xq0 + 2u * xq_stride + K + t * 4), tl2);
+            d = simd_sum(wb * int(xq0[3u * xq_stride + (ulong)t * 32 + lane]));
+            tl3 = fma(float(d), ws_f * *(device const float *)(xq0 + 3u * xq_stride + K + t * 4), tl3);
+            d = simd_sum(wb * int(xq0[4u * xq_stride + (ulong)t * 32 + lane]));
+            tl4 = fma(float(d), ws_f * *(device const float *)(xq0 + 4u * xq_stride + K + t * 4), tl4);
+            d = simd_sum(wb * int(xq0[5u * xq_stride + (ulong)t * 32 + lane]));
+            tl5 = fma(float(d), ws_f * *(device const float *)(xq0 + 5u * xq_stride + K + t * 4), tl5);
+            d = simd_sum(wb * int(xq0[6u * xq_stride + (ulong)t * 32 + lane]));
+            tl6 = fma(float(d), ws_f * *(device const float *)(xq0 + 6u * xq_stride + K + t * 4), tl6);
+            d = simd_sum(wb * int(xq0[7u * xq_stride + (ulong)t * 32 + lane]));
+            tl7 = fma(float(d), ws_f * *(device const float *)(xq0 + 7u * xq_stride + K + t * 4), tl7);
+        }
+        float r0 = reduce_row(acc0, tl0);
+        float r1 = reduce_row(acc1, tl1);
+        float r2 = reduce_row(acc2, tl2);
+        float r3 = reduce_row(acc3, tl3);
+        float r4 = reduce_row(acc4, tl4);
+        float r5 = reduce_row(acc5, tl5);
+        float r6 = reduce_row(acc6, tl6);
+        float r7 = reduce_row(acc7, tl7);
+        if (lane == 0) {
+            y[(ulong)row] = r0;
+            y[(ulong)y_stride + row] = r1;
+            y[2ul * y_stride + row] = r2;
+            y[3ul * y_stride + row] = r3;
+            y[4ul * y_stride + row] = r4;
+            y[5ul * y_stride + row] = r5;
+            y[6ul * y_stride + row] = r6;
+            y[7ul * y_stride + row] = r7;
+        }
+    }
+}

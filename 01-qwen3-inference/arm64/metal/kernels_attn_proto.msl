@@ -1,0 +1,242 @@
+#include <metal_stdlib>
+using namespace metal;
+
+// The CPU engine's results depend on exact operation order and rounding.
+// Metal's default fast-math reassociates expressions (e.g. (x*inv)*w becomes
+// (x*w)*inv), which breaks bit-identical parity; keep IEEE order.
+#pragma clang fp reassociate(off)
+#pragma clang fp contract(off)
+
+// ---------------------------------------------------------------------------
+// Prototype: attn_decode_v2 -- latency-oriented rewrite of attn_decode.
+//
+// Bit-identical to attn_decode (same operation order and rounding):
+//   - each score dot still accumulates c = 0, 32, 64, ... with fma, then tree32
+//   - softmax max is sequential fmax in lane 0; exp is fast_expf
+//   - the softmax sum follows the CPU 8-wide chunk order (lane 0)
+//   - out[d] = sum_t fma(s[t]*inv, v[t][d], acc) with t strictly ascending
+//
+// What changes (scheduling only, never arithmetic order):
+//   - score loop: the q elements for this lane (head_dim/32 <= 4) are loaded
+//     into registers once, outside the t loop (was: reloaded for every t);
+//     four t values (t, t+4, t+8, t+12) are processed per iteration so their
+//     k loads overlap; head_dim > 128 keeps the original loop
+//   - output loop: 8 t values per iteration (#pragma unroll(2)) -- 8 v loads and
+//     8 s*inv multiplies are issued before the 8 fmas, which still run in
+//     ascending t order; then a 4-wide group, then the original single-step
+//     tail (n % 4)
+//   - inv is read from aux_buf once per thread
+// ---------------------------------------------------------------------------
+
+// fast_expf: exact port of shared/arm64/math.S fast_expf (LLVM/clang-style
+// polynomial, clamped to [EXP_LO, EXP_HI], returns 0 below EXP_LO).
+static inline float fast_expf(float x) {
+    const float EXP_LO = -87.3365447504000f;
+    const float EXP_HI = 88.3762626647949f;
+    float xc = fmin(fmax(x, EXP_LO), EXP_HI);
+    float t = xc * 1.4426950408889634f;
+    float n = rint(t);
+    int ni = int(n);
+    float r = fma(-n, 0.693359375f, xc);
+    r = fma(-n, -0.000212194440f, r);
+    float p = 0.0013888889225199819f;           // C6
+    p = fma(p, r, 0.008333333767950535f);       // C5
+    p = fma(p, r, 0.0416666679084301f);         // C4
+    p = fma(p, r, 0.1666666716337204f);         // C3
+    p = fma(p, r, 0.5f);                        // C2
+    p = fma(p, r, 1.0f);
+    p = fma(p, r, 1.0f);
+    float scale = as_type<float>((ni + 127) << 23);
+    float res = p * scale;
+    return (x < EXP_LO) ? 0.0f : res;
+}
+
+// CPU 8-accumulator reduction tree over 32 lanes (dot_f32 / rmsnorm):
+//   lane L = 4*j + l, v[L] = accumulator of vector j, lane l.
+//   A[l] = (v0+v2) + (v4+v6); B[l] = (v1+v3) + (v5+v7); s[l] = A[l]+B[l]
+//   total = (s0+s1) + (s2+s3)
+// Every lane ends with the same value.
+static inline float tree32(float acc) {
+    acc += simd_shuffle_xor(acc, ushort(8));
+    acc += simd_shuffle_xor(acc, ushort(16));
+    acc += simd_shuffle_xor(acc, ushort(4));
+    acc += simd_shuffle_xor(acc, ushort(1));
+    acc += simd_shuffle_xor(acc, ushort(2));
+    return acc;
+}
+
+kernel void attn_decode_v2(device const float *q_buf [[buffer(0)]],
+                           device const float *kc_buf [[buffer(1)]],
+                           device const float *vc_buf [[buffer(2)]],
+                           device float *o_buf [[buffer(3)]],
+                           device float *scr_buf [[buffer(4)]],
+                           device float *aux_buf [[buffer(5)]],
+                           constant ulong &q_off [[buffer(6)]],
+                           constant ulong &kc_off [[buffer(7)]],
+                           constant ulong &vc_off [[buffer(8)]],
+                           constant ulong &o_off [[buffer(9)]],
+                           constant ulong &scr_off [[buffer(10)]],
+                           constant uint &head_dim [[buffer(11)]],
+                           constant uint &max_seq [[buffer(12)]],
+                           constant uint &pos [[buffer(13)]],
+                           constant uint &gqa_ratio [[buffer(14)]],
+                           constant float &scale [[buffer(15)]],
+                           uint h [[threadgroup_position_in_grid]],
+                           uint tid [[thread_index_in_threadgroup]]) {
+    uint n = pos + 1;
+    uint sgrp = tid >> 5;
+    uint lane = tid & 31;
+    uint kv_h = h / gqa_ratio;
+    device const float *qh = (device const float *)((device const char *)q_buf + q_off) + (ulong)h * head_dim;
+    device const float *kh = (device const float *)((device const char *)kc_buf + kc_off) + (ulong)kv_h * max_seq * head_dim;
+    device const float *vh = (device const float *)((device const char *)vc_buf + vc_off) + (ulong)kv_h * max_seq * head_dim;
+    device float *s = (device float *)((device char *)scr_buf + scr_off) + (ulong)h * max_seq;
+    device float *out = (device float *)((device char *)o_buf + o_off) + (ulong)h * head_dim;
+
+    // ---- score phase -------------------------------------------------------
+    // head_dim <= 128 -> at most 4 chunks of 32 per lane; hoist q into regs.
+    uint nc = (head_dim + 31u) >> 5;
+    if (nc <= 4) {
+        float q0 = (lane < head_dim) ? qh[lane] : 0.0f;
+        float q1 = (nc > 1 && 32u + lane < head_dim) ? qh[32u + lane] : 0.0f;
+        float q2 = (nc > 2 && 64u + lane < head_dim) ? qh[64u + lane] : 0.0f;
+        float q3 = (nc > 3 && 96u + lane < head_dim) ? qh[96u + lane] : 0.0f;
+        // four t values per iteration (t, t+4, t+8, t+12): their k loads overlap
+        for (uint t = sgrp; t < n; t += 16) {
+            uint t1 = t + 4, t2 = t + 8, t3 = t + 12;
+            bool has1 = t1 < n, has2 = t2 < n, has3 = t3 < n;
+            device const float *k0 = kh + (ulong)t * head_dim;
+            device const float *k1 = has1 ? (kh + (ulong)t1 * head_dim) : k0;
+            device const float *k2 = has2 ? (kh + (ulong)t2 * head_dim) : k0;
+            device const float *k3 = has3 ? (kh + (ulong)t3 * head_dim) : k0;
+            float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+            a0 = fma(q0, k0[lane], a0);
+            a1 = fma(q0, k1[lane], a1);
+            a2 = fma(q0, k2[lane], a2);
+            a3 = fma(q0, k3[lane], a3);
+            if (nc > 1) {
+                a0 = fma(q1, k0[32u + lane], a0);
+                a1 = fma(q1, k1[32u + lane], a1);
+                a2 = fma(q1, k2[32u + lane], a2);
+                a3 = fma(q1, k3[32u + lane], a3);
+            }
+            if (nc > 2) {
+                a0 = fma(q2, k0[64u + lane], a0);
+                a1 = fma(q2, k1[64u + lane], a1);
+                a2 = fma(q2, k2[64u + lane], a2);
+                a3 = fma(q2, k3[64u + lane], a3);
+            }
+            if (nc > 3) {
+                a0 = fma(q3, k0[96u + lane], a0);
+                a1 = fma(q3, k1[96u + lane], a1);
+                a2 = fma(q3, k2[96u + lane], a2);
+                a3 = fma(q3, k3[96u + lane], a3);
+            }
+            a0 = tree32(a0);
+            a1 = tree32(a1);
+            a2 = tree32(a2);
+            a3 = tree32(a3);
+            if (lane == 0) {
+                s[t] = a0 * scale;
+                if (has1) s[t1] = a1 * scale;
+                if (has2) s[t2] = a2 * scale;
+                if (has3) s[t3] = a3 * scale;
+            }
+        }
+    } else {
+        // generic fallback (head_dim > 128): original loop, q read per t
+        for (uint t = sgrp; t < n; t += 4) {
+            device const float *k = kh + (ulong)t * head_dim;
+            float acc = 0.0f;
+            for (uint c = 0; c < head_dim; c += 32) {
+                float qv = qh[c + lane];
+                float kv = k[c + lane];
+                acc = fma(qv, kv, acc);
+            }
+            acc = tree32(acc);
+            if (lane == 0) s[t] = acc * scale;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_device);
+
+    // ---- softmax phase (unchanged: simdgroup 0, CPU order) -----------------
+    if (sgrp == 0) {
+        float m = 0.0f;
+        if (lane == 0) {
+            m = s[0];
+            for (uint t = 1; t < n; t++) m = fmax(m, s[t]);
+        }
+        m = simd_shuffle(m, ushort(0));
+        for (uint t = lane; t < n; t += 32) s[t] = fast_expf(s[t] - m);
+        simdgroup_barrier(mem_flags::mem_device);
+        if (lane == 0) {
+            float v90 = 0.0f, v91 = 0.0f, v92 = 0.0f, v93 = 0.0f;
+            float v100 = 0.0f, v101 = 0.0f, v102 = 0.0f, v103 = 0.0f;
+            uint c = 0;
+            for (; c + 8 <= n; c += 8) {
+                v90 += s[c];     v91 += s[c + 1]; v92 += s[c + 2]; v93 += s[c + 3];
+                v100 += s[c + 4]; v101 += s[c + 5]; v102 += s[c + 6]; v103 += s[c + 7];
+            }
+            float u0 = v90 + v100, u1 = v91 + v101, u2 = v92 + v102, u3 = v93 + v103;
+            float sum = (u0 + u1) + (u2 + u3);
+            for (uint t = c; t < n; t++) sum += s[t];
+            aux_buf[h] = precise::divide(1.0f, sum);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_device);
+
+    // ---- output phase: 4 t per iteration, ascending t fma order -----------
+    float inv = aux_buf[h];
+    for (uint d = tid; d < head_dim; d += 128) {
+        float acc = 0.0f;
+        uint t = 0;
+#pragma unroll(2)
+        for (; t + 8 <= n; t += 8) {
+            float p0 = s[t] * inv;
+            float p1 = s[t + 1] * inv;
+            float p2 = s[t + 2] * inv;
+            float p3 = s[t + 3] * inv;
+            float p4 = s[t + 4] * inv;
+            float p5 = s[t + 5] * inv;
+            float p6 = s[t + 6] * inv;
+            float p7 = s[t + 7] * inv;
+            device const float *vp = vh + (ulong)t * head_dim + d;
+            float v0 = vp[0];
+            float v1 = vp[head_dim];
+            float v2 = vp[2 * head_dim];
+            float v3 = vp[3 * head_dim];
+            float v4 = vp[4 * head_dim];
+            float v5 = vp[5 * head_dim];
+            float v6 = vp[6 * head_dim];
+            float v7 = vp[7 * head_dim];
+            acc = fma(p0, v0, acc);
+            acc = fma(p1, v1, acc);
+            acc = fma(p2, v2, acc);
+            acc = fma(p3, v3, acc);
+            acc = fma(p4, v4, acc);
+            acc = fma(p5, v5, acc);
+            acc = fma(p6, v6, acc);
+            acc = fma(p7, v7, acc);
+        }
+        for (; t + 4 <= n; t += 4) {
+            float p0 = s[t] * inv;
+            float p1 = s[t + 1] * inv;
+            float p2 = s[t + 2] * inv;
+            float p3 = s[t + 3] * inv;
+            device const float *vp = vh + (ulong)t * head_dim + d;
+            float v0 = vp[0];
+            float v1 = vp[head_dim];
+            float v2 = vp[2 * head_dim];
+            float v3 = vp[3 * head_dim];
+            acc = fma(p0, v0, acc);
+            acc = fma(p1, v1, acc);
+            acc = fma(p2, v2, acc);
+            acc = fma(p3, v3, acc);
+        }
+        for (; t < n; t++) {
+            float p = s[t] * inv;
+            acc = fma(p, vh[(ulong)t * head_dim + d], acc);
+        }
+        out[d] = acc;
+    }
+}

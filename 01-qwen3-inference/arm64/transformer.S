@@ -805,6 +805,8 @@ model_free:
  * void transformer_forward(uint32 token_id x0, uint64 pos x1,
  *                          int compute_logits x2)
  * ====================================================================== */
+/* METAL builds replace this CPU forward pass with metal/host.S. */
+    .ifndef METAL
 /* In PREFILL builds x0 points to x3 validated token IDs (1..4).
  * x19 steps through lane contexts in increasing position order. */
 transformer_forward:
@@ -1222,6 +1224,7 @@ transformer_forward:
     ldp     x21, x22, [sp, #16]
     ldp     x19, x20, [sp], #TF_FRAME
     ret
+    .endif
 
 /* ======================================================================
  * void gqa_attn_range(uint64 layer_kv_base x0, uint64 pos x1,
@@ -1389,6 +1392,7 @@ project:
     .endif
 
 /* dequant_row_q8_0(row, out, K, fp16_scales) */
+    .globl dequant_row_q8_0
 dequant_row_q8_0:
     add     x4, x0, x2
 .Ldeq_block:

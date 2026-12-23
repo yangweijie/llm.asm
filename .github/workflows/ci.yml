@@ -48,6 +48,51 @@ jobs:
             python3 "$phase/test_prefill.py" "$phase/$out" "$phase/$out/prefill"
           done
 
+  # Phase 1 with the Apple Metal backend: an arm64 assembly host (host.S) drives
+  # MSL kernels (kernels.msl) that are compiled at runtime with
+  # newLibraryWithSource:, so only the Xcode Command Line Tools (xcrun clang)
+  # and a Metal device are needed; GitHub's macos-14 runners are Apple silicon
+  # hardware. Every model here is synthetic and generated in-tree, so nothing is
+  # downloaded from Hugging Face.
+  macos-metal:
+    name: Phase 1 Metal backend (Apple Silicon, MSL)
+    runs-on: macos-14
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - name: Check the arm64 host and Xcode Command Line Tools
+        run: |
+          test "$(uname -m)" = arm64
+          xcrun --find clang
+          xcrun clang --version
+      - name: Set up Python with NumPy for the kernel and parity tests
+        run: |
+          python3 -m venv "$RUNNER_TEMP/metal"
+          "$RUNNER_TEMP/metal/bin/python3" -m pip install --quiet numpy
+          # make smoke / test-kernels / parity and test_q4.py call python3 from PATH
+          echo "$RUNNER_TEMP/metal/bin" >> "$GITHUB_PATH"
+      - name: Build the hello host and the Qwen3 Metal engine
+        run: make -C 01-qwen3-inference/arm64/metal all logits
+      - name: Probe for a Metal device with metal-hello
+        run: |
+          # metal-hello compiles the hello kernel at runtime and dispatches it, so
+          # exit 0 means this runner has a usable Metal device (its stderr prints
+          # the device name). Fail here with an explicit message if a future
+          # runner has no GPU, rather than letting the kernel tests fail
+          # obscurely.
+          if ! 01-qwen3-inference/arm64/metal/build/metal-hello >/dev/null; then
+            echo "::error::no Metal device on this runner: metal-hello failed"
+            exit 1
+          fi
+      - name: Check the hello kernel output
+        run: make -C 01-qwen3-inference/arm64/metal smoke
+      - name: Check the MSL kernels against NumPy
+        run: make -C 01-qwen3-inference/arm64/metal test-kernels
+      - name: Check Qwen3 token parity on synthetic models
+        run: make -C 01-qwen3-inference/arm64/metal parity
+      - name: Check the Q4_0 synthetic models
+        run: python3 01-qwen3-inference/arm64/test_q4.py --smoke 01-qwen3-inference/arm64/metal/build/asm-llm-metal
+
   arm64-kernels:
     name: ARMv8-A math and Q8_0 (Cortex-A72, QEMU)
     runs-on: ubuntu-latest

@@ -1,0 +1,838 @@
+#include <metal_stdlib>
+using namespace metal;
+
+// The CPU engine's results depend on exact operation order and rounding.
+// Metal's default fast-math reassociates expressions (e.g. (x*inv)*w becomes
+// (x*w)*inv), which breaks bit-identical parity; keep IEEE order.
+#pragma clang fp reassociate(off)
+#pragma clang fp contract(off)
+
+// ---------------------------------------------------------------------------
+// Prototype: attn_decode_quantize_gqa2 -- decode attention where one
+// threadgroup serves BOTH query heads that share a KV head (gqa_ratio == 2),
+// reading each K row and each V row exactly once for the pair.
+//
+// Baseline (kernels.msl attn_decode_quantize): grid = heads threadgroups,
+// 128 threads each. The 2 query heads of one kv head each read the whole
+// K/V head slice, so k/v traffic is 2x what GQA actually needs. PROFILE2.md
+// shows the kernel is bandwidth-bound for pos >= 256 (~90-97 GB/s at pos=512).
+//
+// Here: grid = n_kv_heads = q_dim / head_dim / gqa_ratio threadgroups,
+// 128 threads = 4 simdgroups of 32 lanes, each threadgroup owns kv head
+// kv_h = threadgroup_position_in_grid and the query heads
+//   hA = kv_h * gqa_ratio, hB = hA + 1  (when gqa_ratio == 2).
+//
+//   score phase  : each t-row of K is loaded once per lane; the same k
+//                  values feed head A's and head B's dot accumulators.
+//                  Per-head accumulator order is byte-for-byte the baseline
+//                  order: chunk0..chunk3 ascending, then tree32.
+//   softmax      : simdgroup 0 runs head A's softmax, simdgroup 1 runs head
+//                  B's, in parallel (independent score slots sA / sB). Each
+//                  uses the baseline max / exp / 8-accumulator sum order.
+//   output phase : thread tid owns d = tid (+128 ...), as in the baseline.
+//                  Each V row is loaded once and fma'd into accA and accB
+//                  in ascending t order (8-unrolled, then 4, then 1), the
+//                  same order the baseline uses per head.
+//   quantize     : 128 threads = 4 simdgroups; simdgroup sgrp owns the
+//                  32-value block sgrp of the row. The two heads' blocks are
+//                  quantized one after the other on the same simdgroup
+//                  (head A then head B), so 128 threads is enough and the
+//                  quantize_block simdgroup reduction stays intact. (A
+//                  256-thread layout splitting heads across halves would
+//                  also work, but would halve the per-thread d coverage for
+//                  head_dim=128 and gain nothing: the quantize step is a
+//                  tiny fraction of the kernel.)
+//
+// gqa_ratio != 2 (MHA, GQA 4/8, ...) falls back to the baseline single-head
+// pass run once per query head of the kv head (attn_one_head below is a
+// verbatim copy of the baseline body), so the kernel stays general and
+// still bit-exact; only gqa_ratio == 2 gets the shared K/V loads.
+//
+// Requirements (same as attn_decode_quantize): head_dim multiple of 32,
+// q_dim = heads * head_dim.
+//
+// Parameter table (identical to attn_decode_quantize in kernels.msl):
+//   0  q_buf    device const float*  query (heads x head_dim)
+//   1  kc_buf   device const float*  K cache (kv_heads x max_seq x head_dim)
+//   2  vc_buf   device const float*  V cache
+//   3  o_buf    device float*        attn output (fp32, still written)
+//   4  scr_buf  device float*        scores scratch (heads x max_seq)
+//   5  aux_buf  device float*        softmax inv-sum (heads)
+//   6  xq_buf   device char*         output xq row: q_dim int8 then q_dim/32 fp32
+//   7  q_off    ulong                byte offset of query in q_buf
+//   8  kc_off   ulong
+//   9  vc_off   ulong
+//   10 o_off    ulong
+//   11 scr_off  ulong
+//   12 head_dim uint
+//   13 max_seq  uint
+//   14 pos      uint
+//   15 gqa_ratio uint
+//   16 scale    float
+//   17 xq_off   ulong                byte offset of the xq row in xq_buf
+//   18 q_dim    uint                 heads * head_dim (scale offset = xq_off + q_dim)
+// ---------------------------------------------------------------------------
+
+// fast_expf: exact port of shared/arm64/math.S fast_expf (LLVM/clang-style
+// polynomial, clamped to [EXP_LO, EXP_HI], returns 0 below EXP_LO).
+static inline float fast_expf(float x) {
+    const float EXP_LO = -87.3365447504000f;
+    const float EXP_HI = 88.3762626647949f;
+    float xc = fmin(fmax(x, EXP_LO), EXP_HI);
+    float t = xc * 1.4426950408889634f;
+    float n = rint(t);
+    int ni = int(n);
+    float r = fma(-n, 0.693359375f, xc);
+    r = fma(-n, -0.000212194440f, r);
+    float p = 0.0013888889225199819f;           // C6
+    p = fma(p, r, 0.008333333767950535f);       // C5
+    p = fma(p, r, 0.0416666679084301f);         // C4
+    p = fma(p, r, 0.1666666716337204f);         // C3
+    p = fma(p, r, 0.5f);                        // C2
+    p = fma(p, r, 1.0f);
+    p = fma(p, r, 1.0f);
+    float scale = as_type<float>((ni + 127) << 23);
+    float res = p * scale;
+    return (x < EXP_LO) ? 0.0f : res;
+}
+
+// CPU 8-accumulator reduction tree over 32 lanes (dot_f32 / rmsnorm).
+static inline float tree32(float acc) {
+    acc += simd_shuffle_xor(acc, ushort(8));
+    acc += simd_shuffle_xor(acc, ushort(16));
+    acc += simd_shuffle_xor(acc, ushort(4));
+    acc += simd_shuffle_xor(acc, ushort(1));
+    acc += simd_shuffle_xor(acc, ushort(2));
+    return acc;
+}
+
+// One 32-value q8_0 block; must be called by a full simdgroup, lane = d & 31.
+static inline void quantize_block(device char *out, device float *scales,
+                                  uint block, uint lane, float v) {
+    float amax = simd_max(fabs(v));
+    float inv127 = precise::divide(1.0f, 127.0f);
+    float scale = amax * inv127;
+    if (lane == 0) scales[block] = scale;
+    int q = 0;
+    if (amax != 0.0f) {
+        float qf;
+        if (as_type<uint>(amax) < (6u << 23)) {
+            qf = precise::divide(v, amax) * 127.0f;
+        } else {
+            float invs = precise::divide(127.0f, amax);
+            qf = v * invs;
+        }
+        q = int(rint(qf));
+        q = clamp(q, -128, 127);
+    }
+    out[(ulong)block * 32 + lane] = char(q);
+}
+
+// ---------------------------------------------------------------------------
+// Single-head pass: verbatim copy of the baseline attn_decode_quantize body
+// (pointer setup hoisted to the caller). Used for gqa_ratio != 2 fallback.
+// Contains threadgroup barriers -> all threads of the threadgroup must call.
+// ---------------------------------------------------------------------------
+static inline void attn_one_head(device const float *qh,
+                                 device const float *kh,
+                                 device const float *vh,
+                                 device float *out,
+                                 device float *s,
+                                 device float *aux_h,
+                                 device char *qout,
+                                 device float *scales,
+                                 uint head_base,
+                                 uint head_dim, uint max_seq, uint pos,
+                                 float scale, uint tid, uint nt,
+                                 uint sgrp, uint lane) {
+    uint n = pos + 1;
+    // ---- score phase (identical to attn_decode) -----------------------------
+    uint nc = (head_dim + 31u) >> 5;
+    if (nc <= 4) {
+        float q0 = (lane < head_dim) ? qh[lane] : 0.0f;
+        float q1 = (nc > 1 && 32u + lane < head_dim) ? qh[32u + lane] : 0.0f;
+        float q2 = (nc > 2 && 64u + lane < head_dim) ? qh[64u + lane] : 0.0f;
+        float q3 = (nc > 3 && 96u + lane < head_dim) ? qh[96u + lane] : 0.0f;
+        for (uint t = sgrp; t < n; t += 16) {
+            uint t1 = t + 4, t2 = t + 8, t3 = t + 12;
+            bool has1 = t1 < n, has2 = t2 < n, has3 = t3 < n;
+            device const float *k0 = kh + (ulong)t * head_dim;
+            device const float *k1 = has1 ? (kh + (ulong)t1 * head_dim) : k0;
+            device const float *k2 = has2 ? (kh + (ulong)t2 * head_dim) : k0;
+            device const float *k3 = has3 ? (kh + (ulong)t3 * head_dim) : k0;
+            float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+            a0 = fma(q0, k0[lane], a0);
+            a1 = fma(q0, k1[lane], a1);
+            a2 = fma(q0, k2[lane], a2);
+            a3 = fma(q0, k3[lane], a3);
+            if (nc > 1) {
+                a0 = fma(q1, k0[32u + lane], a0);
+                a1 = fma(q1, k1[32u + lane], a1);
+                a2 = fma(q1, k2[32u + lane], a2);
+                a3 = fma(q1, k3[32u + lane], a3);
+            }
+            if (nc > 2) {
+                a0 = fma(q2, k0[64u + lane], a0);
+                a1 = fma(q2, k1[64u + lane], a1);
+                a2 = fma(q2, k2[64u + lane], a2);
+                a3 = fma(q2, k3[64u + lane], a3);
+            }
+            if (nc > 3) {
+                a0 = fma(q3, k0[96u + lane], a0);
+                a1 = fma(q3, k1[96u + lane], a1);
+                a2 = fma(q3, k2[96u + lane], a2);
+                a3 = fma(q3, k3[96u + lane], a3);
+            }
+            a0 = tree32(a0);
+            a1 = tree32(a1);
+            a2 = tree32(a2);
+            a3 = tree32(a3);
+            if (lane == 0) {
+                s[t] = a0 * scale;
+                if (has1) s[t1] = a1 * scale;
+                if (has2) s[t2] = a2 * scale;
+                if (has3) s[t3] = a3 * scale;
+            }
+        }
+    } else {
+        for (uint t = sgrp; t < n; t += 4) {
+            device const float *k = kh + (ulong)t * head_dim;
+            float acc = 0.0f;
+            for (uint c = 0; c < head_dim; c += 32) {
+                float qv = qh[c + lane];
+                float kv = k[c + lane];
+                acc = fma(qv, kv, acc);
+            }
+            acc = tree32(acc);
+            if (lane == 0) s[t] = acc * scale;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_device);
+
+    // ---- softmax phase (identical to attn_decode) ---------------------------
+    if (sgrp == 0) {
+        float m = 0.0f;
+        if (lane == 0) {
+            m = s[0];
+            for (uint t = 1; t < n; t++) m = fmax(m, s[t]);
+        }
+        m = simd_shuffle(m, ushort(0));
+        for (uint t = lane; t < n; t += 32) s[t] = fast_expf(s[t] - m);
+        simdgroup_barrier(mem_flags::mem_device);
+        if (lane == 0) {
+            float v90 = 0.0f, v91 = 0.0f, v92 = 0.0f, v93 = 0.0f;
+            float v100 = 0.0f, v101 = 0.0f, v102 = 0.0f, v103 = 0.0f;
+            uint c = 0;
+            for (; c + 8 <= n; c += 8) {
+                v90 += s[c];     v91 += s[c + 1]; v92 += s[c + 2]; v93 += s[c + 3];
+                v100 += s[c + 4]; v101 += s[c + 5]; v102 += s[c + 6]; v103 += s[c + 7];
+            }
+            float u0 = v90 + v100, u1 = v91 + v101, u2 = v92 + v102, u3 = v93 + v103;
+            float sum = (u0 + u1) + (u2 + u3);
+            for (uint t = c; t < n; t++) sum += s[t];
+            *aux_h = precise::divide(1.0f, sum);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_device);
+
+    // ---- output phase + fused quantize --------------------------------------
+    uint nblocks = head_dim >> 5;
+    float vlast = 0.0f;
+    float inv = *aux_h;
+    for (uint d = tid; d < head_dim; d += nt) {
+        float acc = 0.0f;
+        uint t = 0;
+#pragma unroll(2)
+        for (; t + 8 <= n; t += 8) {
+            float p0 = s[t] * inv;
+            float p1 = s[t + 1] * inv;
+            float p2 = s[t + 2] * inv;
+            float p3 = s[t + 3] * inv;
+            float p4 = s[t + 4] * inv;
+            float p5 = s[t + 5] * inv;
+            float p6 = s[t + 6] * inv;
+            float p7 = s[t + 7] * inv;
+            device const float *vp = vh + (ulong)t * head_dim + d;
+            float v0 = vp[0];
+            float v1 = vp[head_dim];
+            float v2 = vp[2 * head_dim];
+            float v3 = vp[3 * head_dim];
+            float v4 = vp[4 * head_dim];
+            float v5 = vp[5 * head_dim];
+            float v6 = vp[6 * head_dim];
+            float v7 = vp[7 * head_dim];
+            acc = fma(p0, v0, acc);
+            acc = fma(p1, v1, acc);
+            acc = fma(p2, v2, acc);
+            acc = fma(p3, v3, acc);
+            acc = fma(p4, v4, acc);
+            acc = fma(p5, v5, acc);
+            acc = fma(p6, v6, acc);
+            acc = fma(p7, v7, acc);
+        }
+        for (; t + 4 <= n; t += 4) {
+            float p0 = s[t] * inv;
+            float p1 = s[t + 1] * inv;
+            float p2 = s[t + 2] * inv;
+            float p3 = s[t + 3] * inv;
+            device const float *vp = vh + (ulong)t * head_dim + d;
+            float v0 = vp[0];
+            float v1 = vp[head_dim];
+            float v2 = vp[2 * head_dim];
+            float v3 = vp[3 * head_dim];
+            acc = fma(p0, v0, acc);
+            acc = fma(p1, v1, acc);
+            acc = fma(p2, v2, acc);
+            acc = fma(p3, v3, acc);
+        }
+        for (; t < n; t++) {
+            float p = s[t] * inv;
+            acc = fma(p, vh[(ulong)t * head_dim + d], acc);
+        }
+        out[d] = acc;
+        vlast = acc;
+    }
+
+    if (head_dim <= 128u) {
+        if (sgrp < nblocks) {
+            quantize_block(qout, scales, head_base + sgrp, lane, vlast);
+        }
+    } else {
+        threadgroup_barrier(mem_flags::mem_device);
+        for (uint b = sgrp; b < nblocks; b += (nt >> 5)) {
+            float v = out[(ulong)b * 32 + lane];
+            quantize_block(qout, scales, head_base + b, lane, v);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_device);
+}
+
+// ---------------------------------------------------------------------------
+// GQA2 kernel: one threadgroup per KV head, both Q heads of the pair share
+// every K and V load. Bit-identical to two attn_decode_quantize dispatches.
+// ---------------------------------------------------------------------------
+kernel void attn_decode_quantize_gqa2(device const float *q_buf [[buffer(0)]],
+                                      device const float *kc_buf [[buffer(1)]],
+                                      device const float *vc_buf [[buffer(2)]],
+                                      device float *o_buf [[buffer(3)]],
+                                      device float *scr_buf [[buffer(4)]],
+                                      device float *aux_buf [[buffer(5)]],
+                                      constant ulong &q_off [[buffer(7)]],
+                                      constant ulong &kc_off [[buffer(8)]],
+                                      constant ulong &vc_off [[buffer(9)]],
+                                      constant ulong &o_off [[buffer(10)]],
+                                      constant ulong &scr_off [[buffer(11)]],
+                                      constant uint &head_dim [[buffer(12)]],
+                                      constant uint &max_seq [[buffer(13)]],
+                                      constant uint &pos [[buffer(14)]],
+                                      constant uint &gqa_ratio [[buffer(15)]],
+                                      constant float &scale [[buffer(16)]],
+                                      device char *xq_buf [[buffer(6)]],
+                                      constant ulong &xq_off [[buffer(17)]],
+                                      constant uint &q_dim [[buffer(18)]],
+                                      uint tg [[threadgroup_position_in_grid]],
+                                      uint tid [[thread_index_in_threadgroup]]) {
+    uint n = pos + 1;
+    uint sgrp = tid >> 5;
+    uint lane = tid & 31;
+    uint kv_h = tg;
+    uint n_heads = q_dim / head_dim;
+    uint h0 = kv_h * gqa_ratio;
+
+    device const float *kbase = (device const float *)((device const char *)kc_buf + kc_off)
+                                + (ulong)kv_h * max_seq * head_dim;
+    device const float *vbase = (device const float *)((device const char *)vc_buf + vc_off)
+                                + (ulong)kv_h * max_seq * head_dim;
+    device char *qout = (device char *)xq_buf + xq_off;
+    device float *scales = (device float *)(qout + q_dim);
+    uint nblocks = head_dim >> 5;
+
+    if (gqa_ratio != 2) {
+        // General fallback: one baseline single-head pass per query head.
+        for (uint r = 0; r < gqa_ratio; r++) {
+            uint h = h0 + r;
+            if (h >= n_heads) break;
+            device const float *qh = (device const float *)((device const char *)q_buf + q_off)
+                                     + (ulong)h * head_dim;
+            device float *out = (device float *)((device char *)o_buf + o_off) + (ulong)h * head_dim;
+            device float *s = (device float *)((device char *)scr_buf + scr_off) + (ulong)h * max_seq;
+            attn_one_head(qh, kbase, vbase, out, s, aux_buf + h, qout, scales,
+                          h * nblocks, head_dim, max_seq, pos, scale, tid, 128,
+                          sgrp, lane);
+        }
+        return;
+    }
+
+    // ---- gqa_ratio == 2: heads hA and hB share kv head kv_h ---------------
+    uint hA = h0;
+    uint hB = h0 + 1;
+    device const float *qA = (device const float *)((device const char *)q_buf + q_off)
+                             + (ulong)hA * head_dim;
+    device const float *qB = qA + head_dim;
+    device float *sA = (device float *)((device char *)scr_buf + scr_off) + (ulong)hA * max_seq;
+    device float *sB = sA + max_seq;
+    device float *outA = (device float *)((device char *)o_buf + o_off) + (ulong)hA * head_dim;
+    device float *outB = outA + head_dim;
+    uint baseA = hA * nblocks;
+    uint baseB = hB * nblocks;
+
+    // ---- score phase: each K element loaded once, used by both heads -------
+    uint nc = (head_dim + 31u) >> 5;
+    if (nc <= 4) {
+        float qa0 = (lane < head_dim) ? qA[lane] : 0.0f;
+        float qa1 = (nc > 1 && 32u + lane < head_dim) ? qA[32u + lane] : 0.0f;
+        float qa2 = (nc > 2 && 64u + lane < head_dim) ? qA[64u + lane] : 0.0f;
+        float qa3 = (nc > 3 && 96u + lane < head_dim) ? qA[96u + lane] : 0.0f;
+        float qb0 = (lane < head_dim) ? qB[lane] : 0.0f;
+        float qb1 = (nc > 1 && 32u + lane < head_dim) ? qB[32u + lane] : 0.0f;
+        float qb2 = (nc > 2 && 64u + lane < head_dim) ? qB[64u + lane] : 0.0f;
+        float qb3 = (nc > 3 && 96u + lane < head_dim) ? qB[96u + lane] : 0.0f;
+        for (uint t = sgrp; t < n; t += 16) {
+            uint t1 = t + 4, t2 = t + 8, t3 = t + 12;
+            bool has1 = t1 < n, has2 = t2 < n, has3 = t3 < n;
+            device const float *k0 = kbase + (ulong)t * head_dim;
+            device const float *k1 = has1 ? (kbase + (ulong)t1 * head_dim) : k0;
+            device const float *k2 = has2 ? (kbase + (ulong)t2 * head_dim) : k0;
+            device const float *k3 = has3 ? (kbase + (ulong)t3 * head_dim) : k0;
+            float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+            float b0 = 0.0f, b1 = 0.0f, b2 = 0.0f, b3 = 0.0f;
+            float k00 = k0[lane], k10 = k1[lane], k20 = k2[lane], k30 = k3[lane];
+            a0 = fma(qa0, k00, a0); b0 = fma(qb0, k00, b0);
+            a1 = fma(qa0, k10, a1); b1 = fma(qb0, k10, b1);
+            a2 = fma(qa0, k20, a2); b2 = fma(qb0, k20, b2);
+            a3 = fma(qa0, k30, a3); b3 = fma(qb0, k30, b3);
+            if (nc > 1) {
+                float k01 = k0[32u + lane], k11 = k1[32u + lane];
+                float k21 = k2[32u + lane], k31 = k3[32u + lane];
+                a0 = fma(qa1, k01, a0); b0 = fma(qb1, k01, b0);
+                a1 = fma(qa1, k11, a1); b1 = fma(qb1, k11, b1);
+                a2 = fma(qa1, k21, a2); b2 = fma(qb1, k21, b2);
+                a3 = fma(qa1, k31, a3); b3 = fma(qb1, k31, b3);
+            }
+            if (nc > 2) {
+                float k02 = k0[64u + lane], k12 = k1[64u + lane];
+                float k22 = k2[64u + lane], k32 = k3[64u + lane];
+                a0 = fma(qa2, k02, a0); b0 = fma(qb2, k02, b0);
+                a1 = fma(qa2, k12, a1); b1 = fma(qb2, k12, b1);
+                a2 = fma(qa2, k22, a2); b2 = fma(qb2, k22, b2);
+                a3 = fma(qa2, k32, a3); b3 = fma(qb2, k32, b3);
+            }
+            if (nc > 3) {
+                float k03 = k0[96u + lane], k13 = k1[96u + lane];
+                float k23 = k2[96u + lane], k33 = k3[96u + lane];
+                a0 = fma(qa3, k03, a0); b0 = fma(qb3, k03, b0);
+                a1 = fma(qa3, k13, a1); b1 = fma(qb3, k13, b1);
+                a2 = fma(qa3, k23, a2); b2 = fma(qb3, k23, b2);
+                a3 = fma(qa3, k33, a3); b3 = fma(qb3, k33, b3);
+            }
+            a0 = tree32(a0); b0 = tree32(b0);
+            a1 = tree32(a1); b1 = tree32(b1);
+            a2 = tree32(a2); b2 = tree32(b2);
+            a3 = tree32(a3); b3 = tree32(b3);
+            if (lane == 0) {
+                sA[t] = a0 * scale;
+                sB[t] = b0 * scale;
+                if (has1) { sA[t1] = a1 * scale; sB[t1] = b1 * scale; }
+                if (has2) { sA[t2] = a2 * scale; sB[t2] = b2 * scale; }
+                if (has3) { sA[t3] = a3 * scale; sB[t3] = b3 * scale; }
+            }
+        }
+    } else {
+        for (uint t = sgrp; t < n; t += 4) {
+            device const float *k = kbase + (ulong)t * head_dim;
+            float accA = 0.0f, accB = 0.0f;
+            for (uint c = 0; c < head_dim; c += 32) {
+                float qa = qA[c + lane];
+                float qb = qB[c + lane];
+                float kv = k[c + lane];
+                accA = fma(qa, kv, accA);
+                accB = fma(qb, kv, accB);
+            }
+            accA = tree32(accA);
+            accB = tree32(accB);
+            if (lane == 0) {
+                sA[t] = accA * scale;
+                sB[t] = accB * scale;
+            }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_device);
+
+    // ---- softmax: simdgroup 0 -> head A, simdgroup 1 -> head B ------------
+    if (sgrp < 2) {
+        device float *s = (sgrp == 0) ? sA : sB;
+        device float *aux_h = aux_buf + hA + sgrp;
+        float m = 0.0f;
+        if (lane == 0) {
+            m = s[0];
+            for (uint t = 1; t < n; t++) m = fmax(m, s[t]);
+        }
+        m = simd_shuffle(m, ushort(0));
+        for (uint t = lane; t < n; t += 32) s[t] = fast_expf(s[t] - m);
+        simdgroup_barrier(mem_flags::mem_device);
+        if (lane == 0) {
+            float v90 = 0.0f, v91 = 0.0f, v92 = 0.0f, v93 = 0.0f;
+            float v100 = 0.0f, v101 = 0.0f, v102 = 0.0f, v103 = 0.0f;
+            uint c = 0;
+            for (; c + 8 <= n; c += 8) {
+                v90 += s[c];     v91 += s[c + 1]; v92 += s[c + 2]; v93 += s[c + 3];
+                v100 += s[c + 4]; v101 += s[c + 5]; v102 += s[c + 6]; v103 += s[c + 7];
+            }
+            float u0 = v90 + v100, u1 = v91 + v101, u2 = v92 + v102, u3 = v93 + v103;
+            float sum = (u0 + u1) + (u2 + u3);
+            for (uint t = c; t < n; t++) sum += s[t];
+            *aux_h = precise::divide(1.0f, sum);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_device);
+
+    // ---- output phase: each V element loaded once, fma'd into both heads ---
+    float invA = aux_buf[hA];
+    float invB = aux_buf[hB];
+    float vlastA = 0.0f, vlastB = 0.0f;
+    for (uint d = tid; d < head_dim; d += 128) {
+        float accA = 0.0f, accB = 0.0f;
+        uint t = 0;
+#pragma unroll(2)
+        for (; t + 8 <= n; t += 8) {
+            float pa0 = sA[t] * invA;
+            float pa1 = sA[t + 1] * invA;
+            float pa2 = sA[t + 2] * invA;
+            float pa3 = sA[t + 3] * invA;
+            float pa4 = sA[t + 4] * invA;
+            float pa5 = sA[t + 5] * invA;
+            float pa6 = sA[t + 6] * invA;
+            float pa7 = sA[t + 7] * invA;
+            float pb0 = sB[t] * invB;
+            float pb1 = sB[t + 1] * invB;
+            float pb2 = sB[t + 2] * invB;
+            float pb3 = sB[t + 3] * invB;
+            float pb4 = sB[t + 4] * invB;
+            float pb5 = sB[t + 5] * invB;
+            float pb6 = sB[t + 6] * invB;
+            float pb7 = sB[t + 7] * invB;
+            device const float *vp = vbase + (ulong)t * head_dim + d;
+            float v0 = vp[0];
+            float v1 = vp[head_dim];
+            float v2 = vp[2 * head_dim];
+            float v3 = vp[3 * head_dim];
+            float v4 = vp[4 * head_dim];
+            float v5 = vp[5 * head_dim];
+            float v6 = vp[6 * head_dim];
+            float v7 = vp[7 * head_dim];
+            accA = fma(pa0, v0, accA); accB = fma(pb0, v0, accB);
+            accA = fma(pa1, v1, accA); accB = fma(pb1, v1, accB);
+            accA = fma(pa2, v2, accA); accB = fma(pb2, v2, accB);
+            accA = fma(pa3, v3, accA); accB = fma(pb3, v3, accB);
+            accA = fma(pa4, v4, accA); accB = fma(pb4, v4, accB);
+            accA = fma(pa5, v5, accA); accB = fma(pb5, v5, accB);
+            accA = fma(pa6, v6, accA); accB = fma(pb6, v6, accB);
+            accA = fma(pa7, v7, accA); accB = fma(pb7, v7, accB);
+        }
+        for (; t + 4 <= n; t += 4) {
+            float pa0 = sA[t] * invA;
+            float pa1 = sA[t + 1] * invA;
+            float pa2 = sA[t + 2] * invA;
+            float pa3 = sA[t + 3] * invA;
+            float pb0 = sB[t] * invB;
+            float pb1 = sB[t + 1] * invB;
+            float pb2 = sB[t + 2] * invB;
+            float pb3 = sB[t + 3] * invB;
+            device const float *vp = vbase + (ulong)t * head_dim + d;
+            float v0 = vp[0];
+            float v1 = vp[head_dim];
+            float v2 = vp[2 * head_dim];
+            float v3 = vp[3 * head_dim];
+            accA = fma(pa0, v0, accA); accB = fma(pb0, v0, accB);
+            accA = fma(pa1, v1, accA); accB = fma(pb1, v1, accB);
+            accA = fma(pa2, v2, accA); accB = fma(pb2, v2, accB);
+            accA = fma(pa3, v3, accA); accB = fma(pb3, v3, accB);
+        }
+        for (; t < n; t++) {
+            float pa = sA[t] * invA;
+            float pb = sB[t] * invB;
+            float vv = vbase[(ulong)t * head_dim + d];
+            accA = fma(pa, vv, accA);
+            accB = fma(pb, vv, accB);
+        }
+        outA[d] = accA;
+        outB[d] = accB;
+        vlastA = accA;
+        vlastB = accB;
+    }
+
+    // ---- fused quantize: head A then head B on the same simdgroups ---------
+    if (head_dim <= 128u) {
+        if (sgrp < nblocks) {
+            quantize_block(qout, scales, baseA + sgrp, lane, vlastA);
+            quantize_block(qout, scales, baseB + sgrp, lane, vlastB);
+        }
+    } else {
+        threadgroup_barrier(mem_flags::mem_device);
+        for (uint b = sgrp; b < nblocks; b += 4) {
+            float vA = outA[(ulong)b * 32 + lane];
+            float vB = outB[(ulong)b * 32 + lane];
+            quantize_block(qout, scales, baseA + b, lane, vA);
+            quantize_block(qout, scales, baseB + b, lane, vB);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Variant (timing experiment only): 256 threads = 8 simdgroups per threadgroup,
+// still one threadgroup per kv head pair (grid = n_kv_heads). Same K/V sharing
+// as attn_decode_quantize_gqa2, but the output phase splits the two heads
+// across thread halves (tid 0..127 -> head A, tid 128..255 -> head B), so
+// each thread does exactly the baseline per-thread work and the threadgroup
+// has 8 warps instead of 4 for latency hiding. V is then loaded by both
+// halves (same address, same core -> L1 hit), K still loaded once per pair.
+// gqa_ratio != 2 falls back to attn_one_head (nt = 256), same as before.
+// ---------------------------------------------------------------------------
+kernel void attn_decode_quantize_gqa2_t256(device const float *q_buf [[buffer(0)]],
+                                           device const float *kc_buf [[buffer(1)]],
+                                           device const float *vc_buf [[buffer(2)]],
+                                           device float *o_buf [[buffer(3)]],
+                                           device float *scr_buf [[buffer(4)]],
+                                           device float *aux_buf [[buffer(5)]],
+                                           constant ulong &q_off [[buffer(7)]],
+                                           constant ulong &kc_off [[buffer(8)]],
+                                           constant ulong &vc_off [[buffer(9)]],
+                                           constant ulong &o_off [[buffer(10)]],
+                                           constant ulong &scr_off [[buffer(11)]],
+                                           constant uint &head_dim [[buffer(12)]],
+                                           constant uint &max_seq [[buffer(13)]],
+                                           constant uint &pos [[buffer(14)]],
+                                           constant uint &gqa_ratio [[buffer(15)]],
+                                           constant float &scale [[buffer(16)]],
+                                           device char *xq_buf [[buffer(6)]],
+                                           constant ulong &xq_off [[buffer(17)]],
+                                           constant uint &q_dim [[buffer(18)]],
+                                           uint tg [[threadgroup_position_in_grid]],
+                                           uint tid [[thread_index_in_threadgroup]]) {
+    uint n = pos + 1;
+    uint sgrp = tid >> 5;
+    uint lane = tid & 31;
+    uint kv_h = tg;
+    uint n_heads = q_dim / head_dim;
+    uint h0 = kv_h * gqa_ratio;
+
+    device const float *kbase = (device const float *)((device const char *)kc_buf + kc_off)
+                                + (ulong)kv_h * max_seq * head_dim;
+    device const float *vbase = (device const float *)((device const char *)vc_buf + vc_off)
+                                + (ulong)kv_h * max_seq * head_dim;
+    device char *qout = (device char *)xq_buf + xq_off;
+    device float *scales = (device float *)(qout + q_dim);
+    uint nblocks = head_dim >> 5;
+
+    if (gqa_ratio != 2) {
+        for (uint r = 0; r < gqa_ratio; r++) {
+            uint h = h0 + r;
+            if (h >= n_heads) break;
+            device const float *qh = (device const float *)((device const char *)q_buf + q_off)
+                                     + (ulong)h * head_dim;
+            device float *out = (device float *)((device char *)o_buf + o_off) + (ulong)h * head_dim;
+            device float *s = (device float *)((device char *)scr_buf + scr_off) + (ulong)h * max_seq;
+            attn_one_head(qh, kbase, vbase, out, s, aux_buf + h, qout, scales,
+                          h * nblocks, head_dim, max_seq, pos, scale, tid, 256,
+                          sgrp, lane);
+        }
+        return;
+    }
+
+    uint hA = h0;
+    uint hB = h0 + 1;
+    device const float *qA = (device const float *)((device const char *)q_buf + q_off)
+                             + (ulong)hA * head_dim;
+    device const float *qB = qA + head_dim;
+    device float *sA = (device float *)((device char *)scr_buf + scr_off) + (ulong)hA * max_seq;
+    device float *sB = sA + max_seq;
+    device float *outA = (device float *)((device char *)o_buf + o_off) + (ulong)hA * head_dim;
+    device float *outB = outA + head_dim;
+    uint baseA = hA * nblocks;
+    uint baseB = hB * nblocks;
+
+    // ---- score phase: 8 simdgroups, t stride 32, each K load used twice ----
+    uint nc = (head_dim + 31u) >> 5;
+    if (nc <= 4) {
+        float qa0 = (lane < head_dim) ? qA[lane] : 0.0f;
+        float qa1 = (nc > 1 && 32u + lane < head_dim) ? qA[32u + lane] : 0.0f;
+        float qa2 = (nc > 2 && 64u + lane < head_dim) ? qA[64u + lane] : 0.0f;
+        float qa3 = (nc > 3 && 96u + lane < head_dim) ? qA[96u + lane] : 0.0f;
+        float qb0 = (lane < head_dim) ? qB[lane] : 0.0f;
+        float qb1 = (nc > 1 && 32u + lane < head_dim) ? qB[32u + lane] : 0.0f;
+        float qb2 = (nc > 2 && 64u + lane < head_dim) ? qB[64u + lane] : 0.0f;
+        float qb3 = (nc > 3 && 96u + lane < head_dim) ? qB[96u + lane] : 0.0f;
+        for (uint t = sgrp; t < n; t += 32) {
+            uint t1 = t + 8, t2 = t + 16, t3 = t + 24;
+            bool has1 = t1 < n, has2 = t2 < n, has3 = t3 < n;
+            device const float *k0 = kbase + (ulong)t * head_dim;
+            device const float *k1 = has1 ? (kbase + (ulong)t1 * head_dim) : k0;
+            device const float *k2 = has2 ? (kbase + (ulong)t2 * head_dim) : k0;
+            device const float *k3 = has3 ? (kbase + (ulong)t3 * head_dim) : k0;
+            float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+            float b0 = 0.0f, b1 = 0.0f, b2 = 0.0f, b3 = 0.0f;
+            float k00 = k0[lane], k10 = k1[lane], k20 = k2[lane], k30 = k3[lane];
+            a0 = fma(qa0, k00, a0); b0 = fma(qb0, k00, b0);
+            a1 = fma(qa0, k10, a1); b1 = fma(qb0, k10, b1);
+            a2 = fma(qa0, k20, a2); b2 = fma(qb0, k20, b2);
+            a3 = fma(qa0, k30, a3); b3 = fma(qb0, k30, b3);
+            if (nc > 1) {
+                float k01 = k0[32u + lane], k11 = k1[32u + lane];
+                float k21 = k2[32u + lane], k31 = k3[32u + lane];
+                a0 = fma(qa1, k01, a0); b0 = fma(qb1, k01, b0);
+                a1 = fma(qa1, k11, a1); b1 = fma(qb1, k11, b1);
+                a2 = fma(qa1, k21, a2); b2 = fma(qb1, k21, b2);
+                a3 = fma(qa1, k31, a3); b3 = fma(qb1, k31, b3);
+            }
+            if (nc > 2) {
+                float k02 = k0[64u + lane], k12 = k1[64u + lane];
+                float k22 = k2[64u + lane], k32 = k3[64u + lane];
+                a0 = fma(qa2, k02, a0); b0 = fma(qb2, k02, b0);
+                a1 = fma(qa2, k12, a1); b1 = fma(qb2, k12, b1);
+                a2 = fma(qa2, k22, a2); b2 = fma(qb2, k22, b2);
+                a3 = fma(qa2, k32, a3); b3 = fma(qb2, k32, b3);
+            }
+            if (nc > 3) {
+                float k03 = k0[96u + lane], k13 = k1[96u + lane];
+                float k23 = k2[96u + lane], k33 = k3[96u + lane];
+                a0 = fma(qa3, k03, a0); b0 = fma(qb3, k03, b0);
+                a1 = fma(qa3, k13, a1); b1 = fma(qb3, k13, b1);
+                a2 = fma(qa3, k23, a2); b2 = fma(qb3, k23, b2);
+                a3 = fma(qa3, k33, a3); b3 = fma(qb3, k33, b3);
+            }
+            a0 = tree32(a0); b0 = tree32(b0);
+            a1 = tree32(a1); b1 = tree32(b1);
+            a2 = tree32(a2); b2 = tree32(b2);
+            a3 = tree32(a3); b3 = tree32(b3);
+            if (lane == 0) {
+                sA[t] = a0 * scale;
+                sB[t] = b0 * scale;
+                if (has1) { sA[t1] = a1 * scale; sB[t1] = b1 * scale; }
+                if (has2) { sA[t2] = a2 * scale; sB[t2] = b2 * scale; }
+                if (has3) { sA[t3] = a3 * scale; sB[t3] = b3 * scale; }
+            }
+        }
+    } else {
+        for (uint t = sgrp; t < n; t += 8) {
+            device const float *k = kbase + (ulong)t * head_dim;
+            float accA = 0.0f, accB = 0.0f;
+            for (uint c = 0; c < head_dim; c += 32) {
+                float qa = qA[c + lane];
+                float qb = qB[c + lane];
+                float kv = k[c + lane];
+                accA = fma(qa, kv, accA);
+                accB = fma(qb, kv, accB);
+            }
+            accA = tree32(accA);
+            accB = tree32(accB);
+            if (lane == 0) {
+                sA[t] = accA * scale;
+                sB[t] = accB * scale;
+            }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_device);
+
+    // ---- softmax: simdgroup 0 -> head A, simdgroup 1 -> head B ------------
+    if (sgrp < 2) {
+        device float *s = (sgrp == 0) ? sA : sB;
+        device float *aux_h = aux_buf + hA + sgrp;
+        float m = 0.0f;
+        if (lane == 0) {
+            m = s[0];
+            for (uint t = 1; t < n; t++) m = fmax(m, s[t]);
+        }
+        m = simd_shuffle(m, ushort(0));
+        for (uint t = lane; t < n; t += 32) s[t] = fast_expf(s[t] - m);
+        simdgroup_barrier(mem_flags::mem_device);
+        if (lane == 0) {
+            float v90 = 0.0f, v91 = 0.0f, v92 = 0.0f, v93 = 0.0f;
+            float v100 = 0.0f, v101 = 0.0f, v102 = 0.0f, v103 = 0.0f;
+            uint c = 0;
+            for (; c + 8 <= n; c += 8) {
+                v90 += s[c];     v91 += s[c + 1]; v92 += s[c + 2]; v93 += s[c + 3];
+                v100 += s[c + 4]; v101 += s[c + 5]; v102 += s[c + 6]; v103 += s[c + 7];
+            }
+            float u0 = v90 + v100, u1 = v91 + v101, u2 = v92 + v102, u3 = v93 + v103;
+            float sum = (u0 + u1) + (u2 + u3);
+            for (uint t = c; t < n; t++) sum += s[t];
+            *aux_h = precise::divide(1.0f, sum);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_device);
+
+    // ---- output phase: half 0 -> head A, half 1 -> head B ------------------
+    uint hi = sgrp >> 2;                 // 0 = head A, 1 = head B
+    uint d0 = tid & 127u;
+    device float *s = (hi == 0) ? sA : sB;
+    device float *out = (hi == 0) ? outA : outB;
+    uint base = (hi == 0) ? baseA : baseB;
+    float inv = aux_buf[hA + hi];
+    float vlast = 0.0f;
+    for (uint d = d0; d < head_dim; d += 128) {
+        float acc = 0.0f;
+        uint t = 0;
+#pragma unroll(2)
+        for (; t + 8 <= n; t += 8) {
+            float p0 = s[t] * inv;
+            float p1 = s[t + 1] * inv;
+            float p2 = s[t + 2] * inv;
+            float p3 = s[t + 3] * inv;
+            float p4 = s[t + 4] * inv;
+            float p5 = s[t + 5] * inv;
+            float p6 = s[t + 6] * inv;
+            float p7 = s[t + 7] * inv;
+            device const float *vp = vbase + (ulong)t * head_dim + d;
+            float v0 = vp[0];
+            float v1 = vp[head_dim];
+            float v2 = vp[2 * head_dim];
+            float v3 = vp[3 * head_dim];
+            float v4 = vp[4 * head_dim];
+            float v5 = vp[5 * head_dim];
+            float v6 = vp[6 * head_dim];
+            float v7 = vp[7 * head_dim];
+            acc = fma(p0, v0, acc);
+            acc = fma(p1, v1, acc);
+            acc = fma(p2, v2, acc);
+            acc = fma(p3, v3, acc);
+            acc = fma(p4, v4, acc);
+            acc = fma(p5, v5, acc);
+            acc = fma(p6, v6, acc);
+            acc = fma(p7, v7, acc);
+        }
+        for (; t + 4 <= n; t += 4) {
+            float p0 = s[t] * inv;
+            float p1 = s[t + 1] * inv;
+            float p2 = s[t + 2] * inv;
+            float p3 = s[t + 3] * inv;
+            device const float *vp = vbase + (ulong)t * head_dim + d;
+            float v0 = vp[0];
+            float v1 = vp[head_dim];
+            float v2 = vp[2 * head_dim];
+            float v3 = vp[3 * head_dim];
+            acc = fma(p0, v0, acc);
+            acc = fma(p1, v1, acc);
+            acc = fma(p2, v2, acc);
+            acc = fma(p3, v3, acc);
+        }
+        for (; t < n; t++) {
+            float p = s[t] * inv;
+            acc = fma(p, vbase[(ulong)t * head_dim + d], acc);
+        }
+        out[d] = acc;
+        vlast = acc;
+    }
+
+    if (head_dim <= 128u) {
+        uint blk = sgrp & 3u;            // block index inside this head's row
+        if (blk < nblocks) {
+            quantize_block(qout, scales, base + blk, lane, vlast);
+        }
+    } else {
+        threadgroup_barrier(mem_flags::mem_device);
+        for (uint b = sgrp & 3u; b < nblocks; b += 4) {
+            float v = out[(ulong)b * 32 + lane];
+            quantize_block(qout, scales, base + b, lane, v);
+        }
+    }
+}

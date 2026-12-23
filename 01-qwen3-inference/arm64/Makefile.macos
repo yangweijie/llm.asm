@@ -1,4 +1,12 @@
 # Native Apple Silicon CLI. Use the same Q8_0 and attention sources as Linux.
+# METAL=1 delegates to the Metal backend in metal/ (see metal/README.md).
+ifeq ($(METAL),1)
+.PHONY: all smoke
+all:
+	$(MAKE) -C metal all
+smoke:
+	$(MAKE) -C metal smoke
+else
 OUT := build/macos
 FLAGS := -arch arm64 -Wa,-defsym,DARWIN=1
 ifeq ($(DOTPROD),1)
@@ -56,3 +64,5 @@ $(OUT)/test_logits: $(OUT)/probe.o $(OUT)/test_logits.o $(filter-out $(OUT)/main
 ifeq ($(THREADS),1)
 $(OUT)/asm-llm $(OUT)/test_logits: $(OUT)/darwin_workers.o
 endif
+
+endif # METAL=1

@@ -157,6 +157,7 @@ curl -N http://127.0.0.1:8080/v1/chat/completions \
 | `nvidia-gb20x` | **RTX 5090 / 5090 Laptop / 5080** | `sm120` | Verified (RTX 5090: Qwen3.5-35B-A3B serving, [M5](PORTING_SM120.md)) | Verified (RTX 5090: `asm-llm-gpu`, `qwen35`; RTX 5090 Laptop: `qwen35` with Qwen3.5 and Qwen4) | **Verified on RTX 5090 and 5090 Laptop** ([`PORTING_SM120.md`](PORTING_SM120.md)); bare-metal on the Laptop GPU and the RTX 5080 untested |
 | `amd-rdna3` | **RX 7900 XTX / XT (`gfx1100`)** | `rdna3` | — | Verified (RX 7900 XTX: dense Qwen3 and Qwen4-35B-A3B, [`kernels/gfx1100/`](kernels/gfx1100/README.md)) | **Bare-metal Help Wanted** |
 | `intel-xe` | **Intel Arc (`Xe-HPG`)** | `xe` | — | — | **Help Wanted** |
+| — (macOS user-space Metal, no `TARGET=`; [`01-qwen3-inference/arm64/metal/`](../01-qwen3-inference/arm64/metal/README.md)) | **Apple M4 (Apple Silicon, 10-core GPU)** | `arm64` + MSL | — (macOS user space, not bare metal) | Verified on Apple M4: Qwen3-0.6B Q8_0 / Q4_0 / Q4e decode ~67 / ~94 / ~107 tok/s, 384-token prefill ~1.7 s | **Verified on Apple M4** ([README](../01-qwen3-inference/arm64/metal/README.md), [PORTING_APPLE_M4.md](../01-qwen3-inference/arm64/PORTING_APPLE_M4.md)) |
 
 For **AMD Radeon AI PRO R9700** on Linux, build the standalone [`gfx1201` dense Qwen3 engine](kernels/gfx1201/README.md) with `make -C kernels/gfx1201` from this directory. It runs on one GPU through KFD.
 

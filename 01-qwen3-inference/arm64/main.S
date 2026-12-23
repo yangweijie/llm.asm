@@ -206,6 +206,18 @@ decode:
 .Lready:
     .endif
     mov     x25, xzr                    /* position */
+    .ifdef METAL
+.Lmprefill:
+    add     x8, x25, #4
+    sub     x9, x23, #1
+    cmp     x8, x9
+    b.gt    .Lprefill
+    add     x0, x19, x25, lsl #2
+    mov     x1, x25
+    bl      metal_prefill
+    add     x25, x25, #4
+    b       .Lmprefill
+    .endif
 .Lprefill:
     .ifdef PREFILL
     add     x0, x19, x25, lsl #2
@@ -242,7 +254,11 @@ decode:
     .ifdef DARWIN_TEST_LOGITS
     bl      __wrap_argmax_f32
     .else
+    .ifdef METAL
+    bl      metal_argmax
+    .else
     bl      argmax_f32
+    .endif
     .endif
     mov     x27, x0
     ldr     x8, [x20, #CTX_EOS_1]

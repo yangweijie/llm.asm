@@ -1,0 +1,77 @@
+#include <metal_stdlib>
+using namespace metal;
+
+// Prototype: argmax_f32_v2 = argmax_f32 with the thread-0 serial 1024-way merge
+// replaced by a two-level parallel reduction.
+//
+// Same parameter list, same 1 threadgroup x 1024 threads, same 8 KB aux layout,
+// same per-thread stride-1024 scan as kernels.msl:argmax_f32:
+//   aux_buf[1024 * layer + tid] = value, aux_buf[1024 + ...] = index (as float)
+// (v2 only uses the first 32 slots of each region: one pair per simdgroup).
+//
+// Semantics preserved bit-for-bit (strict >, lower index wins ties, NaN never
+// wins). The original serial merge starts with thread 0's pair as accumulator,
+// so:
+//   - if thread 0's local best is NaN (i.e. x[0] is NaN), nothing can beat it
+//     and the result is index 0;
+//   - otherwise every NaN thread-candidate is simply ignored, and the winner is
+//     the max over non-NaN candidates with ties broken by lower index.
+// That non-NaN max + tie-min-index merge is associative and commutative, so it
+// can be reduced in a tree. The thread-0 NaN case is kept separately as a flag.
+//
+// Layer 1: each 32-lane simdgroup reduces its 32 candidates with
+//          simd_shuffle_down; lane 0 writes the simdgroup pair to aux.
+// Layer 2: simdgroup 0's 32 lanes reduce the 32 simdgroup pairs the same way;
+//          lane 0 writes aux_buf[0] = float(index).
+
+static inline void argmax_merge(thread float &av, thread uint &ai,
+                                float bv, uint bi) {
+    // Ignore NaN candidates; a NaN accumulator loses to any real value.
+    if (isnan(bv)) return;
+    if (isnan(av) || bv > av || (bv == av && bi < ai)) {
+        av = bv;
+        ai = bi;
+    }
+}
+
+static inline void argmax_simd32(thread float &v, thread uint &i) {
+    for (uint off = 16; off > 0; off >>= 1) {
+        float ov = simd_shuffle_down(v, off);
+        uint oi = simd_shuffle_down(i, off);
+        argmax_merge(v, i, ov, oi);
+    }
+}
+
+kernel void argmax_f32_v2(device const float *x_buf [[buffer(0)]],
+                          device float *aux_buf [[buffer(1)]],
+                          constant ulong &x_off [[buffer(2)]],
+                          constant uint &n [[buffer(3)]],
+                          uint tid [[thread_index_in_threadgroup]]) {
+    device const float *x = (device const float *)((device const char *)x_buf + x_off);
+    float best = -INFINITY;
+    uint bidx = tid;
+    if (tid < n) best = x[tid];
+    for (uint i = tid + 1024; i < n; i += 1024) {
+        float v = x[i];
+        if (v > best) { best = v; bidx = i; }
+    }
+    // Thread 0's NaN poisons the whole result in the original serial merge.
+    bool t0_nan = (tid == 0) && isnan(best);
+
+    // Layer 1: reduce within each simdgroup (lane = tid & 31).
+    argmax_simd32(best, bidx);
+    uint sg = tid >> 5;
+    if ((tid & 31) == 0) {
+        aux_buf[sg] = best;
+        aux_buf[1024 + sg] = float(bidx);
+    }
+    threadgroup_barrier(mem_flags::mem_device);
+
+    // Layer 2: simdgroup 0 reduces the 32 simdgroup results.
+    if (tid < 32) {
+        float v = aux_buf[tid];
+        uint i = uint(aux_buf[1024 + tid]);
+        argmax_simd32(v, i);
+        if (tid == 0) aux_buf[0] = t0_nan ? 0.0f : float(i);
+    }
+}

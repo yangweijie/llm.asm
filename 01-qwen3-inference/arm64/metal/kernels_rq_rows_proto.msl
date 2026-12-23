@@ -1,0 +1,110 @@
+#include <metal_stdlib>
+using namespace metal;
+
+// rmsnorm_quantize_rows latency prototype (multi-simdgroup per row).
+// Bit-exact contract with kernels.msl rmsnorm_quantize_rows: identical tree32
+// reduction order, identical single-accumulator phase-1 fma sequence, identical
+// precise::divide / precise::sqrt calls, identical per-block amax/scale/rint/
+// clamp path. Only the thread layout changes: one threadgroup per row, and the
+// threadgroup runs NSG simdgroups (NSG = threads_per_threadgroup / 32).
+#pragma clang fp reassociate(off)
+#pragma clang fp contract(off)
+
+static inline float tree32(float acc) {
+    acc += simd_shuffle_xor(acc, ushort(8));
+    acc += simd_shuffle_xor(acc, ushort(16));
+    acc += simd_shuffle_xor(acc, ushort(4));
+    acc += simd_shuffle_xor(acc, ushort(1));
+    acc += simd_shuffle_xor(acc, ushort(2));
+    return acc;
+}
+
+// ---------------------------------------------------------------------------
+// rmsnorm_quantize_rows_v2
+// Same buffers/params as rmsnorm_quantize_rows (buffers 0-10):
+//   grid = (rows, 1, 1), threadsPerThreadgroup = (32 * NSG, 1, 1)
+// Every simdgroup redundantly computes the same phase-1 sum/inv (n floats,
+// L2-resident; no threadgroup barrier) in the exact baseline fma order, then
+// processes blocks b = sg, sg + nsg, ... Each block's 32 lanes keep the
+// original per-lane element ownership, so simd_max stays within one simdgroup
+// == one block and every o[]/q[]/scale byte matches the baseline.
+// ---------------------------------------------------------------------------
+kernel void rmsnorm_quantize_rows_v2(device const float *x_buf [[buffer(0)]],
+                                     device const float *w_buf [[buffer(1)]],
+                                     device float *o_buf [[buffer(2)]],
+                                     device char *q_buf [[buffer(3)]],
+                                     constant ulong &x_off [[buffer(4)]],
+                                     constant ulong &w_off [[buffer(5)]],
+                                     constant ulong &o_off [[buffer(6)]],
+                                     constant ulong &q_off [[buffer(7)]],
+                                     constant uint &n [[buffer(8)]],
+                                     constant float &eps [[buffer(9)]],
+                                     constant uint &xq_stride [[buffer(10)]],
+                                     uint row [[threadgroup_position_in_grid]],
+                                     uint tid [[thread_index_in_threadgroup]],
+                                     uint tgsize [[threads_per_threadgroup]]) {
+    uint lane = tid & 31;
+    uint sg = tid >> 5;
+    uint nsg = tgsize >> 5;
+    device const float *x = (device const float *)((device const char *)x_buf + x_off) + (ulong)row * n;
+    device const float *w = (device const float *)((device const char *)w_buf + w_off);
+    device float *o = (device float *)((device char *)o_buf + o_off) + (ulong)row * n;
+    device char *q = (device char *)q_buf + q_off + (ulong)row * xq_stride;
+    device float *scales = (device float *)(q + n);
+    // phase 1: same fma sequence as baseline (i = lane, lane+32, ...), unrolled
+    // by 4 into one accumulator; each simdgroup computes it redundantly.
+    float acc = 0.0f;
+    uint i0 = lane;
+    for (; i0 + 96 < n; i0 += 128) {
+        float a0 = x[i0], a1 = x[i0 + 32], a2 = x[i0 + 64], a3 = x[i0 + 96];
+        acc = fma(a0, a0, acc);
+        acc = fma(a1, a1, acc);
+        acc = fma(a2, a2, acc);
+        acc = fma(a3, a3, acc);
+    }
+    for (; i0 < n; i0 += 32) {
+        float v = x[i0];
+        acc = fma(v, v, acc);
+    }
+    float sum = tree32(acc);
+    float inv = precise::divide(1.0f, precise::sqrt(precise::divide(sum, float(n)) + eps));
+    float inv127 = precise::divide(1.0f, 127.0f);
+    // phase 2: blocks interleaved by simdgroup, next block prefetched.
+    uint nb = n >> 5;
+    uint b = sg;
+    uint i = (b << 5) + lane;
+    float xv = 0.0f, wv = 0.0f;
+    if (b < nb) {
+        xv = x[i];
+        wv = w[i];
+    }
+    while (b < nb) {
+        uint bn = b + nsg;
+        uint in = (bn << 5) + lane;
+        float xvn = 0.0f, wvn = 0.0f;
+        if (bn < nb) {
+            xvn = x[in];
+            wvn = w[in];
+        }
+        float v = (xv * inv) * wv;
+        o[i] = v;
+        float amax = simd_max(fabs(v));
+        float scale = amax * inv127;
+        if (lane == 0) scales[b] = scale;
+        int qi = 0;
+        if (amax != 0.0f) {
+            float qf;
+            if (as_type<uint>(amax) < (6u << 23)) {
+                qf = precise::divide(v, amax) * 127.0f;
+            } else {
+                qf = v * precise::divide(127.0f, amax);
+            }
+            qi = clamp(int(rint(qf)), -128, 127);
+        }
+        q[i] = char(qi);
+        b = bn;
+        i = in;
+        xv = xvn;
+        wv = wvn;
+    }
+}

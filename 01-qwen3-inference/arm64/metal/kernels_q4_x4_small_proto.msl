@@ -1,0 +1,280 @@
+#include <metal_stdlib>
+using namespace metal;
+
+// Prototype: gemv_q4_0_x4_w8 — 8-byte-load 4-token Q4_0 GEMV for small row
+// counts. Parameter list is identical to kernels.msl:gemv_q4_0_x4 (buffers
+// 0..2, w_off/xq_off/y_off, K, rows, xq_stride, y_stride, tg, tid, ntg) so the
+// host can swap kernels; y[tok*y_stride + row] must be bit-identical to
+// gemv_q4_0_x4 (and therefore to 4x gemv_q4_0 / CPU matmul_q4_0).
+//
+// Geometry (vs. gemv_q4_0_x4: 16-byte loads, 4 lanes/row, 8 rows/simdgroup,
+// 32 rows per 128-thread threadgroup):
+//   8 lanes per row, 4 rows per simdgroup, 16 rows per 128-thread threadgroup,
+//   grid-stride over rows (rp += ntg*16) -> ceil(rows/16) threadgroups, e.g.
+//   64 threadgroups at 1024 rows (2x the 32 of the 16-byte kernel) and 128 at
+//   2048 rows. Same per-lane loader as kernels.msl:gemv_q4_0 (single-token 8b):
+//   lane rl = lane & 7; chunk = rl >> 2 picks the 32-byte weight chunk of the
+//   128-value group (chunk 0: blocks 0,1; chunk 1: blocks 2,3); lidx = rl & 3
+//   picks the 8-byte slot inside that chunk. Each 8-byte weight load yields 8
+//   low-nibble values (block 2*chunk, x[xa..xa+7]) and 8 high-nibble values
+//   (block 2*chunk+1, x[xa+32..xa+39]). One xor-1 and one xor-2 shuffle over
+//   the 4 lidx lanes complete each 32-value block dot (integer dot is exact,
+//   so the reduction tree is free).
+//
+// Float order (identical to gemv_q4_0_x4 / CPU matmul_q4_0):
+//   per 128-value group g, blocks 4g+0..4g+3 fma into a0..a3 with
+//   acc = fma(float(dot_b), ws_b * xs_b, acc) in ascending g; lane rl = 0
+//   (chunk 0) holds a0/a1, lane rl = 4 (chunk 1) holds a2/a3. The (K & 64)
+//   tail pair (blocks 4*ngroups, 4*ngroups+1) fma in order into tl. Final
+//   result = ((a0+a1)+(a2+a3)) + tl, where a2/a3 come from lane rl = 4 via
+//   one xor-4 shuffle.
+//
+// Same IEEE-order pragmas as kernels.msl.
+#pragma clang fp reassociate(off)
+#pragma clang fp contract(off)
+
+// --- little-endian loaders (same semantics as kernels.msl) ------------------
+static inline uint q4_load4(device const char *p, bool aligned) {
+    if (aligned) return *(device const uint *)p;
+    return uint((uchar)p[0]) | (uint((uchar)p[1]) << 8)
+         | (uint((uchar)p[2]) << 16) | (uint((uchar)p[3]) << 24);
+}
+
+static inline ulong q4_load8(device const char *p, bool aligned) {
+    if (aligned) return *(device const ulong *)p;
+    uint lo = q4_load4(p, false);
+    uint hi = q4_load4(p + 4, false);
+    return (ulong)lo | ((ulong)hi << 32);
+}
+
+// 8-byte activation load: 8-aligned -> one ulong, 4-aligned -> two uint,
+// otherwise byte-wise.
+static inline void q4_load_x8(device const char *p, bool a8, bool a4,
+                              thread uint &v0, thread uint &v1) {
+    if (a8) {
+        ulong u = *(device const ulong *)p;
+        v0 = (uint)u;
+        v1 = (uint)(u >> 32);
+    } else if (a4) {
+        v0 = *(device const uint *)p;
+        v1 = *(device const uint *)(p + 4);
+    } else {
+        v0 = q4_load4(p, false);
+        v1 = q4_load4(p + 4, false);
+    }
+}
+
+static inline float q4_load_half(device const char *p, bool aligned) {
+    ushort raw = aligned ? *(device const ushort *)p
+                         : ushort((uchar)p[0]) | (ushort((uchar)p[1]) << 8);
+    return float(as_type<half>(raw));
+}
+
+static inline float q4_load_f32(device const char *p, bool a4) {
+    if (a4) return *(device const float *)p;
+    uint v = uint((uchar)p[0]) | (uint((uchar)p[1]) << 8)
+           | (uint((uchar)p[2]) << 16) | (uint((uchar)p[3]) << 24);
+    return as_type<float>(v);
+}
+
+// Q4 nibble unpack: one raw nibble (0..15) per byte.
+static inline uint q4_lo(uint w) { return w & 0x0f0f0f0fu; }
+static inline uint q4_hi(uint w) { return (w >> 4) & 0x0f0f0f0fu; }
+
+// 4 raw nibbles dotted with 4 int8 x bytes; exact in float (see kernels.msl).
+static inline float dot4_q4(uint nib, uint xv) {
+    float4 fq = float4(as_type<char4>(nib)) - 8.0f;
+    float4 fx = float4(as_type<char4>(xv));
+    float4 p = fq * fx;
+    return (p.x + p.y) + (p.z + p.w);
+}
+
+// One token, one 128-value group: wlo/whi are the 8-byte weight load, xa is
+// the low-nibble x offset (high nibbles sit at xa + 32). Returns the reduced
+// block dots (dLo = block 2*chunk, dHi = block 2*chunk+1) in every lane.
+static inline void q4_w8_dots(device const char *xq, uint xa, bool x8, bool x4,
+                              uint wlo, uint whi,
+                              thread float &dLo, thread float &dHi) {
+    uint x0, x1, x2, x3;
+    q4_load_x8(xq + xa, x8, x4, x0, x1);
+    q4_load_x8(xq + xa + 32, x8, x4, x2, x3);
+    dLo = dot4_q4(q4_lo(wlo), x0) + dot4_q4(q4_lo(whi), x1);
+    dHi = dot4_q4(q4_hi(wlo), x2) + dot4_q4(q4_hi(whi), x3);
+    dLo += simd_shuffle_xor(dLo, ushort(1));
+    dLo += simd_shuffle_xor(dLo, ushort(2));
+    dHi += simd_shuffle_xor(dHi, ushort(1));
+    dHi += simd_shuffle_xor(dHi, ushort(2));
+}
+
+kernel void gemv_q4_0_x4_w8(device const char *w_buf [[buffer(0)]],
+                            device const char *xq_buf [[buffer(1)]],
+                            device float *y_buf [[buffer(2)]],
+                            constant ulong &w_off [[buffer(3)]],
+                            constant ulong &xq_off [[buffer(4)]],
+                            constant ulong &y_off [[buffer(5)]],
+                            constant uint &K [[buffer(6)]],
+                            constant uint &rows [[buffer(7)]],
+                            constant uint &xq_stride [[buffer(8)]],
+                            constant uint &y_stride [[buffer(9)]],
+                            uint tg [[threadgroup_position_in_grid]],
+                            uint tid [[thread_index_in_threadgroup]],
+                            uint ntg [[threadgroups_per_grid]]) {
+    uint lane = tid & 31;
+    uint half_blk = K >> 1;
+    uint nb = K >> 5;
+    uint row_stride = half_blk + nb * 2;
+    uint ngroups = K >> 7;
+    uint rl = lane & 7;                            // lane inside the row
+    uint rsel = lane >> 3;                         // which of the 4 rows
+    uint chunk = rl >> 2;                          // 0: blocks 0,1   1: blocks 2,3
+    uint lidx = rl & 3;                            // 8-byte slot inside a chunk
+    uint wsub = chunk * 32 + lidx * 8;
+    uint xsub = chunk * 64 + lidx * 8;
+    ulong xo0 = xq_off;
+    ulong xo1 = xq_off + (ulong)xq_stride;
+    ulong xo2 = xq_off + 2ul * (ulong)xq_stride;
+    ulong xo3 = xq_off + 3ul * (ulong)xq_stride;
+    device const char *xq0 = xq_buf + xo0;
+    device const char *xq1 = xq_buf + xo1;
+    device const char *xq2 = xq_buf + xo2;
+    device const char *xq3 = xq_buf + xo3;
+    bool x8_0 = (xo0 & 7) == 0, x4_0 = (xo0 & 3) == 0;
+    bool x8_1 = (xo1 & 7) == 0, x4_1 = (xo1 & 3) == 0;
+    bool x8_2 = (xo2 & 7) == 0, x4_2 = (xo2 & 3) == 0;
+    bool x8_3 = (xo3 & 7) == 0, x4_3 = (xo3 & 3) == 0;
+    device float *y = (device float *)((device char *)y_buf + y_off);
+    for (uint rp = tg * 16 + (tid >> 5) * 4; rp < rows; rp += ntg * 16) {
+        uint row = rp + rsel;
+        uint reff = row < rows ? row : rows - 1;
+        ulong row_off = w_off + (ulong)reff * row_stride;
+        device const char *wr = w_buf + row_off;
+        device const char *ws = wr + half_blk;
+        bool walign8 = (row_off & 7) == 0;
+        bool walign2 = (row_off & 1) == 0;
+        float lo0 = 0.0f, hi0 = 0.0f, lo1 = 0.0f, hi1 = 0.0f;
+        float lo2 = 0.0f, hi2 = 0.0f, lo3 = 0.0f, hi3 = 0.0f;
+        for (uint g = 0; g < ngroups; g++) {
+            ulong wv = q4_load8(wr + g * 64 + wsub, walign8);
+            uint wlo = (uint)wv, whi = (uint)(wv >> 32);
+            uint blk = g * 4 + chunk * 2;
+            float wsLo = q4_load_half(ws + blk * 2, walign2);
+            float wsHi = q4_load_half(ws + (blk + 1) * 2, walign2);
+            uint xa = g * 128 + xsub;
+            float dLo, dHi;
+            // token 0
+            q4_w8_dots(xq0, xa, x8_0, x4_0, wlo, whi, dLo, dHi);
+            lo0 = fma(dLo, wsLo * q4_load_f32(xq0 + K + blk * 4, x4_0), lo0);
+            hi0 = fma(dHi, wsHi * q4_load_f32(xq0 + K + (blk + 1) * 4, x4_0), hi0);
+            // token 1
+            q4_w8_dots(xq1, xa, x8_1, x4_1, wlo, whi, dLo, dHi);
+            lo1 = fma(dLo, wsLo * q4_load_f32(xq1 + K + blk * 4, x4_1), lo1);
+            hi1 = fma(dHi, wsHi * q4_load_f32(xq1 + K + (blk + 1) * 4, x4_1), hi1);
+            // token 2
+            q4_w8_dots(xq2, xa, x8_2, x4_2, wlo, whi, dLo, dHi);
+            lo2 = fma(dLo, wsLo * q4_load_f32(xq2 + K + blk * 4, x4_2), lo2);
+            hi2 = fma(dHi, wsHi * q4_load_f32(xq2 + K + (blk + 1) * 4, x4_2), hi2);
+            // token 3
+            q4_w8_dots(xq3, xa, x8_3, x4_3, wlo, whi, dLo, dHi);
+            lo3 = fma(dLo, wsLo * q4_load_f32(xq3 + K + blk * 4, x4_3), lo3);
+            hi3 = fma(dHi, wsHi * q4_load_f32(xq3 + K + (blk + 1) * 4, x4_3), hi3);
+        }
+        float tl0 = 0.0f, tl1 = 0.0f, tl2 = 0.0f, tl3 = 0.0f;
+        if (K & 64) {
+            uint base = ngroups * 4;
+            float ws0 = q4_load_half(ws + base * 2, walign2);
+            float ws1 = q4_load_half(ws + (base + 1) * 2, walign2);
+            ulong wv = 0ul;
+            if (rl < 4) wv = q4_load8(wr + ngroups * 64 + lidx * 8, walign8);
+            uint wlo = (uint)wv, whi = (uint)(wv >> 32);
+            uint xa = base * 32 + lidx * 8;
+            // token 0
+            {
+                float dLo = 0.0f, dHi = 0.0f;
+                if (rl < 4) q4_w8_dots(xq0, xa, x8_0, x4_0, wlo, whi, dLo, dHi);
+                else {
+                    dLo += simd_shuffle_xor(dLo, ushort(1));
+                    dLo += simd_shuffle_xor(dLo, ushort(2));
+                    dHi += simd_shuffle_xor(dHi, ushort(1));
+                    dHi += simd_shuffle_xor(dHi, ushort(2));
+                }
+                float s0 = ws0 * q4_load_f32(xq0 + K + base * 4, x4_0);
+                float s1 = ws1 * q4_load_f32(xq0 + K + (base + 1) * 4, x4_0);
+                tl0 = fma(dLo, s0, tl0);
+                tl0 = fma(dHi, s1, tl0);
+            }
+            // token 1
+            {
+                float dLo = 0.0f, dHi = 0.0f;
+                if (rl < 4) q4_w8_dots(xq1, xa, x8_1, x4_1, wlo, whi, dLo, dHi);
+                else {
+                    dLo += simd_shuffle_xor(dLo, ushort(1));
+                    dLo += simd_shuffle_xor(dLo, ushort(2));
+                    dHi += simd_shuffle_xor(dHi, ushort(1));
+                    dHi += simd_shuffle_xor(dHi, ushort(2));
+                }
+                float s0 = ws0 * q4_load_f32(xq1 + K + base * 4, x4_1);
+                float s1 = ws1 * q4_load_f32(xq1 + K + (base + 1) * 4, x4_1);
+                tl1 = fma(dLo, s0, tl1);
+                tl1 = fma(dHi, s1, tl1);
+            }
+            // token 2
+            {
+                float dLo = 0.0f, dHi = 0.0f;
+                if (rl < 4) q4_w8_dots(xq2, xa, x8_2, x4_2, wlo, whi, dLo, dHi);
+                else {
+                    dLo += simd_shuffle_xor(dLo, ushort(1));
+                    dLo += simd_shuffle_xor(dLo, ushort(2));
+                    dHi += simd_shuffle_xor(dHi, ushort(1));
+                    dHi += simd_shuffle_xor(dHi, ushort(2));
+                }
+                float s0 = ws0 * q4_load_f32(xq2 + K + base * 4, x4_2);
+                float s1 = ws1 * q4_load_f32(xq2 + K + (base + 1) * 4, x4_2);
+                tl2 = fma(dLo, s0, tl2);
+                tl2 = fma(dHi, s1, tl2);
+            }
+            // token 3
+            {
+                float dLo = 0.0f, dHi = 0.0f;
+                if (rl < 4) q4_w8_dots(xq3, xa, x8_3, x4_3, wlo, whi, dLo, dHi);
+                else {
+                    dLo += simd_shuffle_xor(dLo, ushort(1));
+                    dLo += simd_shuffle_xor(dLo, ushort(2));
+                    dHi += simd_shuffle_xor(dHi, ushort(1));
+                    dHi += simd_shuffle_xor(dHi, ushort(2));
+                }
+                float s0 = ws0 * q4_load_f32(xq3 + K + base * 4, x4_3);
+                float s1 = ws1 * q4_load_f32(xq3 + K + (base + 1) * 4, x4_3);
+                tl3 = fma(dLo, s0, tl3);
+                tl3 = fma(dHi, s1, tl3);
+            }
+        }
+        // lane rl == 0 holds a0/a1, lane rl == 4 holds a2/a3 of the same row
+        float r0, r1, r2, r3;
+        {
+            float a2 = simd_shuffle_xor(lo0, ushort(4));
+            float a3 = simd_shuffle_xor(hi0, ushort(4));
+            r0 = ((lo0 + hi0) + (a2 + a3)) + tl0;
+        }
+        {
+            float a2 = simd_shuffle_xor(lo1, ushort(4));
+            float a3 = simd_shuffle_xor(hi1, ushort(4));
+            r1 = ((lo1 + hi1) + (a2 + a3)) + tl1;
+        }
+        {
+            float a2 = simd_shuffle_xor(lo2, ushort(4));
+            float a3 = simd_shuffle_xor(hi2, ushort(4));
+            r2 = ((lo2 + hi2) + (a2 + a3)) + tl2;
+        }
+        {
+            float a2 = simd_shuffle_xor(lo3, ushort(4));
+            float a3 = simd_shuffle_xor(hi3, ushort(4));
+            r3 = ((lo3 + hi3) + (a2 + a3)) + tl3;
+        }
+        if (rl == 0 && row < rows) {
+            y[(ulong)row] = r0;
+            y[(ulong)y_stride + row] = r1;
+            y[2ul * y_stride + row] = r2;
+            y[3ul * y_stride + row] = r3;
+        }
+    }
+}

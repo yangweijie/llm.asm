@@ -1,0 +1,573 @@
+#include <metal_stdlib>
+using namespace metal;
+
+// The CPU engine's results depend on exact operation order and rounding.
+// Metal's default fast-math reassociates expressions (e.g. (x*inv)*w becomes
+// (x*w)*inv), which breaks bit-identical parity; keep IEEE order.
+#pragma clang fp reassociate(off)
+#pragma clang fp contract(off)
+
+// ---------------------------------------------------------------------------
+// Prototype: attn_decode_quantize_batch_gqa2 -- GQA2 fused variant of
+// attn_decode_quantize_batch (kernels.msl).
+//
+// Baseline grid: 4 * n_heads threadgroups x 128 threads, one tg per (tok, head);
+// every tg re-reads the k/v rows of its kv_head. Qwen3-0.6B is GQA with
+// gqa_ratio = 2 (16 q heads over 8 kv heads), so each k/v row is read twice.
+//
+// Here the grid is 4 * n_kv_heads threadgroups (n_kv_heads = q_dim / head_dim
+// / gqa_ratio): one tg per (tok, kv_head) owns BOTH q heads hA = 2*kv_h and
+// hB = 2*kv_h + 1. Each k/v element is loaded once into a register and feeds
+// the two heads' independent FMA chains; both heads still run the exact same
+// per-head arithmetic in the exact same order (score chunks 0..3, tree32,
+// fmax max, fast_expf, 8/4/1-tap output accumulation, quantize_block), so the
+// results are bit-identical to the baseline kernel:
+//   - o    (tok, h) rows for both heads
+//   - aux  slots tok*n_heads + hA / + hB
+//   - scr  slots tok*n_heads + hA / + hB (same layout, tg = tok*n_heads + h)
+//   - xq   row tok, blocks [hA*nblocks .. +nblocks) and [hB*nblocks .. +nblocks)
+// The two softmax passes run in sgrp 0 (hA) and sgrp 1 (hB) in parallel; the
+// arithmetic of each is the baseline body verbatim.
+//
+// gqa_ratio != 2: the tg still owns kv_h and walks its gqa_ratio heads one at
+// a time with the verbatim baseline body (gqa_ratio == 1 is the baseline).
+//
+// Buffer/offset contract: identical to attn_decode_quantize_batch
+//   q   : row of (tok, h) at  q_buf + q_off + tok*q_stride + h*head_dim*4
+//   kc  : kv_heads x max_seq x head_dim floats at kc_buf + kc_off
+//   vc  : same layout as kc
+//   o   : row of (tok, h) at  o_buf + o_off + tok*o_stride + h*head_dim*4
+//   scr : 4*n_heads*max_seq floats at scr_buf + scr_off, slot = tok*n_heads + h
+//   aux : 4*n_heads floats, slot = tok*n_heads + h
+//   xq  : row of tok at xq_buf + xq_off + tok*xq_stride, q_dim int8 then
+//         q_dim/32 fp32 scales (head h owns blocks [h*nblocks, +nblocks))
+//
+// Parameter table (same as attn_decode_quantize_batch, 7..21):
+//   0  q_buf     device const float*
+//   1  kc_buf    device const float*
+//   2  vc_buf    device const float*
+//   3  o_buf     device float*
+//   4  scr_buf   device float*
+//   5  aux_buf   device float*
+//   6  xq_buf    device char*
+//   7  q_off     ulong  bytes
+//   8  kc_off    ulong  bytes
+//   9  vc_off    ulong  bytes
+//   10 o_off     ulong  bytes
+//   11 scr_off   ulong  bytes
+//   12 head_dim  uint
+//   13 max_seq   uint
+//   14 base_pos  uint   (pos = base_pos + tok)
+//   15 gqa_ratio uint
+//   16 scale     float
+//   17 xq_off    ulong  bytes
+//   18 q_dim     uint
+//   19 q_stride  ulong  bytes (per-token q row stride, may include padding)
+//   20 o_stride  ulong  bytes (per-token o row stride, may include padding)
+//   21 xq_stride ulong  bytes (per-token xq row stride, may include padding)
+// ---------------------------------------------------------------------------
+
+// ---- helpers copied verbatim from kernels.msl -----------------------------
+static inline float fast_expf(float x) {
+    const float EXP_LO = -87.3365447504000f;
+    const float EXP_HI = 88.3762626647949f;
+    float xc = fmin(fmax(x, EXP_LO), EXP_HI);
+    float t = xc * 1.4426950408889634f;
+    float n = rint(t);
+    int ni = int(n);
+    float r = fma(-n, 0.693359375f, xc);
+    r = fma(-n, -0.000212194440f, r);
+    float p = 0.0013888889225199819f;           // C6
+    p = fma(p, r, 0.008333333767950535f);       // C5
+    p = fma(p, r, 0.0416666679084301f);         // C4
+    p = fma(p, r, 0.1666666716337204f);         // C3
+    p = fma(p, r, 0.5f);                        // C2
+    p = fma(p, r, 1.0f);
+    p = fma(p, r, 1.0f);
+    float scale = as_type<float>((ni + 127) << 23);
+    float res = p * scale;
+    return (x < EXP_LO) ? 0.0f : res;
+}
+
+static inline float tree32(float acc) {
+    acc += simd_shuffle_xor(acc, ushort(8));
+    acc += simd_shuffle_xor(acc, ushort(16));
+    acc += simd_shuffle_xor(acc, ushort(4));
+    acc += simd_shuffle_xor(acc, ushort(1));
+    acc += simd_shuffle_xor(acc, ushort(2));
+    return acc;
+}
+
+static inline void quantize_block(device char *out, device float *scales,
+                                  uint block, uint lane, float v) {
+    float amax = simd_max(fabs(v));
+    float inv127 = precise::divide(1.0f, 127.0f);
+    float scale = amax * inv127;
+    if (lane == 0) scales[block] = scale;
+    int q = 0;
+    if (amax != 0.0f) {
+        float qf;
+        if (as_type<uint>(amax) < (6u << 23)) {
+            qf = precise::divide(v, amax) * 127.0f;
+        } else {
+            float invs = precise::divide(127.0f, amax);
+            qf = v * invs;
+        }
+        q = int(rint(qf));
+        q = clamp(q, -128, 127);
+    }
+    out[(ulong)block * 32 + lane] = char(q);
+}
+
+// Softmax of one head's scores in place, inv-sum to aux_slot[0].
+// Verbatim body of the baseline softmax phase (sgrp == 0 there).
+static inline void softmax_inv_one(device float *s, uint n,
+                                   device float *aux_slot, uint lane) {
+    float m = 0.0f;
+    if (lane == 0) {
+        m = s[0];
+        for (uint t = 1; t < n; t++) m = fmax(m, s[t]);
+    }
+    m = simd_shuffle(m, ushort(0));
+    for (uint t = lane; t < n; t += 32) s[t] = fast_expf(s[t] - m);
+    simdgroup_barrier(mem_flags::mem_device);
+    if (lane == 0) {
+        float v90 = 0.0f, v91 = 0.0f, v92 = 0.0f, v93 = 0.0f;
+        float v100 = 0.0f, v101 = 0.0f, v102 = 0.0f, v103 = 0.0f;
+        uint c = 0;
+        for (; c + 8 <= n; c += 8) {
+            v90 += s[c];     v91 += s[c + 1]; v92 += s[c + 2]; v93 += s[c + 3];
+            v100 += s[c + 4]; v101 += s[c + 5]; v102 += s[c + 6]; v103 += s[c + 7];
+        }
+        float u0 = v90 + v100, u1 = v91 + v101, u2 = v92 + v102, u3 = v93 + v103;
+        float sum = (u0 + u1) + (u2 + u3);
+        for (uint t = c; t < n; t++) sum += s[t];
+        aux_slot[0] = precise::divide(1.0f, sum);
+    }
+}
+
+// One (tok, head) exactly as attn_decode_quantize_batch computes it.
+// Used for the gqa_ratio != 2 fallback; `slot` is the baseline tg index
+// (tok * n_heads + h) that owns this head's scr/aux slot.
+static inline void attn_one_head(device const float *q_buf,
+                                 device const float *kc_buf,
+                                 device const float *vc_buf,
+                                 device float *o_buf,
+                                 device float *scr_buf,
+                                 device float *aux_buf,
+                                 device char *xq_buf,
+                                 ulong q_off, ulong kc_off, ulong vc_off,
+                                 ulong o_off, ulong scr_off, ulong xq_off,
+                                 uint head_dim, uint max_seq, uint tok, uint h,
+                                 uint kv_h, uint slot, uint n, float scale,
+                                 uint q_dim, ulong q_stride, ulong o_stride,
+                                 ulong xq_stride, uint tid, uint sgrp,
+                                 uint lane) {
+    device const float *qh = (device const float *)((device const char *)q_buf
+        + q_off + (ulong)tok * q_stride) + (ulong)h * head_dim;
+    device const float *kh = (device const float *)((device const char *)kc_buf + kc_off)
+        + (ulong)kv_h * max_seq * head_dim;
+    device const float *vh = (device const float *)((device const char *)vc_buf + vc_off)
+        + (ulong)kv_h * max_seq * head_dim;
+    device float *s = (device float *)((device char *)scr_buf + scr_off)
+        + (ulong)slot * max_seq;
+    device float *out = (device float *)((device char *)o_buf + o_off
+        + (ulong)tok * o_stride) + (ulong)h * head_dim;
+
+    // ---- score phase --------------------------------------------------------
+    uint nc = (head_dim + 31u) >> 5;
+    if (nc <= 4) {
+        float q0 = (lane < head_dim) ? qh[lane] : 0.0f;
+        float q1 = (nc > 1 && 32u + lane < head_dim) ? qh[32u + lane] : 0.0f;
+        float q2 = (nc > 2 && 64u + lane < head_dim) ? qh[64u + lane] : 0.0f;
+        float q3 = (nc > 3 && 96u + lane < head_dim) ? qh[96u + lane] : 0.0f;
+        for (uint t = sgrp; t < n; t += 16) {
+            uint t1 = t + 4, t2 = t + 8, t3 = t + 12;
+            bool has1 = t1 < n, has2 = t2 < n, has3 = t3 < n;
+            device const float *k0 = kh + (ulong)t * head_dim;
+            device const float *k1 = has1 ? (kh + (ulong)t1 * head_dim) : k0;
+            device const float *k2 = has2 ? (kh + (ulong)t2 * head_dim) : k0;
+            device const float *k3 = has3 ? (kh + (ulong)t3 * head_dim) : k0;
+            float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+            a0 = fma(q0, k0[lane], a0);
+            a1 = fma(q0, k1[lane], a1);
+            a2 = fma(q0, k2[lane], a2);
+            a3 = fma(q0, k3[lane], a3);
+            if (nc > 1) {
+                a0 = fma(q1, k0[32u + lane], a0);
+                a1 = fma(q1, k1[32u + lane], a1);
+                a2 = fma(q1, k2[32u + lane], a2);
+                a3 = fma(q1, k3[32u + lane], a3);
+            }
+            if (nc > 2) {
+                a0 = fma(q2, k0[64u + lane], a0);
+                a1 = fma(q2, k1[64u + lane], a1);
+                a2 = fma(q2, k2[64u + lane], a2);
+                a3 = fma(q2, k3[64u + lane], a3);
+            }
+            if (nc > 3) {
+                a0 = fma(q3, k0[96u + lane], a0);
+                a1 = fma(q3, k1[96u + lane], a1);
+                a2 = fma(q3, k2[96u + lane], a2);
+                a3 = fma(q3, k3[96u + lane], a3);
+            }
+            a0 = tree32(a0);
+            a1 = tree32(a1);
+            a2 = tree32(a2);
+            a3 = tree32(a3);
+            if (lane == 0) {
+                s[t] = a0 * scale;
+                if (has1) s[t1] = a1 * scale;
+                if (has2) s[t2] = a2 * scale;
+                if (has3) s[t3] = a3 * scale;
+            }
+        }
+    } else {
+        for (uint t = sgrp; t < n; t += 4) {
+            device const float *k = kh + (ulong)t * head_dim;
+            float acc = 0.0f;
+            for (uint c = 0; c < head_dim; c += 32) {
+                float qv = qh[c + lane];
+                float kv = k[c + lane];
+                acc = fma(qv, kv, acc);
+            }
+            acc = tree32(acc);
+            if (lane == 0) s[t] = acc * scale;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_device);
+
+    // ---- softmax phase ------------------------------------------------------
+    if (sgrp == 0) softmax_inv_one(s, n, aux_buf + slot, lane);
+    threadgroup_barrier(mem_flags::mem_device);
+
+    // ---- output phase + fused quantize --------------------------------------
+    device char *qout = (device char *)xq_buf + xq_off + (ulong)tok * xq_stride;
+    device float *scales = (device float *)(qout + q_dim);
+    uint nblocks = head_dim >> 5;
+    uint head_base = h * nblocks;
+    float vlast = 0.0f;
+    float inv = aux_buf[slot];
+    for (uint d = tid; d < head_dim; d += 128) {
+        float acc = 0.0f;
+        uint t = 0;
+#pragma unroll(2)
+        for (; t + 8 <= n; t += 8) {
+            float p0 = s[t] * inv;
+            float p1 = s[t + 1] * inv;
+            float p2 = s[t + 2] * inv;
+            float p3 = s[t + 3] * inv;
+            float p4 = s[t + 4] * inv;
+            float p5 = s[t + 5] * inv;
+            float p6 = s[t + 6] * inv;
+            float p7 = s[t + 7] * inv;
+            device const float *vp = vh + (ulong)t * head_dim + d;
+            float v0 = vp[0];
+            float v1 = vp[head_dim];
+            float v2 = vp[2 * head_dim];
+            float v3 = vp[3 * head_dim];
+            float v4 = vp[4 * head_dim];
+            float v5 = vp[5 * head_dim];
+            float v6 = vp[6 * head_dim];
+            float v7 = vp[7 * head_dim];
+            acc = fma(p0, v0, acc);
+            acc = fma(p1, v1, acc);
+            acc = fma(p2, v2, acc);
+            acc = fma(p3, v3, acc);
+            acc = fma(p4, v4, acc);
+            acc = fma(p5, v5, acc);
+            acc = fma(p6, v6, acc);
+            acc = fma(p7, v7, acc);
+        }
+        for (; t + 4 <= n; t += 4) {
+            float p0 = s[t] * inv;
+            float p1 = s[t + 1] * inv;
+            float p2 = s[t + 2] * inv;
+            float p3 = s[t + 3] * inv;
+            device const float *vp = vh + (ulong)t * head_dim + d;
+            float v0 = vp[0];
+            float v1 = vp[head_dim];
+            float v2 = vp[2 * head_dim];
+            float v3 = vp[3 * head_dim];
+            acc = fma(p0, v0, acc);
+            acc = fma(p1, v1, acc);
+            acc = fma(p2, v2, acc);
+            acc = fma(p3, v3, acc);
+        }
+        for (; t < n; t++) {
+            float p = s[t] * inv;
+            acc = fma(p, vh[(ulong)t * head_dim + d], acc);
+        }
+        out[d] = acc;
+        vlast = acc;
+    }
+
+    if (head_dim <= 128u) {
+        if (sgrp < nblocks) {
+            quantize_block(qout, scales, head_base + sgrp, lane, vlast);
+        }
+    } else {
+        threadgroup_barrier(mem_flags::mem_device);
+        for (uint b = sgrp; b < nblocks; b += 4) {
+            float v = out[(ulong)b * 32 + lane];
+            quantize_block(qout, scales, head_base + b, lane, v);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// GQA2 fused kernel: one threadgroup per (tok, kv_head), gqa_ratio == 2.
+// ---------------------------------------------------------------------------
+kernel void attn_decode_quantize_batch_gqa2(device const float *q_buf [[buffer(0)]],
+                                 device const float *kc_buf [[buffer(1)]],
+                                 device const float *vc_buf [[buffer(2)]],
+                                 device float *o_buf [[buffer(3)]],
+                                 device float *scr_buf [[buffer(4)]],
+                                 device float *aux_buf [[buffer(5)]],
+                                 constant ulong &q_off [[buffer(7)]],
+                                 constant ulong &kc_off [[buffer(8)]],
+                                 constant ulong &vc_off [[buffer(9)]],
+                                 constant ulong &o_off [[buffer(10)]],
+                                 constant ulong &scr_off [[buffer(11)]],
+                                 constant uint &head_dim [[buffer(12)]],
+                                 constant uint &max_seq [[buffer(13)]],
+                                 constant uint &base_pos [[buffer(14)]],
+                                 constant uint &gqa_ratio [[buffer(15)]],
+                                 constant float &scale [[buffer(16)]],
+                                 device char *xq_buf [[buffer(6)]],
+                                 constant ulong &xq_off [[buffer(17)]],
+                                 constant uint &q_dim [[buffer(18)]],
+                                 constant ulong &q_stride [[buffer(19)]],
+                                 constant ulong &o_stride [[buffer(20)]],
+                                 constant ulong &xq_stride [[buffer(21)]],
+                                 uint tg [[threadgroup_position_in_grid]],
+                                 uint tid [[thread_index_in_threadgroup]]) {
+    uint n_heads = q_dim / head_dim;
+    uint n_kv_heads = n_heads / gqa_ratio;
+    uint tok = tg / n_kv_heads;
+    uint kv_h = tg - tok * n_kv_heads;
+    uint pos = base_pos + tok;
+    uint n = pos + 1;
+    uint sgrp = tid >> 5;
+    uint lane = tid & 31;
+
+    if (gqa_ratio != 2u) {
+        // Degrade to per-head: walk this kv head's q heads one at a time with
+        // the verbatim baseline body.
+        for (uint r = 0; r < gqa_ratio; r++) {
+            uint h = kv_h * gqa_ratio + r;
+            uint slot = tok * n_heads + h;
+            attn_one_head(q_buf, kc_buf, vc_buf, o_buf, scr_buf, aux_buf,
+                          xq_buf, q_off, kc_off, vc_off, o_off, scr_off,
+                          xq_off, head_dim, max_seq, tok, h, kv_h, slot, n,
+                          scale, q_dim, q_stride, o_stride, xq_stride,
+                          tid, sgrp, lane);
+        }
+        return;
+    }
+
+    uint hA = kv_h * 2u;
+    uint hB = hA + 1u;
+    uint slotA = tok * n_heads + hA;      // == 2*tg
+    uint slotB = slotA + 1u;              // == 2*tg + 1
+
+    device const float *qhA = (device const float *)((device const char *)q_buf
+        + q_off + (ulong)tok * q_stride) + (ulong)hA * head_dim;
+    device const float *qhB = qhA + head_dim;
+    device const float *kh = (device const float *)((device const char *)kc_buf + kc_off)
+        + (ulong)kv_h * max_seq * head_dim;
+    device const float *vh = (device const float *)((device const char *)vc_buf + vc_off)
+        + (ulong)kv_h * max_seq * head_dim;
+    device float *sA = (device float *)((device char *)scr_buf + scr_off)
+        + (ulong)slotA * max_seq;
+    device float *sB = (device float *)((device char *)scr_buf + scr_off)
+        + (ulong)slotB * max_seq;
+    device float *outA = (device float *)((device char *)o_buf + o_off
+        + (ulong)tok * o_stride) + (ulong)hA * head_dim;
+    device float *outB = outA + head_dim;
+
+    // ---- score phase: k read once per (t, chunk), two independent q chains --
+    uint nc = (head_dim + 31u) >> 5;
+    if (nc <= 4) {
+        float qa0 = (lane < head_dim) ? qhA[lane] : 0.0f;
+        float qb0 = (lane < head_dim) ? qhB[lane] : 0.0f;
+        float qa1 = (nc > 1 && 32u + lane < head_dim) ? qhA[32u + lane] : 0.0f;
+        float qb1 = (nc > 1 && 32u + lane < head_dim) ? qhB[32u + lane] : 0.0f;
+        float qa2 = (nc > 2 && 64u + lane < head_dim) ? qhA[64u + lane] : 0.0f;
+        float qb2 = (nc > 2 && 64u + lane < head_dim) ? qhB[64u + lane] : 0.0f;
+        float qa3 = (nc > 3 && 96u + lane < head_dim) ? qhA[96u + lane] : 0.0f;
+        float qb3 = (nc > 3 && 96u + lane < head_dim) ? qhB[96u + lane] : 0.0f;
+        for (uint t = sgrp; t < n; t += 16) {
+            uint t1 = t + 4, t2 = t + 8, t3 = t + 12;
+            bool has1 = t1 < n, has2 = t2 < n, has3 = t3 < n;
+            device const float *k0 = kh + (ulong)t * head_dim;
+            device const float *k1 = has1 ? (kh + (ulong)t1 * head_dim) : k0;
+            device const float *k2 = has2 ? (kh + (ulong)t2 * head_dim) : k0;
+            device const float *k3 = has3 ? (kh + (ulong)t3 * head_dim) : k0;
+            float aA0 = 0.0f, aA1 = 0.0f, aA2 = 0.0f, aA3 = 0.0f;
+            float aB0 = 0.0f, aB1 = 0.0f, aB2 = 0.0f, aB3 = 0.0f;
+            {
+                float c0 = k0[lane], c1 = k1[lane], c2 = k2[lane], c3 = k3[lane];
+                aA0 = fma(qa0, c0, aA0); aA1 = fma(qa0, c1, aA1);
+                aA2 = fma(qa0, c2, aA2); aA3 = fma(qa0, c3, aA3);
+                aB0 = fma(qb0, c0, aB0); aB1 = fma(qb0, c1, aB1);
+                aB2 = fma(qb0, c2, aB2); aB3 = fma(qb0, c3, aB3);
+            }
+            if (nc > 1) {
+                float c0 = k0[32u + lane], c1 = k1[32u + lane];
+                float c2 = k2[32u + lane], c3 = k3[32u + lane];
+                aA0 = fma(qa1, c0, aA0); aA1 = fma(qa1, c1, aA1);
+                aA2 = fma(qa1, c2, aA2); aA3 = fma(qa1, c3, aA3);
+                aB0 = fma(qb1, c0, aB0); aB1 = fma(qb1, c1, aB1);
+                aB2 = fma(qb1, c2, aB2); aB3 = fma(qb1, c3, aB3);
+            }
+            if (nc > 2) {
+                float c0 = k0[64u + lane], c1 = k1[64u + lane];
+                float c2 = k2[64u + lane], c3 = k3[64u + lane];
+                aA0 = fma(qa2, c0, aA0); aA1 = fma(qa2, c1, aA1);
+                aA2 = fma(qa2, c2, aA2); aA3 = fma(qa2, c3, aA3);
+                aB0 = fma(qb2, c0, aB0); aB1 = fma(qb2, c1, aB1);
+                aB2 = fma(qb2, c2, aB2); aB3 = fma(qb2, c3, aB3);
+            }
+            if (nc > 3) {
+                float c0 = k0[96u + lane], c1 = k1[96u + lane];
+                float c2 = k2[96u + lane], c3 = k3[96u + lane];
+                aA0 = fma(qa3, c0, aA0); aA1 = fma(qa3, c1, aA1);
+                aA2 = fma(qa3, c2, aA2); aA3 = fma(qa3, c3, aA3);
+                aB0 = fma(qb3, c0, aB0); aB1 = fma(qb3, c1, aB1);
+                aB2 = fma(qb3, c2, aB2); aB3 = fma(qb3, c3, aB3);
+            }
+            aA0 = tree32(aA0); aA1 = tree32(aA1);
+            aA2 = tree32(aA2); aA3 = tree32(aA3);
+            aB0 = tree32(aB0); aB1 = tree32(aB1);
+            aB2 = tree32(aB2); aB3 = tree32(aB3);
+            if (lane == 0) {
+                sA[t] = aA0 * scale;
+                sB[t] = aB0 * scale;
+                if (has1) { sA[t1] = aA1 * scale; sB[t1] = aB1 * scale; }
+                if (has2) { sA[t2] = aA2 * scale; sB[t2] = aB2 * scale; }
+                if (has3) { sA[t3] = aA3 * scale; sB[t3] = aB3 * scale; }
+            }
+        }
+    } else {
+        for (uint t = sgrp; t < n; t += 4) {
+            device const float *k = kh + (ulong)t * head_dim;
+            float accA = 0.0f, accB = 0.0f;
+            for (uint c = 0; c < head_dim; c += 32) {
+                float kv = k[c + lane];
+                accA = fma(qhA[c + lane], kv, accA);
+                accB = fma(qhB[c + lane], kv, accB);
+            }
+            accA = tree32(accA);
+            accB = tree32(accB);
+            if (lane == 0) {
+                sA[t] = accA * scale;
+                sB[t] = accB * scale;
+            }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_device);
+
+    // ---- softmax phase: sgrp 0 -> head A, sgrp 1 -> head B (parallel) -------
+    if (sgrp == 0) {
+        softmax_inv_one(sA, n, aux_buf + slotA, lane);
+    } else if (sgrp == 1) {
+        softmax_inv_one(sB, n, aux_buf + slotB, lane);
+    }
+    threadgroup_barrier(mem_flags::mem_device);
+
+    // ---- output phase + fused quantize: v read once, two independent chains -
+    device char *qout = (device char *)xq_buf + xq_off + (ulong)tok * xq_stride;
+    device float *scales = (device float *)(qout + q_dim);
+    uint nblocks = head_dim >> 5;
+    uint head_baseA = hA * nblocks;
+    uint head_baseB = hB * nblocks;
+    float vlastA = 0.0f, vlastB = 0.0f;
+    float invA = aux_buf[slotA];
+    float invB = aux_buf[slotB];
+    for (uint d = tid; d < head_dim; d += 128) {
+        float accA = 0.0f, accB = 0.0f;
+        uint t = 0;
+#pragma unroll(2)
+        for (; t + 8 <= n; t += 8) {
+            float pA0 = sA[t] * invA, pA1 = sA[t + 1] * invA;
+            float pA2 = sA[t + 2] * invA, pA3 = sA[t + 3] * invA;
+            float pA4 = sA[t + 4] * invA, pA5 = sA[t + 5] * invA;
+            float pA6 = sA[t + 6] * invA, pA7 = sA[t + 7] * invA;
+            float pB0 = sB[t] * invB, pB1 = sB[t + 1] * invB;
+            float pB2 = sB[t + 2] * invB, pB3 = sB[t + 3] * invB;
+            float pB4 = sB[t + 4] * invB, pB5 = sB[t + 5] * invB;
+            float pB6 = sB[t + 6] * invB, pB7 = sB[t + 7] * invB;
+            device const float *vp = vh + (ulong)t * head_dim + d;
+            float v0 = vp[0];
+            float v1 = vp[head_dim];
+            float v2 = vp[2 * head_dim];
+            float v3 = vp[3 * head_dim];
+            float v4 = vp[4 * head_dim];
+            float v5 = vp[5 * head_dim];
+            float v6 = vp[6 * head_dim];
+            float v7 = vp[7 * head_dim];
+            accA = fma(pA0, v0, accA);
+            accA = fma(pA1, v1, accA);
+            accA = fma(pA2, v2, accA);
+            accA = fma(pA3, v3, accA);
+            accA = fma(pA4, v4, accA);
+            accA = fma(pA5, v5, accA);
+            accA = fma(pA6, v6, accA);
+            accA = fma(pA7, v7, accA);
+            accB = fma(pB0, v0, accB);
+            accB = fma(pB1, v1, accB);
+            accB = fma(pB2, v2, accB);
+            accB = fma(pB3, v3, accB);
+            accB = fma(pB4, v4, accB);
+            accB = fma(pB5, v5, accB);
+            accB = fma(pB6, v6, accB);
+            accB = fma(pB7, v7, accB);
+        }
+        for (; t + 4 <= n; t += 4) {
+            float pA0 = sA[t] * invA, pA1 = sA[t + 1] * invA;
+            float pA2 = sA[t + 2] * invA, pA3 = sA[t + 3] * invA;
+            float pB0 = sB[t] * invB, pB1 = sB[t + 1] * invB;
+            float pB2 = sB[t + 2] * invB, pB3 = sB[t + 3] * invB;
+            device const float *vp = vh + (ulong)t * head_dim + d;
+            float v0 = vp[0];
+            float v1 = vp[head_dim];
+            float v2 = vp[2 * head_dim];
+            float v3 = vp[3 * head_dim];
+            accA = fma(pA0, v0, accA);
+            accA = fma(pA1, v1, accA);
+            accA = fma(pA2, v2, accA);
+            accA = fma(pA3, v3, accA);
+            accB = fma(pB0, v0, accB);
+            accB = fma(pB1, v1, accB);
+            accB = fma(pB2, v2, accB);
+            accB = fma(pB3, v3, accB);
+        }
+        for (; t < n; t++) {
+            float pA = sA[t] * invA;
+            float pB = sB[t] * invB;
+            float v = vh[(ulong)t * head_dim + d];
+            accA = fma(pA, v, accA);
+            accB = fma(pB, v, accB);
+        }
+        outA[d] = accA;
+        outB[d] = accB;
+        vlastA = accA;
+        vlastB = accB;
+    }
+
+    if (head_dim <= 128u) {
+        if (sgrp < nblocks) {
+            quantize_block(qout, scales, head_baseA + sgrp, lane, vlastA);
+            quantize_block(qout, scales, head_baseB + sgrp, lane, vlastB);
+        }
+    } else {
+        threadgroup_barrier(mem_flags::mem_device);
+        for (uint b = sgrp; b < nblocks; b += 4) {
+            float vA = outA[(ulong)b * 32 + lane];
+            float vB = outB[(ulong)b * 32 + lane];
+            quantize_block(qout, scales, head_baseA + b, lane, vA);
+            quantize_block(qout, scales, head_baseB + b, lane, vB);
+        }
+    }
+}

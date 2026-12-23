@@ -1,0 +1,732 @@
+#include <metal_stdlib>
+using namespace metal;
+
+// Transposed KV-cache prototype (attention decode + KV writer).
+//
+// Layouts (element counts unchanged: kv_heads * max_seq * head_dim floats):
+//   original  : kc[kv_h][pos][head_dim]   (row-major; token t row is contiguous)
+//   transposed: kc[kv_h][head_dim][pos]   (for a fixed d, t is contiguous)
+//
+// attn_decode_quantize_t    : k stays [kv_h][pos][head_dim] (score phase reads
+//                             32 consecutive d per token -> coalesced),
+//                             v becomes [kv_h][head_dim][pos] (output phase
+//                             reads 8 consecutive t for a fixed d -> float4x2).
+// attn_decode_quantize_tkv  : k AND v both [kv_h][head_dim][pos] (comparison
+//                             only: the score phase then reads k with stride
+//                             max_seq between lanes).
+// qk_norm_rope_t / qk_norm_rope_batch_t : same arithmetic as kernels.msl,
+//                             writes v in the transposed layout, k unchanged.
+//
+// Bit-exactness: all arithmetic (operation order, fma chains, reduction trees,
+// softmax, quantize) is copied verbatim from kernels.msl; only the addresses
+// of the v (and, for _tkv, k) loads / stores change, so the values read are
+// the same float bit patterns and every output is bit-identical.
+//
+// Vector-load precondition for v: the v row pointer vc_buf + vc_off must be
+// 16-byte aligned, max_seq must be a multiple of 4 and vc_off a multiple of 16
+// (head_dim is a multiple of 32). Otherwise the scalar path is used; both
+// paths read the same floats, so results are identical.
+
+#pragma clang fp reassociate(off)
+#pragma clang fp contract(off)
+
+// ---- helpers copied verbatim from kernels.msl ------------------------------
+static inline float fast_expf(float x) {
+    const float EXP_LO = -87.3365447504000f;
+    const float EXP_HI = 88.3762626647949f;
+    float xc = fmin(fmax(x, EXP_LO), EXP_HI);
+    float t = xc * 1.4426950408889634f;
+    float n = rint(t);
+    int ni = int(n);
+    float r = fma(-n, 0.693359375f, xc);
+    r = fma(-n, -0.000212194440f, r);
+    float p = 0.0013888889225199819f;           // C6
+    p = fma(p, r, 0.008333333767950535f);       // C5
+    p = fma(p, r, 0.0416666679084301f);         // C4
+    p = fma(p, r, 0.1666666716337204f);         // C3
+    p = fma(p, r, 0.5f);                        // C2
+    p = fma(p, r, 1.0f);
+    p = fma(p, r, 1.0f);
+    float scale = as_type<float>((ni + 127) << 23);
+    float res = p * scale;
+    return (x < EXP_LO) ? 0.0f : res;
+}
+
+static inline float tree32(float acc) {
+    acc += simd_shuffle_xor(acc, ushort(8));
+    acc += simd_shuffle_xor(acc, ushort(16));
+    acc += simd_shuffle_xor(acc, ushort(4));
+    acc += simd_shuffle_xor(acc, ushort(1));
+    acc += simd_shuffle_xor(acc, ushort(2));
+    return acc;
+}
+
+static inline void quantize_block(device char *out, device float *scales,
+                                  uint block, uint lane, float v) {
+    float amax = simd_max(fabs(v));
+    float inv127 = precise::divide(1.0f, 127.0f);
+    float scale = amax * inv127;
+    if (lane == 0) scales[block] = scale;
+    int q = 0;
+    if (amax != 0.0f) {
+        float qf;
+        if (as_type<uint>(amax) < (6u << 23)) {
+            qf = precise::divide(v, amax) * 127.0f;
+        } else {
+            float invs = precise::divide(127.0f, amax);
+            qf = v * invs;
+        }
+        q = int(rint(qf));
+        q = clamp(q, -128, 127);
+    }
+    out[(ulong)block * 32 + lane] = char(q);
+}
+
+// ---- output-phase body shared by both variants -----------------------------
+// vd points at row d of the transposed v cache: v(d, t) = vd[t].
+// The accumulation order (p0..p7 ascending, then 4-group, then tail) is the
+// exact order of kernels.msl attn_decode_quantize.
+static inline float attn_out_d(device const float *vd,
+                               device const float *s, float inv, uint n,
+                               bool va) {
+    float acc = 0.0f;
+    uint t = 0;
+#pragma unroll(2)
+    for (; t + 8 <= n; t += 8) {
+        float p0 = s[t] * inv;
+        float p1 = s[t + 1] * inv;
+        float p2 = s[t + 2] * inv;
+        float p3 = s[t + 3] * inv;
+        float p4 = s[t + 4] * inv;
+        float p5 = s[t + 5] * inv;
+        float p6 = s[t + 6] * inv;
+        float p7 = s[t + 7] * inv;
+        float v0, v1, v2, v3, v4, v5, v6, v7;
+        if (va) {
+            float4 a = *(device const float4 *)(vd + t);
+            float4 b = *(device const float4 *)(vd + t + 4);
+            v0 = a.x; v1 = a.y; v2 = a.z; v3 = a.w;
+            v4 = b.x; v5 = b.y; v6 = b.z; v7 = b.w;
+        } else {
+            v0 = vd[t];     v1 = vd[t + 1]; v2 = vd[t + 2]; v3 = vd[t + 3];
+            v4 = vd[t + 4]; v5 = vd[t + 5]; v6 = vd[t + 6]; v7 = vd[t + 7];
+        }
+        acc = fma(p0, v0, acc);
+        acc = fma(p1, v1, acc);
+        acc = fma(p2, v2, acc);
+        acc = fma(p3, v3, acc);
+        acc = fma(p4, v4, acc);
+        acc = fma(p5, v5, acc);
+        acc = fma(p6, v6, acc);
+        acc = fma(p7, v7, acc);
+    }
+    for (; t + 4 <= n; t += 4) {
+        float p0 = s[t] * inv;
+        float p1 = s[t + 1] * inv;
+        float p2 = s[t + 2] * inv;
+        float p3 = s[t + 3] * inv;
+        float v0, v1, v2, v3;
+        if (va) {
+            float4 a = *(device const float4 *)(vd + t);
+            v0 = a.x; v1 = a.y; v2 = a.z; v3 = a.w;
+        } else {
+            v0 = vd[t]; v1 = vd[t + 1]; v2 = vd[t + 2]; v3 = vd[t + 3];
+        }
+        acc = fma(p0, v0, acc);
+        acc = fma(p1, v1, acc);
+        acc = fma(p2, v2, acc);
+        acc = fma(p3, v3, acc);
+    }
+    for (; t < n; t++) {
+        float p = s[t] * inv;
+        acc = fma(p, vd[t], acc);
+    }
+    return acc;
+}
+
+// ---- softmax + fused quantize tail shared by both variants -----------------
+// (verbatim from kernels.msl attn_decode_quantize)
+static inline void attn_softmax_phase(device float *s, device float *aux_buf,
+                                      uint h, uint n, uint lane) {
+    float m = 0.0f;
+    if (lane == 0) {
+        m = s[0];
+        for (uint t = 1; t < n; t++) m = fmax(m, s[t]);
+    }
+    m = simd_shuffle(m, ushort(0));
+    for (uint t = lane; t < n; t += 32) s[t] = fast_expf(s[t] - m);
+    simdgroup_barrier(mem_flags::mem_device);
+    if (lane == 0) {
+        float v90 = 0.0f, v91 = 0.0f, v92 = 0.0f, v93 = 0.0f;
+        float v100 = 0.0f, v101 = 0.0f, v102 = 0.0f, v103 = 0.0f;
+        uint c = 0;
+        for (; c + 8 <= n; c += 8) {
+            v90 += s[c];     v91 += s[c + 1]; v92 += s[c + 2]; v93 += s[c + 3];
+            v100 += s[c + 4]; v101 += s[c + 5]; v102 += s[c + 6]; v103 += s[c + 7];
+        }
+        float u0 = v90 + v100, u1 = v91 + v101, u2 = v92 + v102, u3 = v93 + v103;
+        float sum = (u0 + u1) + (u2 + u3);
+        for (uint t = c; t < n; t++) sum += s[t];
+        aux_buf[h] = precise::divide(1.0f, sum);
+    }
+}
+
+static inline void attn_quantize_phase(device char *qout, device float *out,
+                                       float vlast, uint head_dim, uint q_dim,
+                                       uint nblocks, uint head_base, uint sgrp,
+                                       uint lane) {
+    device float *scales = (device float *)(qout + q_dim);
+    if (head_dim <= 128u) {
+        if (sgrp < nblocks) {
+            quantize_block(qout, scales, head_base + sgrp, lane, vlast);
+        }
+    } else {
+        threadgroup_barrier(mem_flags::mem_device);
+        for (uint b = sgrp; b < nblocks; b += 4) {
+            float v = out[(ulong)b * 32 + lane];
+            quantize_block(qout, scales, head_base + b, lane, v);
+        }
+    }
+}
+
+// ===========================================================================
+// attn_decode_quantize_t: k row-major, v transposed [kv_h][head_dim][pos].
+// Same buffer/param table as attn_decode_quantize (kernels.msl).
+// ===========================================================================
+kernel void attn_decode_quantize_t(device const float *q_buf [[buffer(0)]],
+                                 device const float *kc_buf [[buffer(1)]],
+                                 device const float *vc_buf [[buffer(2)]],
+                                 device float *o_buf [[buffer(3)]],
+                                 device float *scr_buf [[buffer(4)]],
+                                 device float *aux_buf [[buffer(5)]],
+                                 constant ulong &q_off [[buffer(7)]],
+                                 constant ulong &kc_off [[buffer(8)]],
+                                 constant ulong &vc_off [[buffer(9)]],
+                                 constant ulong &o_off [[buffer(10)]],
+                                 constant ulong &scr_off [[buffer(11)]],
+                                 constant uint &head_dim [[buffer(12)]],
+                                 constant uint &max_seq [[buffer(13)]],
+                                 constant uint &pos [[buffer(14)]],
+                                 constant uint &gqa_ratio [[buffer(15)]],
+                                 constant float &scale [[buffer(16)]],
+                                 device char *xq_buf [[buffer(6)]],
+                                 constant ulong &xq_off [[buffer(17)]],
+                                 constant uint &q_dim [[buffer(18)]],
+                                 uint h [[threadgroup_position_in_grid]],
+                                 uint tid [[thread_index_in_threadgroup]]) {
+    uint n = pos + 1;
+    uint sgrp = tid >> 5;
+    uint lane = tid & 31;
+    uint kv_h = h / gqa_ratio;
+    device const float *qh = (device const float *)((device const char *)q_buf + q_off) + (ulong)h * head_dim;
+    // k: original row-major layout [kv_h][pos][head_dim]
+    device const float *kh = (device const float *)((device const char *)kc_buf + kc_off) + (ulong)kv_h * max_seq * head_dim;
+    // v: transposed layout [kv_h][head_dim][pos]; v(kv_h, d, t) = vh0[d * max_seq + t]
+    device const float *vh0 = (device const float *)((device const char *)vc_buf + vc_off) + (ulong)kv_h * head_dim * max_seq;
+    device float *s = (device float *)((device char *)scr_buf + scr_off) + (ulong)h * max_seq;
+    device float *out = (device float *)((device char *)o_buf + o_off) + (ulong)h * head_dim;
+
+    // ---- score phase (identical to attn_decode_quantize) --------------------
+    uint nc = (head_dim + 31u) >> 5;
+    if (nc <= 4) {
+        float q0 = (lane < head_dim) ? qh[lane] : 0.0f;
+        float q1 = (nc > 1 && 32u + lane < head_dim) ? qh[32u + lane] : 0.0f;
+        float q2 = (nc > 2 && 64u + lane < head_dim) ? qh[64u + lane] : 0.0f;
+        float q3 = (nc > 3 && 96u + lane < head_dim) ? qh[96u + lane] : 0.0f;
+        for (uint t = sgrp; t < n; t += 16) {
+            uint t1 = t + 4, t2 = t + 8, t3 = t + 12;
+            bool has1 = t1 < n, has2 = t2 < n, has3 = t3 < n;
+            device const float *k0 = kh + (ulong)t * head_dim;
+            device const float *k1 = has1 ? (kh + (ulong)t1 * head_dim) : k0;
+            device const float *k2 = has2 ? (kh + (ulong)t2 * head_dim) : k0;
+            device const float *k3 = has3 ? (kh + (ulong)t3 * head_dim) : k0;
+            float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+            a0 = fma(q0, k0[lane], a0);
+            a1 = fma(q0, k1[lane], a1);
+            a2 = fma(q0, k2[lane], a2);
+            a3 = fma(q0, k3[lane], a3);
+            if (nc > 1) {
+                a0 = fma(q1, k0[32u + lane], a0);
+                a1 = fma(q1, k1[32u + lane], a1);
+                a2 = fma(q1, k2[32u + lane], a2);
+                a3 = fma(q1, k3[32u + lane], a3);
+            }
+            if (nc > 2) {
+                a0 = fma(q2, k0[64u + lane], a0);
+                a1 = fma(q2, k1[64u + lane], a1);
+                a2 = fma(q2, k2[64u + lane], a2);
+                a3 = fma(q2, k3[64u + lane], a3);
+            }
+            if (nc > 3) {
+                a0 = fma(q3, k0[96u + lane], a0);
+                a1 = fma(q3, k1[96u + lane], a1);
+                a2 = fma(q3, k2[96u + lane], a2);
+                a3 = fma(q3, k3[96u + lane], a3);
+            }
+            a0 = tree32(a0);
+            a1 = tree32(a1);
+            a2 = tree32(a2);
+            a3 = tree32(a3);
+            if (lane == 0) {
+                s[t] = a0 * scale;
+                if (has1) s[t1] = a1 * scale;
+                if (has2) s[t2] = a2 * scale;
+                if (has3) s[t3] = a3 * scale;
+            }
+        }
+    } else {
+        for (uint t = sgrp; t < n; t += 4) {
+            device const float *k = kh + (ulong)t * head_dim;
+            float acc = 0.0f;
+            for (uint c = 0; c < head_dim; c += 32) {
+                float qv = qh[c + lane];
+                float kv = k[c + lane];
+                acc = fma(qv, kv, acc);
+            }
+            acc = tree32(acc);
+            if (lane == 0) s[t] = acc * scale;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_device);
+
+    // ---- softmax phase -------------------------------------------------------
+    if (sgrp == 0) {
+        attn_softmax_phase(s, aux_buf, h, n, lane);
+    }
+    threadgroup_barrier(mem_flags::mem_device);
+
+    // ---- output phase (transposed v, vector loads) + fused quantize ---------
+    device char *qout = (device char *)xq_buf + xq_off;
+    uint nblocks = head_dim >> 5;
+    uint head_base = h * nblocks;
+    float vlast = 0.0f;
+    float inv = aux_buf[h];
+    bool va = ((max_seq & 3u) == 0u) && ((vc_off & 15ul) == 0ul);
+    for (uint d = tid; d < head_dim; d += 128) {
+        device const float *vd = vh0 + (ulong)d * max_seq;
+        float acc = attn_out_d(vd, s, inv, n, va);
+        out[d] = acc;
+        vlast = acc;
+    }
+    attn_quantize_phase(qout, out, vlast, head_dim, q_dim, nblocks, head_base, sgrp, lane);
+}
+
+// ===========================================================================
+// attn_decode_quantize_tkv: k AND v transposed [kv_h][head_dim][pos].
+// Comparison variant: score phase reads k with stride max_seq between lanes.
+// ===========================================================================
+kernel void attn_decode_quantize_tkv(device const float *q_buf [[buffer(0)]],
+                                 device const float *kc_buf [[buffer(1)]],
+                                 device const float *vc_buf [[buffer(2)]],
+                                 device float *o_buf [[buffer(3)]],
+                                 device float *scr_buf [[buffer(4)]],
+                                 device float *aux_buf [[buffer(5)]],
+                                 constant ulong &q_off [[buffer(7)]],
+                                 constant ulong &kc_off [[buffer(8)]],
+                                 constant ulong &vc_off [[buffer(9)]],
+                                 constant ulong &o_off [[buffer(10)]],
+                                 constant ulong &scr_off [[buffer(11)]],
+                                 constant uint &head_dim [[buffer(12)]],
+                                 constant uint &max_seq [[buffer(13)]],
+                                 constant uint &pos [[buffer(14)]],
+                                 constant uint &gqa_ratio [[buffer(15)]],
+                                 constant float &scale [[buffer(16)]],
+                                 device char *xq_buf [[buffer(6)]],
+                                 constant ulong &xq_off [[buffer(17)]],
+                                 constant uint &q_dim [[buffer(18)]],
+                                 uint h [[threadgroup_position_in_grid]],
+                                 uint tid [[thread_index_in_threadgroup]]) {
+    uint n = pos + 1;
+    uint sgrp = tid >> 5;
+    uint lane = tid & 31;
+    uint kv_h = h / gqa_ratio;
+    device const float *qh = (device const float *)((device const char *)q_buf + q_off) + (ulong)h * head_dim;
+    // k and v both [kv_h][head_dim][pos]: x(kv_h, d, t) = xh0[d * max_seq + t]
+    device const float *kh0 = (device const float *)((device const char *)kc_buf + kc_off) + (ulong)kv_h * head_dim * max_seq;
+    device const float *vh0 = (device const float *)((device const char *)vc_buf + vc_off) + (ulong)kv_h * head_dim * max_seq;
+    device float *s = (device float *)((device char *)scr_buf + scr_off) + (ulong)h * max_seq;
+    device float *out = (device float *)((device char *)o_buf + o_off) + (ulong)h * head_dim;
+
+    // ---- score phase: same arithmetic, transposed k addresses ---------------
+    // lane owns d = lane + 32*c; its k row starts at kh0 + lane*max_seq, and
+    // chunk c is at + 32*c*max_seq.
+    uint nc = (head_dim + 31u) >> 5;
+    ulong ms = (ulong)max_seq;
+    if (nc <= 4) {
+        float q0 = (lane < head_dim) ? qh[lane] : 0.0f;
+        float q1 = (nc > 1 && 32u + lane < head_dim) ? qh[32u + lane] : 0.0f;
+        float q2 = (nc > 2 && 64u + lane < head_dim) ? qh[64u + lane] : 0.0f;
+        float q3 = (nc > 3 && 96u + lane < head_dim) ? qh[96u + lane] : 0.0f;
+        device const float *krow = kh0 + (ulong)(lane < head_dim ? lane : 0u) * ms;
+        for (uint t = sgrp; t < n; t += 16) {
+            uint t1 = t + 4, t2 = t + 8, t3 = t + 12;
+            bool has1 = t1 < n, has2 = t2 < n, has3 = t3 < n;
+            device const float *k0 = krow + t;
+            device const float *k1 = has1 ? (krow + t1) : k0;
+            device const float *k2 = has2 ? (krow + t2) : k0;
+            device const float *k3 = has3 ? (krow + t3) : k0;
+            float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+            a0 = fma(q0, k0[0], a0);
+            a1 = fma(q0, k1[0], a1);
+            a2 = fma(q0, k2[0], a2);
+            a3 = fma(q0, k3[0], a3);
+            if (nc > 1) {
+                ulong o1 = 32ul * ms;
+                a0 = fma(q1, k0[o1], a0);
+                a1 = fma(q1, k1[o1], a1);
+                a2 = fma(q1, k2[o1], a2);
+                a3 = fma(q1, k3[o1], a3);
+            }
+            if (nc > 2) {
+                ulong o2 = 64ul * ms;
+                a0 = fma(q2, k0[o2], a0);
+                a1 = fma(q2, k1[o2], a1);
+                a2 = fma(q2, k2[o2], a2);
+                a3 = fma(q2, k3[o2], a3);
+            }
+            if (nc > 3) {
+                ulong o3 = 96ul * ms;
+                a0 = fma(q3, k0[o3], a0);
+                a1 = fma(q3, k1[o3], a1);
+                a2 = fma(q3, k2[o3], a2);
+                a3 = fma(q3, k3[o3], a3);
+            }
+            a0 = tree32(a0);
+            a1 = tree32(a1);
+            a2 = tree32(a2);
+            a3 = tree32(a3);
+            if (lane == 0) {
+                s[t] = a0 * scale;
+                if (has1) s[t1] = a1 * scale;
+                if (has2) s[t2] = a2 * scale;
+                if (has3) s[t3] = a3 * scale;
+            }
+        }
+    } else {
+        for (uint t = sgrp; t < n; t += 4) {
+            float acc = 0.0f;
+            for (uint c = 0; c < head_dim; c += 32) {
+                float qv = qh[c + lane];
+                float kv = kh0[(ulong)(c + lane) * ms + t];
+                acc = fma(qv, kv, acc);
+            }
+            acc = tree32(acc);
+            if (lane == 0) s[t] = acc * scale;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_device);
+
+    // ---- softmax phase -------------------------------------------------------
+    if (sgrp == 0) {
+        attn_softmax_phase(s, aux_buf, h, n, lane);
+    }
+    threadgroup_barrier(mem_flags::mem_device);
+
+    // ---- output phase (transposed v, vector loads) + fused quantize ---------
+    device char *qout = (device char *)xq_buf + xq_off;
+    uint nblocks = head_dim >> 5;
+    uint head_base = h * nblocks;
+    float vlast = 0.0f;
+    float inv = aux_buf[h];
+    bool va = ((max_seq & 3u) == 0u) && ((vc_off & 15ul) == 0ul);
+    for (uint d = tid; d < head_dim; d += 128) {
+        device const float *vd = vh0 + (ulong)d * max_seq;
+        float acc = attn_out_d(vd, s, inv, n, va);
+        out[d] = acc;
+        vlast = acc;
+    }
+    attn_quantize_phase(qout, out, vlast, head_dim, q_dim, nblocks, head_base, sgrp, lane);
+}
+
+// ===========================================================================
+// qk_norm_rope_t: same arithmetic as qk_norm_rope (kernels.msl); k is stored
+// row-major [kv_h][pos][head_dim] (unchanged), v is stored transposed
+// [kv_h][head_dim][pos] (v(kh, d, pos) = vc0[d * max_seq + pos]).
+// ===========================================================================
+static inline void qk_norm_rope_head_t(device float *q_buf,
+                                       device float *k_buf,
+                                       device const float *v_buf,
+                                       device const float *qn_buf,
+                                       device const float *kn_buf,
+                                       device const float *cos_buf,
+                                       device const float *sin_buf,
+                                       device float *kc_buf,
+                                       device float *vc_buf,
+                                       ulong q_off, ulong k_off, ulong v_off,
+                                       ulong qn_off, ulong kn_off,
+                                       ulong cos_off, ulong sin_off,
+                                       ulong kc_off, ulong vc_off,
+                                       uint head_dim, uint n_heads, uint n_kv_heads,
+                                       uint max_seq, uint pos, float eps,
+                                       uint h, uint lane) {
+    bool is_k = h >= n_heads;
+    uint kh = is_k ? (h - n_heads) : h;
+    device float *x = (device float *)((device char *)(is_k ? k_buf : q_buf) + (is_k ? k_off : q_off)) + (ulong)kh * head_dim;
+    device const float *w = (device const float *)((device const char *)(is_k ? kn_buf : qn_buf) + (is_k ? kn_off : qn_off));
+    device const float *cos_t = (device const float *)((device const char *)cos_buf + cos_off);
+    device const float *sin_t = (device const float *)((device const char *)sin_buf + sin_off);
+    uint hd2 = head_dim >> 1;
+    if (head_dim == 128) {
+        float x0 = x[lane], x1 = x[lane + 32], x2 = x[lane + 64], x3 = x[lane + 96];
+        float w0 = w[lane], w1 = w[lane + 32], w2 = w[lane + 64], w3 = w[lane + 96];
+        float c0 = cos_t[lane], s0 = sin_t[lane];
+        float c1 = cos_t[lane + 32], s1 = sin_t[lane + 32];
+        float acc = 0.0f;
+        acc = fma(x0, x0, acc);
+        acc = fma(x1, x1, acc);
+        acc = fma(x2, x2, acc);
+        acc = fma(x3, x3, acc);
+        float sum = tree32(acc);
+        float inv = precise::divide(1.0f, precise::sqrt(precise::divide(sum, float(head_dim)) + eps));
+        float a0 = (x0 * inv) * w0;
+        float b0 = (x2 * inv) * w2;
+        float ac0 = a0 * c0;
+        float bc0 = b0 * c0;
+        float lo0 = fma(-b0, s0, ac0);
+        float hi0 = fma(a0, s0, bc0);
+        float a1 = (x1 * inv) * w1;
+        float b1 = (x3 * inv) * w3;
+        float ac1 = a1 * c1;
+        float bc1 = b1 * c1;
+        float lo1 = fma(-b1, s1, ac1);
+        float hi1 = fma(a1, s1, bc1);
+        x[lane] = lo0;
+        x[lane + 64] = hi0;
+        x[lane + 32] = lo1;
+        x[lane + 96] = hi1;
+        if (is_k) {
+            device float *kc = (device float *)((device char *)kc_buf + kc_off) + ((ulong)kh * max_seq + pos) * head_dim;
+            device float *vc0 = (device float *)((device char *)vc_buf + vc_off) + (ulong)kh * head_dim * max_seq;
+            device const float *v = (device const float *)((device const char *)v_buf + v_off) + (ulong)kh * head_dim;
+            float v0 = v[lane], v1 = v[lane + 32], v2 = v[lane + 64], v3 = v[lane + 96];
+            kc[lane] = lo0;
+            kc[lane + 64] = hi0;
+            kc[lane + 32] = lo1;
+            kc[lane + 96] = hi1;
+            ulong ms = (ulong)max_seq;
+            vc0[(ulong)lane * ms + pos] = v0;
+            vc0[(ulong)(lane + 32) * ms + pos] = v1;
+            vc0[(ulong)(lane + 64) * ms + pos] = v2;
+            vc0[(ulong)(lane + 96) * ms + pos] = v3;
+        }
+    } else {
+        float acc = 0.0f;
+        for (uint i = lane; i < head_dim; i += 32) {
+            float v = x[i];
+            acc = fma(v, v, acc);
+        }
+        float sum = tree32(acc);
+        float inv = precise::divide(1.0f, precise::sqrt(precise::divide(sum, float(head_dim)) + eps));
+        device float *kc = (device float *)((device char *)kc_buf + kc_off) + ((ulong)kh * max_seq + pos) * head_dim;
+        device float *vc0 = (device float *)((device char *)vc_buf + vc_off) + (ulong)kh * head_dim * max_seq;
+        device const float *v = (device const float *)((device const char *)v_buf + v_off) + (ulong)kh * head_dim;
+        for (uint i = lane; i < hd2; i += 32) {
+            float a = (x[i] * inv) * w[i];
+            float b = (x[i + hd2] * inv) * w[i + hd2];
+            float c = cos_t[i];
+            float s = sin_t[i];
+            float ac = a * c;
+            float bc = b * c;
+            float lo = fma(-b, s, ac);
+            float hi = fma(a, s, bc);
+            x[i] = lo;
+            x[i + hd2] = hi;
+            if (is_k) {
+                kc[i] = lo;
+                kc[i + hd2] = hi;
+                vc0[(ulong)i * max_seq + pos] = v[i];
+                vc0[(ulong)(i + hd2) * max_seq + pos] = v[i + hd2];
+            }
+        }
+    }
+}
+
+kernel void qk_norm_rope_t(device float *q_buf [[buffer(0)]],
+                            device float *k_buf [[buffer(1)]],
+                            device const float *v_buf [[buffer(2)]],
+                            device const float *qn_buf [[buffer(3)]],
+                            device const float *kn_buf [[buffer(4)]],
+                            device const float *cos_buf [[buffer(5)]],
+                            device const float *sin_buf [[buffer(6)]],
+                            device float *kc_buf [[buffer(7)]],
+                            device float *vc_buf [[buffer(8)]],
+                            constant ulong &q_off [[buffer(9)]],
+                            constant ulong &k_off [[buffer(10)]],
+                            constant ulong &v_off [[buffer(11)]],
+                            constant ulong &qn_off [[buffer(12)]],
+                            constant ulong &kn_off [[buffer(13)]],
+                            constant ulong &cos_off [[buffer(14)]],
+                            constant ulong &sin_off [[buffer(15)]],
+                            constant ulong &kc_off [[buffer(16)]],
+                            constant ulong &vc_off [[buffer(17)]],
+                            constant uint &head_dim [[buffer(18)]],
+                            constant uint &n_heads [[buffer(19)]],
+                            constant uint &n_kv_heads [[buffer(20)]],
+                            constant uint &max_seq [[buffer(21)]],
+                            constant uint &pos [[buffer(22)]],
+                            constant float &eps [[buffer(23)]],
+                            uint h [[threadgroup_position_in_grid]],
+                            uint lane [[thread_index_in_threadgroup]]) {
+    qk_norm_rope_head_t(q_buf, k_buf, v_buf, qn_buf, kn_buf, cos_buf, sin_buf,
+                        kc_buf, vc_buf, q_off, k_off, v_off, qn_off, kn_off,
+                        cos_off, sin_off, kc_off, vc_off, head_dim, n_heads,
+                        n_kv_heads, max_seq, pos, eps, h, lane);
+}
+
+// ===========================================================================
+// qk_norm_rope_batch_t: batch version, same change as qk_norm_rope_t.
+// ===========================================================================
+static inline void qkb_head_t(device float *q_buf,
+                              device float *k_buf,
+                              device const float *v_buf,
+                              device const float *qn_buf,
+                              device const float *kn_buf,
+                              device const float *cos_buf,
+                              device const float *sin_buf,
+                              device float *kc_buf,
+                              device float *vc_buf,
+                              ulong q_off, ulong k_off, ulong v_off,
+                              ulong qn_off, ulong kn_off,
+                              ulong cos_off, ulong sin_off,
+                              ulong kc_off, ulong vc_off,
+                              uint head_dim, uint n_heads, uint n_kv_heads,
+                              uint max_seq, uint base_pos,
+                              uint q_stride, uint kv_stride, uint cs_stride,
+                              float eps, uint tok, uint h, uint lane) {
+    bool is_k = h >= n_heads;
+    uint kh = is_k ? (h - n_heads) : h;
+    device float *x = (device float *)((device char *)(is_k ? k_buf : q_buf) + (is_k ? k_off : q_off))
+                      + (ulong)tok * (is_k ? kv_stride : q_stride) + (ulong)kh * head_dim;
+    device const float *w = (device const float *)((device const char *)(is_k ? kn_buf : qn_buf)
+                                                   + (is_k ? kn_off : qn_off));
+    device const float *cos_t = (device const float *)((device const char *)cos_buf + cos_off)
+                                + (ulong)tok * cs_stride;
+    device const float *sin_t = (device const float *)((device const char *)sin_buf + sin_off)
+                                + (ulong)tok * cs_stride;
+    uint pos = base_pos + tok;
+    uint hd2 = head_dim >> 1;
+    ulong ms = (ulong)max_seq;
+    if (head_dim == 128) {
+        float x0 = x[lane], x1 = x[lane + 32], x2 = x[lane + 64], x3 = x[lane + 96];
+        float w0 = w[lane], w1 = w[lane + 32], w2 = w[lane + 64], w3 = w[lane + 96];
+        float c0 = cos_t[lane], s0 = sin_t[lane];
+        float c1 = cos_t[lane + 32], s1 = sin_t[lane + 32];
+        device float *kc = kc_buf;
+        device float *vc0 = vc_buf;
+        if (is_k) {
+            device const float *v = (device const float *)((device const char *)v_buf + v_off)
+                                    + (ulong)tok * kv_stride + (ulong)kh * head_dim;
+            float v0 = v[lane], v1 = v[lane + 32], v2 = v[lane + 64], v3 = v[lane + 96];
+            kc = (device float *)((device char *)kc_buf + kc_off) + ((ulong)kh * max_seq + pos) * head_dim;
+            vc0 = (device float *)((device char *)vc_buf + vc_off) + (ulong)kh * head_dim * max_seq;
+            vc0[(ulong)lane * ms + pos] = v0;
+            vc0[(ulong)(lane + 32) * ms + pos] = v1;
+            vc0[(ulong)(lane + 64) * ms + pos] = v2;
+            vc0[(ulong)(lane + 96) * ms + pos] = v3;
+        }
+        float acc = 0.0f;
+        acc = fma(x0, x0, acc);
+        acc = fma(x1, x1, acc);
+        acc = fma(x2, x2, acc);
+        acc = fma(x3, x3, acc);
+        float sum = tree32(acc);
+        float mean = precise::divide(sum, 128.0f);
+        float inv = precise::divide(1.0f, precise::sqrt(mean + eps));
+        float a0 = (x0 * inv) * w0;
+        float b0 = (x2 * inv) * w2;
+        float ac0 = a0 * c0;
+        float bc0 = b0 * c0;
+        float lo0 = fma(-b0, s0, ac0);
+        float hi0 = fma(a0, s0, bc0);
+        float a1 = (x1 * inv) * w1;
+        float b1 = (x3 * inv) * w3;
+        float ac1 = a1 * c1;
+        float bc1 = b1 * c1;
+        float lo1 = fma(-b1, s1, ac1);
+        float hi1 = fma(a1, s1, bc1);
+        x[lane] = lo0;
+        x[lane + 64] = hi0;
+        x[lane + 32] = lo1;
+        x[lane + 96] = hi1;
+        if (is_k) {
+            kc[lane] = lo0;
+            kc[lane + 64] = hi0;
+            kc[lane + 32] = lo1;
+            kc[lane + 96] = hi1;
+        }
+    } else {
+        float acc = 0.0f;
+        for (uint i = lane; i < head_dim; i += 32) {
+            float v = x[i];
+            acc = fma(v, v, acc);
+        }
+        float sum = tree32(acc);
+        float inv = precise::divide(1.0f, precise::sqrt(precise::divide(sum, float(head_dim)) + eps));
+        device float *kc = kc_buf;
+        device float *vc0 = vc_buf;
+        device const float *v = v_buf;
+        if (is_k) {
+            kc = (device float *)((device char *)kc_buf + kc_off) + ((ulong)kh * max_seq + pos) * head_dim;
+            vc0 = (device float *)((device char *)vc_buf + vc_off) + (ulong)kh * head_dim * max_seq;
+            v = (device const float *)((device const char *)v_buf + v_off)
+                + (ulong)tok * kv_stride + (ulong)kh * head_dim;
+        }
+        for (uint i = lane; i < hd2; i += 32) {
+            float a = (x[i] * inv) * w[i];
+            float b = (x[i + hd2] * inv) * w[i + hd2];
+            float c = cos_t[i];
+            float s = sin_t[i];
+            float ac = a * c;
+            float bc = b * c;
+            float lo = fma(-b, s, ac);
+            float hi = fma(a, s, bc);
+            x[i] = lo;
+            x[i + hd2] = hi;
+            if (is_k) {
+                kc[i] = lo;
+                kc[i + hd2] = hi;
+                vc0[(ulong)i * ms + pos] = v[i];
+                vc0[(ulong)(i + hd2) * ms + pos] = v[i + hd2];
+            }
+        }
+    }
+}
+
+kernel void qk_norm_rope_batch_t(device float *q_buf [[buffer(0)]],
+                                  device float *k_buf [[buffer(1)]],
+                                  device const float *v_buf [[buffer(2)]],
+                                  device const float *qn_buf [[buffer(3)]],
+                                  device const float *kn_buf [[buffer(4)]],
+                                  device const float *cos_buf [[buffer(5)]],
+                                  device const float *sin_buf [[buffer(6)]],
+                                  device float *kc_buf [[buffer(7)]],
+                                  device float *vc_buf [[buffer(8)]],
+                                  constant ulong &q_off [[buffer(9)]],
+                                  constant ulong &k_off [[buffer(10)]],
+                                  constant ulong &v_off [[buffer(11)]],
+                                  constant ulong &qn_off [[buffer(12)]],
+                                  constant ulong &kn_off [[buffer(13)]],
+                                  constant ulong &cos_off [[buffer(14)]],
+                                  constant ulong &sin_off [[buffer(15)]],
+                                  constant ulong &kc_off [[buffer(16)]],
+                                  constant ulong &vc_off [[buffer(17)]],
+                                  constant uint &head_dim [[buffer(18)]],
+                                  constant uint &n_heads [[buffer(19)]],
+                                  constant uint &n_kv_heads [[buffer(20)]],
+                                  constant uint &max_seq [[buffer(21)]],
+                                  constant uint &base_pos [[buffer(22)]],
+                                  constant uint &q_stride [[buffer(23)]],
+                                  constant uint &kv_stride [[buffer(24)]],
+                                  constant uint &cs_stride [[buffer(25)]],
+                                  constant float &eps [[buffer(26)]],
+                                  uint tg [[threadgroup_position_in_grid]],
+                                  uint lane [[thread_index_in_threadgroup]]) {
+    uint H = n_heads + n_kv_heads;
+    uint tok = tg / H;
+    uint h = tg - tok * H;
+    qkb_head_t(q_buf, k_buf, v_buf, qn_buf, kn_buf, cos_buf, sin_buf,
+               kc_buf, vc_buf, q_off, k_off, v_off, qn_off, kn_off,
+               cos_off, sin_off, kc_off, vc_off, head_dim, n_heads,
+               n_kv_heads, max_seq, base_pos, q_stride, kv_stride,
+               cs_stride, eps, tok, h, lane);
+}
