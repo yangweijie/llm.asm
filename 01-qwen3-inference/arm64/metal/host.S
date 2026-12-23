@@ -92,6 +92,7 @@ s_k_attnb: .asciz "attn_decode_quantize_batch"
 s_k_gemv_x4_16b: .asciz "gemv_q8_0_x4_16b"
 s_k_gemv_q4_x4_w8: .asciz "gemv_q4_0_x4_w8"
 s_k_attnq_gqa2: .asciz "attn_decode_quantize_gqa2_t256"
+s_k_gemv_q4k: .asciz "gemv_q4_k"
 s_k_gemv_q4_x4: .asciz "gemv_q4_0_x4"
 s_k_rrq: .asciz "residual_rmsnorm_quantize_128"
 s_k_smq: .asciz "silu_mul_quantize"
@@ -125,7 +126,7 @@ m_q4_mask:      .quad 0
 m_device:       .quad 0
 m_queue:        .quad 0
 m_lib:          .quad 0
-m_pso:          .quad 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+m_pso:          .quad 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
 m_model_buf:    .quad 0
 m_arena_buf:    .quad 0
 m_aux_buf:      .quad 0
@@ -164,7 +165,7 @@ pso_names:
     .quad s_k_gemv, s_k_rms, s_k_rope, s_k_kv, s_k_attn, s_k_silu, s_k_vec, s_k_quant, s_k_rq, s_k_qk
     .quad s_k_rq_rows, s_k_gemv_x4, s_k_q_batch, s_k_silu_b, s_k_qk_b, s_k_argmax, s_k_gemv_q4
     .quad s_k_gemv_q4_x4, s_k_rrq, s_k_smq, s_k_gemv_q4_16b, s_k_attnq, s_k_smq_b, s_k_rrq_b, s_k_attnb
-    .quad s_k_gemv_x4_16b, s_k_gemv_q4_x4_w8, s_k_attnq_gqa2
+    .quad s_k_gemv_x4_16b, s_k_gemv_q4_x4_w8, s_k_attnq_gqa2, s_k_gemv_q4k
 
 // buffer handle tables (filled by metal_init)
 b_gemv:     .quad 0, 0, 0               // model, arena, arena
@@ -572,7 +573,7 @@ metal_init:
     addr x23, m_pso
     mov  x24, xzr
 .Lmi_pso:
-    cmp  x24, #28
+    cmp  x24, #29
     b.hs .Lmi_pso_done
     ldr  x21, [x22, x24, lsl #3]
     SEL  x9, s_sel_stringWithUTF8String
@@ -608,15 +609,6 @@ metal_init:
     ldr  w9, [x19, #CTX_Q4_MASK]
     addr x10, m_q4_mask
     str  w9, [x10]
-    ldr  w9, [x19, #CTX_Q4_TYPE]
-    cmp  w9, #2
-    b.ne .Lmi_not_q4k
-    mov  x0, #2
-    addr x1, msg_q4k
-    bl   write_cstr
-    mov  x0, #3
-    bl   die
-.Lmi_not_q4k:
     addr x10, m_model_base
     ldr  x8, [x19, #CTX_MMAP_BASE]
     str  x8, [x10]
@@ -1261,6 +1253,21 @@ k_gemv_q4:
     str  x3, [x10, #48]
     str  x4, [x10, #64]
     addr x10, g_gemv
+    ldr  w11, [x19, #CTX_Q4_TYPE]
+    cmp  w11, #2
+    b.ne .Lgq4_q40
+    cmp  w5, #7
+    beq .Lgq4_q40                  /* tied embed / LM head stays Q4_0 */
+    add  x11, x4, #3
+    lsr  x11, x11, #2              /* ceil(rows / 4), same as gemv_q4_0 8b */
+    mov  x12, #512
+    cmp  x11, x12
+    csel x11, x11, x12, lo
+    str  x11, [x10]
+    addr x10, m_pso
+    ldr  x0, [x10, #224]           /* pso[28] gemv_q4_k */
+    b    .Lgq4_go
+.Lgq4_q40:
     mov  x12, #512
     cmp  x4, #32768
     b.hs .Lgq4_16b
@@ -2279,6 +2286,23 @@ metal_prefill:
     subs x23, x23, #1
     b.ne .Lpf_cs
 
+    // Q4_K layer weights: no batched kernels -> 4 single-token forwards
+    ldr  w8, [x19, #CTX_Q4_TYPE]
+    cmp  w8, #2
+    b.ne .Lpf_batch_path
+    ldr  x22, [sp, #V_TOKEN]
+    ldr  x23, [sp, #V_POS]
+    mov  x24, #4
+.Lpf_single:
+    ldr  w0, [x22], #4
+    mov  x1, x23
+    mov  x2, #0
+    bl   transformer_forward
+    add  x23, x23, #1
+    subs x24, x24, #1
+    b.ne .Lpf_single
+    b    .Lpf_ret
+.Lpf_batch_path:
     // one command buffer for the whole chunk
     bl   cb_begin
     // layer 0 in-norm (no residual yet)
