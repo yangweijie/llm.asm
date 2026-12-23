@@ -70,6 +70,10 @@ def _send(obj, sel, restype, argtypes, *args):
     return fn(obj, _sel(sel), *args)
 
 
+def _bind(sel, restype, argtypes):
+    return (ctypes.CFUNCTYPE(restype, c_void_p, c_void_p, *argtypes)(_msg_addr), _sel(sel))
+
+
 def _nsstr(text):
     return _send(_objc.objc_getClass(b"NSString"), "stringWithUTF8String:",
                  c_void_p, [c_char_p], text.encode())
@@ -91,6 +95,11 @@ class M4Metal:
         self._pso, self._keep = {}, []
         self._cmd = self._enc = None
         self.dispatches = 0
+        # pre-bound objc_msgSend pairs for the hot encode path
+        self._b_pso = _bind("setComputePipelineState:", None, [c_void_p])
+        self._b_buf = _bind("setBuffer:offset:atIndex:", None, [c_void_p, c_uint64, c_uint64])
+        self._b_bytes = _bind("setBytes:length:atIndex:", None, [c_void_p, c_uint64, c_uint64])
+        self._b_disp = _bind("dispatchThreadgroups:threadsPerThreadgroup:", None, [MTLSize, MTLSize])
 
     def _pipeline(self, name):
         pso = self._pso.get(name)
@@ -147,17 +156,22 @@ class M4Metal:
                 grid, threads = ((n + 63) // 64, 1, 1), (64, 1, 1)
             else:
                 threads = (1, 1, 1)
-        _send(self._enc, "setComputePipelineState:", None, [c_void_p], self._pipeline(name))
-        for j, buf in enumerate(buffers):
-            off = 0 if offsets is None else offsets[j]
-            _send(self._enc, "setBuffer:offset:atIndex:", None, [c_void_p, c_uint64, c_uint64],
-                  buf, off, j)
+        enc = self._enc
+        fn, sel = self._b_pso
+        fn(enc, sel, self._pipeline(name))
+        fn, sel = self._b_buf
+        if offsets is None:
+            for j, buf in enumerate(buffers):
+                fn(enc, sel, buf, 0, j)
+        else:
+            for j, buf in enumerate(buffers):
+                fn(enc, sel, buf, offsets[j], j)
+        fn, sel = self._b_bytes
         base = len(buffers)
         for j, value in enumerate(params):
-            _send(self._enc, "setBytes:length:atIndex:", None, [c_void_p, c_uint64, c_uint64],
-                  cast(byref(value), c_void_p), sizeof(value), base + j)
-        _send(self._enc, "dispatchThreadgroups:threadsPerThreadgroup:", None, [MTLSize, MTLSize],
-              MTLSize(*grid), MTLSize(*threads))
+            fn(enc, sel, cast(byref(value), c_void_p), sizeof(value), base + j)
+        fn, sel = self._b_disp
+        fn(enc, sel, MTLSize(*grid), MTLSize(*threads))
         self.dispatches += 1
 
     def commit(self):
