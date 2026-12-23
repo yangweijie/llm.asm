@@ -999,8 +999,9 @@ class Qwen4Metal:
         g.encode("q4_rmsnorm_shared_w", [b["e"], W70, b["e2"]],
                  [c_uint(2048), c_float(self.EPS)], [1, 1, 1], offsets=[0, o70, 0], threads=(32, 1, 1))
         W71, o71 = self._wbuf(71, 40)
-        g.encode("q4_hc_norm4", [res_buf, W71, b["h2"]],
-                 [c_uint(2048), c_float(self.EPS)], [4, 1, 1], offsets=[0, o71, 0])
+        g.encode("q4_hc_norm4_w", [res_buf, W71, b["h2"]],
+                 [c_uint(2048), c_float(self.EPS)], [4, 1, 1], threads=(32, 1, 1),
+                 offsets=[0, o71, 0])
         g.encode("q4_mtp_pack_eh", [b["e2"], b["h2"], b["mtp_eh"]],
                  [c_uint(2048)], [4 * 4096, 1, 1])
         # eh_proj [K=4096, N=2048] is shared by all 4 streams
