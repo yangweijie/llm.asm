@@ -244,3 +244,156 @@ kernel void q4_gemv(
     }
     out[r] = acc;
 }
+
+// ---------------------------------------------------------------------------
+// Activation / normalization / hyper-connection kernels (M8.2b).
+// All kernels keep sequential per-row accumulation order to match q4exp.S.
+// ---------------------------------------------------------------------------
+
+static inline float q4_fast_expf(float x) {
+    const float EXP_LO = -87.3365447504000f;
+    const float EXP_HI = 88.3762626647949f;
+    float xc = fmin(fmax(x, EXP_LO), EXP_HI);
+    float t = xc * 1.4426950408889634f;
+    float n = rint(t);
+    float r = fma(-n, 0.693359375f, xc);
+    r = fma(-n, -0.000212194440f, r);
+    float p = 0.0013888889225199819f;
+    p = fma(p, r, 0.008333333767950535f);
+    p = fma(p, r, 0.041666638167957672f);
+    p = fma(p, r, 0.16666665162732318f);
+    p = fma(p, r, 0.5f);
+    p = fma(p, r, 1.0f);
+    p = fma(p, r, 1.0f);
+    return ldexp(p, int(n));
+}
+
+static inline float q4_sigmoid(float x) {
+    return 1.0f / (1.0f + q4_fast_expf(-x));
+}
+
+static inline float q4_softplus(float x) {
+    return (x > 20.0f) ? x : log(1.0f + q4_fast_expf(fmin(x, 20.0f)));
+}
+
+kernel void q4_vec_silu(device const float *x [[buffer(0)]], device float *out [[buffer(1)]],
+                        constant uint &n [[buffer(2)]], uint i [[thread_position_in_grid]]) {
+    if (i >= n) return;
+    float v = x[i];
+    out[i] = v * q4_sigmoid(v);
+}
+
+kernel void q4_vec_sigmoid(device const float *x [[buffer(0)]], device float *out [[buffer(1)]],
+                           constant uint &n [[buffer(2)]], uint i [[thread_position_in_grid]]) {
+    if (i >= n) return;
+    out[i] = q4_sigmoid(x[i]);
+}
+
+kernel void q4_vec_softplus(device const float *x [[buffer(0)]], device float *out [[buffer(1)]],
+                            constant uint &n [[buffer(2)]], uint i [[thread_position_in_grid]]) {
+    if (i >= n) return;
+    out[i] = q4_softplus(x[i]);
+}
+
+kernel void q4_hc_scale4(device float *v [[buffer(0)]], constant uint &n [[buffer(1)]],
+                         constant float &s [[buffer(2)]], uint i [[thread_position_in_grid]]) {
+    if (i >= n) return;
+    v[i] = v[i] * s;
+}
+
+// rmsnorm_f32: one thread per row of n floats, in-place allowed when x == out.
+kernel void q4_rmsnorm(device const float *x [[buffer(0)]], device const float *w [[buffer(1)]],
+                       device float *out [[buffer(2)]], constant uint &n [[buffer(3)]],
+                       constant float &eps [[buffer(4)]], uint r [[thread_position_in_grid]]) {
+    device const float *xr = x + r * n;
+    device const float *wr = w + r * n;
+    device float *yr = out + r * n;
+    float s = 0.0f;
+    for (uint i = 0; i < n; ++i) s = fma(xr[i], xr[i], s);
+    float inv = 1.0f / sqrt(s / float(n) + eps);
+    for (uint i = 0; i < n; ++i) yr[i] = (xr[i] * inv) * wr[i];
+}
+
+// hc_norm4: 4 streams x D, one thread per stream.
+kernel void q4_hc_norm4(device const float *res [[buffer(0)]], device const float *w [[buffer(1)]],
+                        device float *xn [[buffer(2)]], constant uint &D [[buffer(3)]],
+                        constant float &eps [[buffer(4)]], uint c [[thread_position_in_grid]]) {
+    if (c >= 4u) return;
+    device const float *r = res + c * D;
+    device const float *wr = w + c * D;
+    device float *y = xn + c * D;
+    float s = 0.0f;
+    for (uint i = 0; i < D; ++i) s = fma(r[i], r[i], s);
+    float inv = 1.0f / sqrt(s / float(D) + eps);
+    for (uint i = 0; i < D; ++i) y[i] = (r[i] * inv) * wr[i];
+}
+
+// hc_mix_gate: out[i] = mean_c(xn[c*D+i] * sigmoid(gate[c*D+i])).
+kernel void q4_hc_mix(device const float *xn [[buffer(0)]], device const float *gate [[buffer(1)]],
+                      device float *out [[buffer(2)]], constant uint &D [[buffer(3)]],
+                      constant uint &hc [[buffer(4)]], uint i [[thread_position_in_grid]]) {
+    if (i >= D) return;
+    float s = 0.0f;
+    for (uint c = 0; c < hc; ++c) s += xn[c * D + i] * q4_sigmoid(gate[c * D + i]);
+    out[i] = s / float(hc);
+}
+
+// hc_combine: res[c*D+i] += (2*sigmoid(inj[c])) * out[i].
+kernel void q4_hc_combine(device float *res [[buffer(0)]], device const float *out [[buffer(1)]],
+                          device const float *inj [[buffer(2)]], constant uint &D [[buffer(3)]],
+                          constant uint &hc [[buffer(4)]], uint idx [[thread_position_in_grid]]) {
+    uint c = idx / D, i = idx - c * D;
+    if (c >= hc) return;
+    float alpha = 2.0f * q4_sigmoid(inj[c]);
+    res[c * D + i] = fma(alpha, out[i], res[c * D + i]);
+}
+
+// rope_partial: rotate first rdim/2 pairs per head (head stride hd).
+kernel void q4_rope_partial(device float *q [[buffer(0)]], device const float *cs [[buffer(1)]],
+                            device const float *sn [[buffer(2)]], constant uint &nh [[buffer(3)]],
+                            constant uint &hd [[buffer(4)]], constant uint &rdim [[buffer(5)]],
+                            uint idx [[thread_position_in_grid]]) {
+    uint half_r = rdim / 2u;
+    if (idx >= nh * half_r) return;
+    uint h = idx / half_r, j = idx - h * half_r;
+    device float *qh = q + h * hd;
+    float a = qh[j], b = qh[half_r + j];
+    float c = cs[j], s = sn[j];
+    qh[j] = a * c - b * s;
+    qh[half_r + j] = a * s + b * c;
+}
+
+// l2norm_rows: weighted or unweighted L2 norm of nr rows of d floats.
+kernel void q4_l2norm_rows(device const float *x [[buffer(0)]], device const float *w [[buffer(1)]],
+                           device float *out [[buffer(2)]], constant uint &nr [[buffer(3)]],
+                           constant uint &d [[buffer(4)]], constant float &eps [[buffer(5)]],
+                           constant uint &weighted [[buffer(6)]], uint r [[thread_position_in_grid]]) {
+    if (r >= nr) return;
+    device const float *xr = x + r * d;
+    device float *yr = out + r * d;
+    float s = 0.0f;
+    for (uint i = 0; i < d; ++i) s = fma(xr[i], xr[i], s);
+    float inv = 1.0f / fmax(sqrt(s), eps);
+    for (uint i = 0; i < d; ++i) {
+        float v = xr[i] * inv;
+        yr[i] = (weighted != 0u) ? (v * w[r * d + i]) : v;
+    }
+}
+
+// ple_gate: s_c = dot(key[c], qry[c]) / sqrt(D); gated[c*D+i] = val[i]*sigmoid(sign*sqrt(|s|)).
+kernel void q4_ple_gate(device const float *key [[buffer(0)]], device const float *qry [[buffer(1)]],
+                        device const float *val [[buffer(2)]], device float *gated [[buffer(3)]],
+                        constant uint &D [[buffer(4)]], constant uint &hc [[buffer(5)]],
+                        uint c [[thread_position_in_grid]]) {
+    if (c >= hc) return;
+    device const float *k = key + c * D;
+    device const float *q = qry + c * D;
+    float dot = 0.0f;
+    for (uint i = 0; i < D; ++i) dot = fma(k[i], q[i], dot);
+    float s = dot / sqrt(float(D));
+    float a = sqrt(fmax(fabs(s), 1e-6f));
+    if (s < 0.0f) a = -a;
+    float g = q4_sigmoid(a);
+    device float *y = gated + c * D;
+    for (uint i = 0; i < D; ++i) y[i] = val[i] * g;
+}
