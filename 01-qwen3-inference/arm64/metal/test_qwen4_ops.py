@@ -200,7 +200,7 @@ def main():
     bqo = gpu.buffer(np.zeros((qh_nh, qh_hd), np.float32))
     gpu.run("q4_qsa_attn", [gpu.buffer(qq2), gpu.buffer(gg2), gpu.buffer(kc), gpu.buffer(vc),
                             gpu.buffer(cells), bqo],
-            [u(cl), u(qh_nh), u(qh_nkv), u(qh_hd), fl(scale)], [qh_nh, 1, 1], [1, 1, 1])
+            [u(cl), u(qh_nh), u(qh_nkv), u(qh_hd), fl(scale)], [qh_nh, 1, 1], [32, 1, 1])
     check("q4_qsa_attn", np.frombuffer(gpu.read(bqo, qh_nh * qh_hd * 4), np.float32).reshape(qh_nh, qh_hd), want_a)
 
     # indexer_scores: P is [block][head][key] -- one vector per head per block

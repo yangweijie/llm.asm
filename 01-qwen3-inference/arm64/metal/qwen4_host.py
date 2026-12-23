@@ -503,6 +503,7 @@ class Qwen4Metal:
         g.encode("q4_qsa_attn", [b["q16"], b["g16"], b["kcache"], b["vcache"],
                                  b["cells"], b["attn_o"]],
                  [c_uint(cl), c_uint(16), c_uint(2), c_uint(256), c_float(0.0625)], [16, 1, 1],
+                 threads=(32, 1, 1),
                  offsets=[0, 0, ql * CTX * 2048, ql * CTX * 2048, 0, 0])
         self._gemv(45, l, b["attn_o"], b["o"], 2048, 4096)
 
@@ -764,7 +765,8 @@ class Qwen4Metal:
             g.encode("q4_qsa_attn", [b["q16"][t], b["g16"][t], self.b["kcache"], self.b["vcache"],
                                      b["cells"][t], b["attn_o"][t]],
                      [c_uint(cl), c_uint(16), c_uint(2), c_uint(256), c_float(0.0625)],
-                     [16, 1, 1], offsets=[0, 0, ql * CTX * 2048, ql * CTX * 2048, 0, 0])
+                     [16, 1, 1], threads=(32, 1, 1),
+                     offsets=[0, 0, ql * CTX * 2048, ql * CTX * 2048, 0, 0])
         self._gemv2(45, l, b["attn_o"][0], b["attn_o"][1], b["o"][0], b["o"][1], 2048, 4096)
 
     def _moe2(self, l):
