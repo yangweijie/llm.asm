@@ -25,7 +25,7 @@
     .global dequant_row_bf16, dequant_row_iq4_nl, dequant_row_iq1_s
     .global dequant_row_iq1_m, dequant_row_iq2_xxs, dequant_row_iq2_xs
     .global matmul_iq1_s, matmul_iq1_m, matmul_iq2_xxs, matmul_iq2_xs
-    .global gdn_rec_head
+    .global gdn_rec_head, conv1d_silu, q4exp_expf
 
     .macro adrl reg, sym
     .ifdef DARWIN
@@ -775,6 +775,61 @@ gdn_rec_head:
     cmp     x5, #32
     b.ne    .Lgdn_chunk
     ret
+
+/* ---------------------------------------------------------------------------
+ * q4exp_expf(s0) -> s0: fast_expf on a scalar (duplicated to 4 lanes).
+ * Tail-calls the shared fast_expf (shared/arm64/math.S); clobbers v0-v6, x9.
+ * ------------------------------------------------------------------------- */
+q4exp_expf:
+    dup     v0.4s, v0.s[0]
+    b       fast_expf
+
+/* ---------------------------------------------------------------------------
+ * 4-tap conv1d + SiLU (Gated DeltaNet conv and PLE conv share the shape).
+ * conv1d_silu(x0=seq, x1=w, x2=out, x3=C)
+ *   seq: 4 x C float32, oldest first (seq[k*C + c]); w: C x 4 float32
+ *        (w[c*4 + k]); out: C float32.
+ * Spec (float32, per channel c):
+ *   acc = fma(seq[3][c], w[c][3], fma(seq[2][c], w[c][2],
+ *             fma(seq[1][c], w[c][1], fma(seq[0][c], w[c][0], +0.0f))))
+ *   e   = fl(fast_expf(-acc))
+ *   out[c] = fl(acc * fl(1 / fl(1 + e)))
+ * Clobbers x4-x12, s0-s3, s8, v0-v6, NZCV; preserves x30 via the stack.
+ * ------------------------------------------------------------------------- */
+conv1d_silu:
+    str     x30, [sp, #-16]!            /* bl inside: keep LR */
+    cbz     x3, .Lconv_ret
+    mov     x4, #0                      /* c */
+    lsl     x5, x3, #2                  /* C*4 bytes: seq row stride */
+.Lconv_loop:
+    lsl     x6, x4, #2                  /* 4*c bytes */
+    lsl     x7, x4, #4                  /* 16*c bytes */
+    add     x8, x0, x6                  /* &seq[0][c] */
+    add     x10, x1, x7                 /* &w[c][0] */
+    fmov    s8, wzr                     /* acc */
+    mov     x11, #4
+.Lconv_k:
+    ldr     s1, [x8]
+    ldr     s2, [x10], #4
+    fmadd   s8, s1, s2, s8
+    add     x8, x8, x5
+    subs    x11, x11, #1
+    b.ne    .Lconv_k
+    fneg    s0, s8
+    bl      q4exp_expf                  /* s0 = e = exp(-acc) */
+    movz    w12, #0x3f80, lsl #16
+    fmov    s2, w12                     /* 1.0f */
+    fadd    s1, s0, s2                  /* 1 + e */
+    fdiv    s1, s2, s1                  /* 1 / (1 + e) */
+    fmul    s1, s8, s1                  /* acc * sigmoid(acc) */
+    str     s1, [x2, x6]
+    add     x4, x4, #1
+    cmp     x4, x3
+    b.ne    .Lconv_loop
+.Lconv_ret:
+    ldr     x30, [sp], #16
+    ret
+
 
     .ifdef DARWIN
     .const
