@@ -592,6 +592,10 @@ class Qwen4Metal:
             self.gpu.encode("q4_gemv2_sg", [Wbuf, x0, x1, o0, o1],
                             [c_uint(rows), c_uint(K), c_uint(dtype), c_uint(row_offset)],
                             [rows, 1, 1], threads=(32, 1, 1), offsets=[off, 0, 0, 0, 0])
+        elif dtype in (12, 13) and K % 512 == 0 and rows <= 2048:
+            self.gpu.encode("q4_gemv2_split", [Wbuf, x0, x1, o0, o1],
+                            [c_uint(rows), c_uint(K), c_uint(dtype), c_uint(row_offset)],
+                            [2 * rows, 1, 1], offsets=[off, 0, 0, 0, 0])
         else:
             self.gpu.encode("q4_gemv2", [Wbuf, x0, x1, o0, o1],
                             [c_uint(rows), c_uint(K), c_uint(dtype), c_uint(row_offset)],
