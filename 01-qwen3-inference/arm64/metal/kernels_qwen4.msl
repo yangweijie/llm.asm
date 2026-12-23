@@ -1959,3 +1959,85 @@ kernel void q4_gemv2_sg(device const uchar *W [[buffer(0)]],
     float t1 = simd_sum(part.y);
     if (lane == 0u) { out0[r] = t0; out1[r] = t1; }
 }
+
+// Warp-per-row RMSNorm variants (32 lanes per row, simd_sum for the squares).
+kernel void q4_hc_norm4_w(device const float *res [[buffer(0)]], device const float *w [[buffer(1)]],
+                          device float *xn [[buffer(2)]], constant uint &D [[buffer(3)]],
+                          constant float &eps [[buffer(4)]],
+                          uint c [[threadgroup_position_in_grid]],
+                          uint lane [[thread_index_in_threadgroup]]) {
+    if (c >= 4u) return;
+    device const float *r = res + c * D;
+    device const float *wr = w + c * D;
+    device float *y = xn + c * D;
+    float s = 0.0f;
+    for (uint i = lane; i < D; i += 32u) s = fma(r[i], r[i], s);
+    float total = simd_sum(s);
+    float inv = 1.0f / sqrt(total / float(D) + eps);
+    for (uint i = lane; i < D; i += 32u) y[i] = (r[i] * inv) * wr[i];
+}
+
+kernel void q4_hc_norm4_w2(device const float *res0 [[buffer(0)]], device const float *res1 [[buffer(1)]],
+                           device const float *w [[buffer(2)]], device float *xn0 [[buffer(3)]],
+                           device float *xn1 [[buffer(4)]], constant uint &D [[buffer(5)]],
+                           constant float &eps [[buffer(6)]],
+                           uint c [[threadgroup_position_in_grid]],
+                           uint lane [[thread_index_in_threadgroup]]) {
+    if (c >= 8u) return;
+    uint tok = c >> 2u, st = c & 3u;
+    device const float *res = (tok == 0u) ? res0 : res1;
+    device float *xn = (tok == 0u) ? xn0 : xn1;
+    device const float *r = res + st * D;
+    device const float *wr = w + st * D;
+    device float *y = xn + st * D;
+    float s = 0.0f;
+    for (uint i = lane; i < D; i += 32u) s = fma(r[i], r[i], s);
+    float total = simd_sum(s);
+    float inv = 1.0f / sqrt(total / float(D) + eps);
+    for (uint i = lane; i < D; i += 32u) y[i] = (r[i] * inv) * wr[i];
+}
+
+kernel void q4_rmsnorm_shared_w(device const float *x [[buffer(0)]], device const float *w [[buffer(1)]],
+                                device float *out [[buffer(2)]], constant uint &n [[buffer(3)]],
+                                constant float &eps [[buffer(4)]],
+                                uint r [[threadgroup_position_in_grid]],
+                                uint lane [[thread_index_in_threadgroup]]) {
+    device const float *xr = x + r * n;
+    device float *yr = out + r * n;
+    float s = 0.0f;
+    for (uint i = lane; i < n; i += 32u) s = fma(xr[i], xr[i], s);
+    float total = simd_sum(s);
+    float inv = 1.0f / sqrt(total / float(n) + eps);
+    for (uint i = lane; i < n; i += 32u) yr[i] = (xr[i] * inv) * w[i];
+}
+
+kernel void q4_rmsnorm_shared_w2(device const float *x0 [[buffer(0)]], device const float *x1 [[buffer(1)]],
+                                 device const float *w [[buffer(2)]], device float *o0 [[buffer(3)]],
+                                 device float *o1 [[buffer(4)]], constant uint &n [[buffer(5)]],
+                                 constant float &eps [[buffer(6)]],
+                                 uint r [[threadgroup_position_in_grid]],
+                                 uint lane [[thread_index_in_threadgroup]]) {
+    device const float *a = x0 + r * n;
+    device const float *b = x1 + r * n;
+    device float *ya = o0 + r * n;
+    device float *yb = o1 + r * n;
+    float sa = 0.0f, sb = 0.0f;
+    for (uint i = lane; i < n; i += 32u) { sa = fma(a[i], a[i], sa); sb = fma(b[i], b[i], sb); }
+    float ia = 1.0f / sqrt(simd_sum(sa) / float(n) + eps);
+    float ib = 1.0f / sqrt(simd_sum(sb) / float(n) + eps);
+    for (uint i = lane; i < n; i += 32u) { ya[i] = (a[i] * ia) * w[i]; yb[i] = (b[i] * ib) * w[i]; }
+}
+
+kernel void q4_rmsnorm_w(device const float *x [[buffer(0)]], device const float *w [[buffer(1)]],
+                         device float *out [[buffer(2)]], constant uint &n [[buffer(3)]],
+                         constant float &eps [[buffer(4)]],
+                         uint r [[threadgroup_position_in_grid]],
+                         uint lane [[thread_index_in_threadgroup]]) {
+    device const float *xr = x + r * n;
+    device const float *wr = w + r * n;
+    device float *yr = out + r * n;
+    float s = 0.0f;
+    for (uint i = lane; i < n; i += 32u) s = fma(xr[i], xr[i], s);
+    float inv = 1.0f / sqrt(simd_sum(s) / float(n) + eps);
+    for (uint i = lane; i < n; i += 32u) yr[i] = (xr[i] * inv) * wr[i];
+}
