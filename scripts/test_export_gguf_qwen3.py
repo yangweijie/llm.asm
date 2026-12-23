@@ -13,6 +13,7 @@ from unittest.mock import patch
 import numpy as np
 
 import export_weights
+import export_gguf_qwen3
 from export_gguf_qwen3 import GGUFReader, qwen3_tokenizer
 
 IMPORTER = Path(__file__).resolve().with_name("export_gguf_qwen3.py")
@@ -125,6 +126,96 @@ def q1_matrix(k, m, salt):
     return (k, m), 41, wire, wire
 
 
+def ggml_q4k_reference(data, rows, cols):
+    """Independent GGML Q4_K decoder (get_scale_min_k4) for test checks.
+
+    All arithmetic is float32 in the engine's order:
+    fl(fl(q * fl(d * sc)) - fl(dm * mn)).
+    """
+    out = np.zeros((rows, cols), dtype=np.float32)
+    p = 0
+    for r in range(rows):
+        for b in range(cols // 256):
+            blk = data[p:p + 144]
+            p += 144
+            d32, dm32 = (np.float32(v) for v in struct.unpack("<ee", blk[:4]))
+            sc, qs = blk[4:16], blk[16:144]
+
+            def pair(j):
+                if j < 4:
+                    return sc[j] & 63, sc[j + 4] & 63
+                return (sc[j + 4] & 0xF) | ((sc[j - 4] >> 6) << 4), (sc[j + 4] >> 4) | ((sc[j] >> 6) << 4)
+
+            for c in range(4):
+                s0, m0 = pair(2 * c)
+                s1, m1 = pair(2 * c + 1)
+                seg = qs[c * 32:(c + 1) * 32]
+                base = b * 256 + c * 64
+                for l in range(32):
+                    out[r, base + l] = (d32 * np.float32(s0)) * np.float32(seg[l] & 15) - dm32 * np.float32(m0)
+                    out[r, base + 32 + l] = (d32 * np.float32(s1)) * np.float32(seg[l] >> 4) - dm32 * np.float32(m1)
+    return out
+
+
+def q4k_matrix(k, m, salt):
+    """GGML Q4_K blocks (type 12) and the asm row-split bytes they become."""
+    assert k % 256 == 0
+    nsb = k // 256
+    ri = np.arange(m, dtype=np.uint32)
+    bi = np.arange(nsb, dtype=np.uint32)
+    blk = np.empty((m, nsb, 144), dtype=np.uint8)
+    d = np.float16(0.01 * (1 + (salt + ri[:, None] + bi[None, :]) % 9))
+    dm = np.float16(0.002 * (1 + (salt + 2 * ri[:, None] + bi[None, :]) % 5))
+    blk[:, :, 0:2] = d.astype("<f2").view(np.uint8).reshape(m, nsb, 2)
+    blk[:, :, 2:4] = dm.astype("<f2").view(np.uint8).reshape(m, nsb, 2)
+    blk[:, :, 4:16] = ((salt * 7 + ri[:, None, None] * 13 + bi[None, :, None] * 5
+                        + np.arange(12, dtype=np.uint32) * 3) % 256).astype(np.uint8)
+    blk[:, :, 16:144] = ((salt * 11 + ri[:, None, None] * 17 + bi[None, :, None] * 3
+                          + np.arange(128, dtype=np.uint32) * 5) % 256).astype(np.uint8)
+    wire = blk.tobytes()
+    return (k, m), 12, wire, export_gguf_qwen3.repack_q4k_rows(wire, m, k)
+
+
+def q6k_matrix(k, m, salt):
+    """GGML Q6_K blocks (type 14); the importer requantizes these."""
+    assert k % 256 == 0
+    nsb = k // 256
+    ri = np.arange(m, dtype=np.uint32)
+    bi = np.arange(nsb, dtype=np.uint32)
+    blk = np.empty((m, nsb, 210), dtype=np.uint8)
+    blk[:, :, 0:128] = ((salt * 5 + ri[:, None, None] * 7 + bi[None, :, None] * 3
+                         + np.arange(128, dtype=np.uint32) * 11) % 256).astype(np.uint8)
+    blk[:, :, 128:192] = ((salt * 3 + ri[:, None, None] * 5 + bi[None, :, None] * 7
+                           + np.arange(64, dtype=np.uint32) * 13) % 256).astype(np.uint8)
+    blk[:, :, 192:208] = ((10 + ri[:, None, None] + bi[None, :, None] * 2
+                           + np.arange(16, dtype=np.uint32) * 3) % 60).astype(np.uint8)
+    d = np.float16(0.02 * (1 + (salt + ri[:, None] + bi[None, :]) % 7))
+    blk[:, :, 208:210] = d.astype("<f2").view(np.uint8).reshape(m, nsb, 2)
+    wire = blk.tobytes()
+    return (k, m), 14, wire, wire
+
+
+def kquant_tensors(dim=256, hidden=512, head_dim=64, heads=4, kv_heads=1, make=q4k_matrix):
+    tensors = {}
+
+    def norm(name, n):
+        payload = struct.pack(f"<{n}f", *(0.75 + (len(tensors) + j) / 128 for j in range(n)))
+        tensors[name + ".weight"] = (n,), 0, payload, payload
+
+    norm("output_norm", dim)
+    tensors["token_embd.weight"] = make(dim, VOCAB, 1)
+    for i in range(2):
+        for name, n in (("attn_norm", dim), ("ffn_norm", dim),
+                        ("attn_k_norm", head_dim), ("attn_q_norm", head_dim)):
+            norm(f"blk.{i}.{name}", n)
+        for name, k, m in (("ffn_up", dim, hidden), ("ffn_down", hidden, dim),
+                           ("attn_output", heads * head_dim, dim),
+                           ("attn_k", dim, kv_heads * head_dim), ("attn_v", dim, kv_heads * head_dim),
+                           ("attn_q", dim, heads * head_dim), ("ffn_gate", dim, hidden)):
+            tensors[f"blk.{i}.{name}.weight"] = make(k, m, len(tensors) + 1)
+    return tensors
+
+
 def fixture_tensors(dim=64, hidden=96, make_matrix=matrix):
     tensors = {}
 
@@ -189,13 +280,15 @@ def verify_tokenizer(buf, start, end):
         assert (got_key, result, got_rank) == (key, expected, rank), (a, b)
 
 
-def verify_asmbin(path, tensors, tied, *, version, dim, hidden, seq, q4_mask=0):
+def verify_asmbin(path, tensors, tied, *, version, dim, hidden, seq, q4_mask=0, q4k=False, q_norm_dim=32):
     buf = path.read_bytes()
-    assert struct.unpack_from("<4s9I", buf) == (b"ASML", version, dim, hidden, 2, 4, 1, 32, VOCAB, seq)
+    assert struct.unpack_from("<4s9I", buf) == (b"ASML", version, dim, hidden, 2, 4, 1, q_norm_dim, VOCAB, seq)
     assert struct.unpack_from("<2f", buf, 40) == struct.unpack("<2f", struct.pack("<2f", 1e-6, 1_000_000.0))
     flags = 6 | int(tied) | {8: 0, 2: 16, 41: 64}[tensors["token_embd.weight"][1]]
     if q4_mask:
         flags |= 8
+    if q4k:
+        flags |= 32
     assert struct.unpack_from("<4I", buf, 48) == (151645, 151643, 0x7FFFF, flags)
     tok, emb, layers, stride, final, size, head, mask, reserved = struct.unpack_from("<7Q2I", buf, 64)
     assert tok == 128 and size == len(buf) and mask == q4_mask and reserved == 0
@@ -217,6 +310,12 @@ def verify_asmbin(path, tensors, tied, *, version, dim, hidden, seq, q4_mask=0):
                 expected.extend(scale * (((x >> shift) & 15) - 8) for shift in (0, 4) for x in packed)
             decoded = export_weights.dequantize_q4_0_rows(buf[pos:pos + n * k * 9 // 16], n, k)
             np.testing.assert_array_equal(decoded.ravel(), expected, err_msg=name)
+        if dtype == 12:
+            k, m = dims
+            n = min(m, 2)
+            decoded = export_weights.dequantize_q4k_rows(buf[pos:pos + n * (k // 2 + k // 16)], n, k)
+            # ew's decoder works in float64; the float32 engine order is bit-checked in test_q4k.py.
+            np.testing.assert_allclose(decoded, ggml_q4k_reference(wire, n, k), rtol=1e-6, atol=0, err_msg=name)
         pos += len(data)
 
     take("token_embd")
@@ -323,18 +422,99 @@ def verify_refusals(root, metadata, tensors):
     q4 = q4_matrix(64, VOCAB, 1)
     refused("Q4_0 embedding requires a tied", entries={**tensors, "token_embd.weight": q4, "output.weight": emb})
     refused("output.weight: expected GGML Q8_0", entries={**tensors, "output.weight": q4})
-    refused("token_embd.weight: expected GGML", entries={**tensors, "token_embd.weight": (q4[0], 12, *q4[2:])})
+    refused("token_embd.weight: expected GGML", entries={**tensors, "token_embd.weight": (q4[0], 13, *q4[2:])})
+    refused("token_embd.weight: K=64 is not a multiple of 256", entries={
+        **tensors, "token_embd.weight": (q4[0], 12, *q4[2:]),
+    })
     refused("only supported for Q1_0", entries={**tensors, "token_embd.weight": q4}, args=("--unscaled-rope",))
     for name, k, m in (("blk.0.attn_v.weight", 64, 32), ("blk.0.ffn_up.weight", 64, 96),
                        ("blk.1.attn_output.weight", 128, 64)):
-        refused(f"{name}: expected GGML Q8_0", entries={**tensors, name: q4_matrix(k, m, 2)})
+        refused("unsupported or mixed GGML types (Q4_0, Q8_0)", entries={**tensors, name: q4_matrix(k, m, 2)})
     refused("Q4_0 requires rows divisible by 64", entries={
-        **tensors, "blk.0.ffn_down.weight": ((96, 64), 2, bytes(64 * 3 * 18), b""),
+        **tensors,
+        "blk.0.ffn_down.weight": ((96, 64), 2, bytes(64 * 3 * 18), b""),
+        "blk.1.ffn_down.weight": ((96, 64), 2, bytes(64 * 3 * 18), b""),
     })
     dims, kind, wire, split = q4
     refused("token_embd.weight: non-finite Q4_0 scale", entries={
         **tensors, "token_embd.weight": (dims, kind, wire[:-18] + b"\x00\x7c" + wire[-16:], split),
     })
+
+
+def decode_q8_row(row, k):
+    codes = np.frombuffer(row[:k], dtype=np.int8).astype(np.float32).reshape(k // 32, 32)
+    scales = np.frombuffer(row[k:k + k // 16], dtype="<f2").astype(np.float32).reshape(k // 32, 1)
+    return (codes * scales).reshape(k)
+
+
+def verify_q4k(root, metadata, engine):
+    fields = {**metadata, "qwen3.embedding_length": (4, 256), "qwen3.feed_forward_length": (4, 512),
+              "qwen3.attention.key_length": (4, 64), "qwen3.attention.value_length": (4, 64)}
+    src = root / "q4k.gguf"
+    tied = root / "q4k-tied.asmbin"
+    tensors = kquant_tensors()
+    tensors["token_embd.weight"] = matrix(256, VOCAB, 1)      # Q8_0 embedding
+    encode_gguf(src, fields, tensors)
+    result = convert(src, tied)
+    assert result.returncode == 0, result.stderr
+    verify_asmbin(tied, tensors, True, version=4, dim=256, hidden=512, seq=256,
+                  q4_mask=0x7F, q4k=True, q_norm_dim=64)
+    print("PASS Q4_K layers, Q8_0 embed: lossless row repack, FLAG_Q4K, mask 0x7F, every tensor byte and decoded rows")
+
+    # A Q4_K token_embd is requantized to Q8_0.
+    q4e = kquant_tensors()
+    encode_gguf(src, fields, q4e)
+    q4out = root / "q4k-embed.asmbin"
+    result = convert(src, q4out)
+    assert result.returncode == 0, result.stderr
+    buf = q4out.read_bytes()
+    flags, = struct.unpack_from("<I", buf, 60)
+    mask, = struct.unpack_from("<I", buf, 120)
+    assert (flags, mask) == (47, 0x7F), (flags, mask)
+    tok, emb, layers, stride, final, size, head, mask2, reserved = struct.unpack_from("<7Q2I", buf, 64)
+    want = export_gguf_qwen3.dequant_q4k_rows(q4e["token_embd.weight"][2][:144], 1, 256)[0]
+    got = decode_q8_row(buf[emb:emb + 256 + 16], 256)
+    cos = float(got @ want / (np.linalg.norm(got) * np.linalg.norm(want)))
+    assert cos > 0.99, cos
+    print("PASS Q4_K token_embd requantized to Q8_0 (row 0 cos %.5f)" % cos)
+
+    # Q4_K_M style: Q6_K tensors mixed into attn_v / ffn_down and a Q6_K
+    # token_embd. The importer requantizes them to Q4_K / Q8_0.
+    mixed_t = kquant_tensors()
+    mixed_t["blk.1.attn_v.weight"] = q6k_matrix(256, 64, 31)
+    mixed_t["blk.1.ffn_down.weight"] = q6k_matrix(512, 256, 32)
+    mixed_t["token_embd.weight"] = q6k_matrix(256, VOCAB, 33)
+    encode_gguf(src, fields, mixed_t)
+    mixed = root / "q4km.asmbin"
+    result = convert(src, mixed)
+    assert result.returncode == 0, result.stderr
+    buf = mixed.read_bytes()
+    version, = struct.unpack_from("<I", buf, 4)
+    flags, = struct.unpack_from("<I", buf, 60)
+    mask, = struct.unpack_from("<I", buf, 120)
+    assert (version, flags, mask) == (4, 47, 0x7F), (version, flags, mask)
+    tok, emb, layers, stride, final, size, head, mask2, reserved = struct.unpack_from("<7Q2I", buf, 64)
+    c = dict(dim=256, hidden_dim=512, n_layers=2, n_heads=4, n_kv_heads=1, head_dim=64,
+             vocab_size=VOCAB, tied=True)
+    assert size == len(buf) == export_weights.asmbin_size(c, emb - tok, q4_mask=0x7F, q4_embed=False)
+    # token_embd (Q6_K) became Q8_0: row 0 must stay close to the source
+    want = export_gguf_qwen3.dequant_q6k_rows(mixed_t["token_embd.weight"][2][:210], 1, 256)[0]
+    got = decode_q8_row(buf[emb:emb + 256 + 16], 256)
+    cos = float(got @ want / (np.linalg.norm(got) * np.linalg.norm(want)))
+    assert cos > 0.99, cos
+    print("PASS Q4_K_M mix: Q6_K tensors requantized to Q4_K / Q8_0, flags 47, mask 0x7F, embed row cos %.5f" % cos)
+
+    # An unsupported K-quant type in a projection group is refused.
+    bad_t = kquant_tensors()
+    q5 = mixed_t["blk.0.attn_q.weight"]
+    bad_t["blk.0.attn_q.weight"] = (q5[0], 13, *q5[2:])
+    encode_gguf(src, fields, bad_t)
+    keep = root / "q4km.asmbin"
+    previous = keep.read_bytes()
+    result = convert(src, keep)
+    assert result.returncode == 2 and "unsupported or mixed GGML types" in result.stderr, result
+    assert keep.read_bytes() == previous
+    print("PASS refused unsupported K-quant type without replacing the previous export")
 
 
 def verify_exit_paths(root, source):
@@ -505,6 +685,7 @@ def main():
         verify_refusals(root, metadata, tensors)
         verify_q4(root, metadata, engine, expect_rejection=args.expect_q4_rejection)
         verify_q1(root, metadata, engine, expect_rejection=args.expect_q1_rejection)
+        verify_q4k(root, metadata, engine)
         if engine:
             verify_engine(engine, models, root, "Q8_0")
         else:

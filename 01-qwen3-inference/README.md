@@ -24,10 +24,10 @@ A complete inference engine for **Qwen/Qwen3-0.6B** written in **100% pure x86-6
 
 ---
 
-## Import a Q8_0 or Q4_0 GGUF offline
+## Import a GGUF offline (Q8_0, Q4_0, Q4_K, Q6_K)
 
 Use the published [Qwen3-0.6B-Q8_0.gguf](https://huggingface.co/Qwen/Qwen3-0.6B-GGUF/blob/main/Qwen3-0.6B-Q8_0.gguf)
-or another compatible local GGUF. The importer needs Python and NumPy. It reads the tokenizer from the GGUF, so you do not need safetensors, a separate tokenizer file, or network access during conversion.
+or a community K-quant such as Qwen3-0.6B-Q4_K_M.gguf, or another compatible local GGUF. The importer needs Python and NumPy. It reads the tokenizer from the GGUF, so you do not need safetensors, a separate tokenizer file, or network access during conversion.
 
 ```bash
 python3 scripts/export_gguf_qwen3.py \
@@ -39,7 +39,7 @@ make inference
 
 The importer accepts a single little endian GGUF v3 with dense Qwen3 tensors, F32 norms, full attention, unscaled RoPE, and the stock `gpt2` / `qwen2` byte BPE tokenizer. It detects the matrix types from the tensors. A tied embedding can be Q8_0 or Q4_0. If the file has a separate `output.weight`, both the embedding and the output must be Q8_0.
 
-Each projection group (Q/K/V, attention output, gate/up, down) can use Q4_0 or Q8_0. All matrices in a group must use the same type across all layers. Q4_0 rows need a multiple of 64 weights. The importer repacks pairs of GGML blocks into `.asmbin` v4 rows without changing any codes or FP16 scales. Run these models with `FAST_Q8=1` (the default). Q4_K GGUF tensors are unsupported.
+Each projection group (Q/K/V, attention output, gate/up, down) may be Q8_0, Q4_0, or a K-quant set (Q4_K with optional Q6_K). All matrices in a group must use a compatible type across all layers. Q4_0 rows need a multiple of 64 weights, Q4_K rows a multiple of 256. The importer repacks GGML blocks into `.asmbin` v4 rows: Q8_0/Q4_0 pairs without changing any codes or FP16 scales, Q4_K losslessly (the 128 qs bytes are kept, the 12 packed 6-bit scale bytes are re-encoded as the asm super-block header), setting `FLAG_Q4K`. A group containing Q6_K (llama.cpp Q4_K_M / Q4_K_S mixes) becomes Q4_K: the Q6_K tensors are decoded and requantized to Q4_K. A Q4_K or Q6_K `token_embd.weight` (and untied `output.weight`) is requantized to Q8_0, between the embedding and the output, because the engine has no Q6_K / Q4_K-embedding kernel yet. Run these models with `FAST_Q8=1` (the default).
 
 Attention and KV head counts can be scalars or arrays with the same count in every layer. If `qwen3.rope.freq_base` is absent, the base defaults to 10,000 as in llama.cpp. Any declared EOT or EOM must use one of the engine's two stop tokens: `<|im_end|>` (151645) or `<|endoftext|>` (151643).
 

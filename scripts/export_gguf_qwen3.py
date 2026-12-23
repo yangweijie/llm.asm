@@ -1,5 +1,12 @@
 #!/usr/bin/env python3
-"""Import dense Qwen3 Q8_0, Q4_0 or Bonsai Q1_0 GGUF weights without requantizing."""
+"""Import dense Qwen3 GGUF weights (Q8_0, Q4_0, Q4_K, Q6_K, Bonsai Q1_0).
+
+Q8_0, Q4_0 and Q1_0 are repacked without requantizing. Q4_K rows are
+re-encoded losslessly into the asm row-split layout. Q6_K tensors (found in
+llama.cpp's Q4_K_M / Q4_K_S mixes, including token_embd) are decoded and
+requantized to the group's target type, because the engine has no Q6_K
+kernel yet.
+"""
 
 import argparse
 import math
@@ -13,9 +20,11 @@ from typing import Callable, Optional
 import numpy as np
 
 from export_weights import (
-    ExportError, FLAG_FP16_SCALES, FLAG_Q4_EMBED, FLAG_Q4_LAYERS, FLAG_QK_NORM, FLAG_TIED_EMB, HEADER_SIZE,
-    HT_MASK, MAGIC, MAX_K, MAX_LAYERS, TOK_THINK_END, VERSION_V2, VERSION_V4, asmbin_size,
-    atomic_output, bytes_to_unicode, pack_tokenizer_blob, pad64, qwen3_projection_shapes,
+    ExportError, FLAG_FP16_SCALES, FLAG_Q4_EMBED, FLAG_Q4_LAYERS, FLAG_Q4K, FLAG_QK_NORM, FLAG_TIED_EMB,
+    HEADER_SIZE, HT_MASK, MAGIC, MAX_K, MAX_LAYERS, TOK_THINK_END, VERSION_V2, VERSION_V4, asmbin_size,
+    atomic_output, bytes_to_unicode, dequantize_q4k_rows, pack_tokenizer_blob, pad64,
+    quantize_matrix_q4_0_row_split, quantize_matrix_q4k_row_split, quantize_matrix_q8_0_row_split,
+    qwen3_projection_shapes,
 )
 
 GGUF_STRING = 8
@@ -23,6 +32,16 @@ GGUF_ARRAY = 9
 GGUF_SCALARS = {i: struct.Struct("<" + fmt) for i, fmt in
                 enumerate(("B", "b", "H", "h", "I", "i", "f", "?", None, None, "Q", "q", "d")) if fmt}
 GGML_F32 = 0
+GGML_Q4_0 = 2
+GGML_Q8_0 = 8
+GGML_Q4_K = 12
+GGML_Q6_K = 14
+GGML_Q1_0 = 41  # Bonsai Q1_0 (HDR_FLAG_Q1)
+# GGML block geometry: ggml_type -> (values per block, bytes per block)
+GGML_BLOCKS = {GGML_F32: (1, 4), GGML_Q4_0: (32, 18), GGML_Q8_0: (32, 34),
+               GGML_Q4_K: (256, 144), GGML_Q6_K: (256, 210), GGML_Q1_0: (128, 18)}
+GGML_NAMES = {GGML_F32: "F32", GGML_Q4_0: "Q4_0", GGML_Q8_0: "Q8_0", GGML_Q4_K: "Q4_K",
+              GGML_Q6_K: "Q6_K", GGML_Q1_0: "Q1_0"}
 FLAG_Q1 = 64  # HDR_FLAG_Q1 in shared/constants.inc
 READ_CHUNK = 8 << 20
 REQUIRED_TOKENS = {
@@ -309,11 +328,82 @@ Q8_0 = MatrixLayout("Q8_0", 8, 32, 34, split_q8_rows)
 Q1_0 = MatrixLayout("Q1_0", 41, 128, 18, version=VERSION_V4, header_flags=FLAG_Q1)
 
 
+def repack_q4k_rows(data, rows, cols):
+    """GGML Q4_K blocks -> asm row-split Q4_K rows, values unchanged.
+
+    GGML block (144 B): d(f16) dmin(f16) scales[12] qs[128]. The 12 scale bytes
+    pack eight 6-bit scales and eight 6-bit minimums (get_scale_min_k4). The
+    asm row keeps the 128 qs bytes as they are (the nibble pairing matches)
+    and re-encodes each super-block header as
+    [d 2B][dmin 2B][8 x (sc&15 | (mn&15)<<4)][4B high bits].
+    """
+    nsb = cols // 256
+    src = np.frombuffer(data, dtype=np.uint8).reshape(rows, nsb, 144)
+    q = src[:, :, 4:16]
+    sc = np.empty((rows, nsb, 8), dtype=np.uint32)
+    mn = np.empty_like(sc)
+    for j in range(4):
+        sc[:, :, j] = q[:, :, j] & 63
+        mn[:, :, j] = q[:, :, j + 4] & 63
+        sc[:, :, j + 4] = (q[:, :, j + 8] & 15) | ((q[:, :, j] >> 6) << 4)
+        mn[:, :, j + 4] = (q[:, :, j + 8] >> 4) | ((q[:, :, j + 4] >> 6) << 4)
+    hdr = np.zeros((rows, nsb, 16), dtype=np.uint8)
+    hdr[:, :, 0:4] = src[:, :, 0:4]
+    hdr[:, :, 4:12] = ((sc & 15) | ((mn & 15) << 4)).astype(np.uint8)
+    sh = np.arange(8, dtype=np.uint32) * 2
+    hi = np.sum(((sc >> 4) & 3) << sh, axis=-1) + np.sum(((mn >> 4) & 3) << (sh + 16), axis=-1)
+    hdr[:, :, 12:16] = hi.astype("<u4").view(np.uint8).reshape(rows, nsb, 4)
+    dst = np.empty((rows, cols // 2 + nsb * 16), dtype=np.uint8)
+    dst[:, : cols // 2].reshape(rows, nsb, 128)[:] = src[:, :, 16:]
+    dst[:, cols // 2 :].reshape(rows, nsb, 16)[:] = hdr
+    return dst.tobytes()
+
+
+def dequant_q4k_rows(data, rows, cols):
+    """Reference GGML Q4_K decoder (via the lossless repack + asm decoder)."""
+    return dequantize_q4k_rows(repack_q4k_rows(data, rows, cols), rows, cols)
+
+
+def dequant_q6k_rows(data, rows, cols):
+    """Reference GGML Q6_K decoder -> float32 [rows, cols].
+
+    GGML block (210 B): ql[128] qh[64] scales[16] d(f16). Each block is two
+    128-value halves; a half uses ql[64], qh[32], scales[8] and yields 8
+    consecutive sub-blocks of 16 values, q in [-32, 31], w = d * sc * q.
+    """
+    nsb = cols // 256
+    blk = np.frombuffer(data, dtype=np.uint8).reshape(rows, nsb, 210)
+    d = blk[:, :, 208:210].copy().view("<f2").astype(np.float32).reshape(rows, nsb)
+    out = np.empty((rows, nsb, 2, 128), dtype=np.float32)
+    isl = (np.arange(32) // 16).astype(np.intp)                      # l//16
+    for half in range(2):
+        ql = blk[:, :, half * 64:(half + 1) * 64]
+        qh = blk[:, :, 128 + half * 32:128 + (half + 1) * 32]
+        sc = blk[:, :, 192 + half * 8:192 + (half + 1) * 8].astype(np.int8).astype(np.float32)
+        lo, hi = ql[:, :, :32].astype(np.uint16), ql[:, :, 32:].astype(np.uint16)
+        h = qh.astype(np.uint16)
+        q1 = ((lo & 15) | ((h & 3) << 4)).astype(np.float32) - 32
+        q2 = ((hi & 15) | (((h >> 2) & 3) << 4)).astype(np.float32) - 32
+        q3 = ((lo >> 4) | (((h >> 4) & 3) << 4)).astype(np.float32) - 32
+        q4 = ((hi >> 4) | (((h >> 6) & 3) << 4)).astype(np.float32) - 32
+        y = np.empty((rows, nsb, 128), dtype=np.float32)
+        for g, v in enumerate((q1, q2, q3, q4)):
+            y[:, :, g * 32:(g + 1) * 32] = v * sc[:, :, isl + 2 * g]
+        out[:, :, half] = y * d[:, :, None]
+    return out.reshape(rows, cols)
+
+
+# Q4_K target layout: lossless repack of GGML Q4_K blocks into asm rows.
+Q4_K = MatrixLayout("Q4_K", GGML_Q4_K, 256, 144, repack_q4k_rows, version=VERSION_V4, header_flags=FLAG_Q4K)
 @dataclass(frozen=True)
 class TensorSpec:
     name: str
     dims: tuple
     matrix: Optional[MatrixLayout] = None  # None for F32 norm vectors
+    sources: tuple = ()                    # allowed GGML types; default (matrix.ggml_type,)
+
+    def allowed(self):
+        return self.sources or ((self.matrix.ggml_type,) if self.matrix else (GGML_F32,))
 
 
 @dataclass(frozen=True)
@@ -323,6 +413,7 @@ class TensorPlan:
     final_norm: TensorSpec
     lm_head: Optional[TensorSpec]
     q4_mask: int
+    q4k: bool = False
 
     @property
     def version(self):
@@ -345,36 +436,64 @@ def qwen3_layer(c, layer, layouts):
         ("attn_k_norm", c["head_dim"]), ("ffn_norm", c["dim"]),
     ))
     groups = tuple(
-        tuple(TensorSpec(prefix + PROJECTIONS[name] + ".weight", (cols, rows), layouts[group])
+        tuple(TensorSpec(prefix + PROJECTIONS[name] + ".weight", (cols, rows), layouts[group],
+                         Q4K_SOURCES if layouts[group] is Q4_K else ())
               for name, (rows, cols), _, _ in projections)
         for group, projections in groupby(qwen3_projection_shapes(c), key=lambda p: p[3])
     )
     return (norms, *groups)
 
 
-def qwen3_plan(gguf, c, layout):
+Q4K_SOURCES = (GGML_Q4_K, GGML_Q6_K)
+LM_HEAD_SOURCES = (GGML_Q8_0, GGML_Q4_K, GGML_Q6_K)
+
+
+def qwen3_plan(gguf, c, layout, embed_sources=()):
     if layout is Q4_0 and not c["tied"]:
         raise ExportError("Q4_0 embedding requires a tied output; untied models need Q8_0 embedding and head")
 
     # One mask covers every layer. Q/K/V and gate/up each share a fused matmul.
+    # A group has one target layout for the whole model: Q8_0, Q4_0 or Q4_K.
+    # Q6_K tensors inside a K-quant group (llama.cpp Q4_K_M / Q4_K_S mixes)
+    # are decoded and requantized to the group's target type.
+    group_types = {}
+    for layer in range(c["n_layers"]):
+        for name, _, _, group in qwen3_projection_shapes(c):
+            info = gguf.tensors.get(f"blk.{layer}.{PROJECTIONS[name]}.weight")
+            if info is not None:
+                group_types.setdefault(group, set()).add(info.ggml_type)
     layouts = {}
     q4_mask = 0
+    q4k = False
     for name, _, bit, group in qwen3_projection_shapes(c):
         if group not in layouts:
-            info = gguf.tensors.get(f"blk.0.{PROJECTIONS[name]}.weight")
+            types = group_types.get(group, set())
             if layout is Q1_0:
-                layouts[group] = Q1_0
+                target = Q1_0
+            elif types == {GGML_Q8_0}:
+                target = Q8_0
+            elif types == {GGML_Q4_0}:
+                target = Q4_0
+            elif types and types <= set(Q4K_SOURCES):
+                target = Q4_K
             else:
-                layouts[group] = Q4_0 if info and info.ggml_type == Q4_0.ggml_type else Q8_0
-        if layouts[group] is Q4_0:
+                names = ", ".join(sorted(GGML_NAMES.get(t, str(t)) for t in types)) or "none"
+                raise ExportError(f"blk.0.{PROJECTIONS[name]}.weight: unsupported or mixed GGML types ({names})")
+            layouts[group] = target
+        target = layouts[group]
+        if target is Q4_0 or target is Q4_K:
             q4_mask |= 1 << bit
+        if target is Q4_K:
+            q4k = True
     dims = (c["dim"], c["vocab_size"])
     return TensorPlan(
-        TensorSpec("token_embd.weight", dims, layout),
+        TensorSpec("token_embd.weight", dims, layout, embed_sources),
         tuple(qwen3_layer(c, layer, layouts) for layer in range(c["n_layers"])),
         TensorSpec("output_norm.weight", (c["dim"],)),
-        None if c["tied"] else TensorSpec("output.weight", dims, layout),
+        None if c["tied"] else (TensorSpec("output.weight", dims, Q1_0) if layout is Q1_0
+                                 else TensorSpec("output.weight", dims, Q8_0, LM_HEAD_SOURCES)),
         q4_mask,
+        q4k,
     )
 
 
@@ -389,12 +508,21 @@ def validate_tensors(gguf, plan):
             raise ExportError(f"missing GGUF tensor {spec.name!r}")
         if info.dims != spec.dims:
             raise ExportError(f"{spec.name}: GGUF shape {info.dims}, expected {spec.dims} (GGML order)")
+        allowed = spec.allowed()
+        if info.ggml_type not in allowed:
+            want = "/".join(GGML_NAMES.get(t, str(t)) for t in allowed)
+            raise ExportError(f"{spec.name}: expected GGML {want}, got type {info.ggml_type}")
         matrix = spec.matrix
-        dtype = matrix.ggml_type if matrix else GGML_F32
-        if info.ggml_type != dtype:
-            name = matrix.name if matrix else "F32"
-            raise ExportError(f"{spec.name}: expected GGML {name} ({dtype}), got type {info.ggml_type}")
-        size = matrix.row_bytes(spec.dims[0]) * spec.dims[1] if matrix else 4 * spec.dims[0]
+        if matrix is None:
+            size = 4 * spec.dims[0]
+        else:
+            vals, bsz = GGML_BLOCKS[info.ggml_type]
+            cols = spec.dims[0]
+            if cols % vals:
+                raise ExportError(f"{spec.name}: K={cols} is not a multiple of {vals} "
+                                  f"({GGML_NAMES.get(info.ggml_type, info.ggml_type)} blocks)")
+            matrix.row_bytes(cols)      # target layout must accept the row too
+            size = cols // vals * bsz * spec.dims[1]
         end = info.offset + size
         if gguf.data_start + end > gguf.size:
             raise ExportError(f"{spec.name}: payload extends past end of GGUF")
@@ -407,27 +535,59 @@ def validate_tensors(gguf, plan):
         previous_end = end
 
 
-def write_tensor(out, gguf, spec):
-    gguf.file.seek(gguf.data_start + gguf.tensors[spec.name].offset)
+# GGML reference decoders for requantized sources (Q6_K -> Q4_K or Q8_0).
+# Q4_K targets use repack_q4k_rows (lossless), so only Q6_K needs a decoder.
+GGML_DECODERS = {GGML_Q6_K: dequant_q6k_rows, GGML_Q4_K: dequant_q4k_rows}
+# asm row-split quantizers for requant targets.
+ASM_QUANTIZERS = {
+    "Q4_K": quantize_matrix_q4k_row_split,
+    "Q8_0": quantize_matrix_q8_0_row_split,
+    "Q4_0": quantize_matrix_q4_0_row_split,
+}
+
+
+def write_tensor(out, gguf, spec, name=None):
+    name = name or spec.name
+    info = gguf.tensors[spec.name]
+    gguf.file.seek(gguf.data_start + info.offset)
     if spec.matrix is None:
         data = gguf.read(4 * spec.dims[0])
         if not np.isfinite(np.frombuffer(data, dtype="<f4")).all():
-            raise ExportError(f"{spec.name}: non-finite F32 weight")
+            raise ExportError(f"{name}: non-finite F32 weight")
         out.write(data)
         return
     cols, rows = spec.dims
     layout = spec.matrix
-    stride = layout.row_bytes(cols)
-    chunk_rows = max(1, READ_CHUNK // stride)
+    if info.ggml_type == layout.ggml_type:
+        stride = layout.row_bytes(cols)
+        chunk_rows = max(1, READ_CHUNK // stride)
+        for start in range(0, rows, chunk_rows):
+            n = min(rows - start, chunk_rows)
+            data = gguf.read(n * stride)
+            # All supported wire blocks start with a little-endian FP16
+            # scale. A set exponent field (0x7c00) represents infinity or NaN.
+            scales = np.frombuffer(data, dtype="<u2")[::layout.block_bytes // 2]
+            if np.any((scales & 0x7C00) == 0x7C00):
+                raise ExportError(f"{name}: non-finite {layout.name} scale")
+            out.write(layout.pack_rows(data, n, cols) if layout.pack_rows else data)
+        return
+    # Requantize: decode the GGML rows to float32, then quantize to the
+    # group's target layout (Q6_K -> Q4_K or Q8_0).
+    decoder = GGML_DECODERS.get(info.ggml_type)
+    quantizer = ASM_QUANTIZERS.get(layout.name)
+    if decoder is None or quantizer is None:
+        raise ExportError(f"{name}: requantizing {GGML_NAMES.get(info.ggml_type, info.ggml_type)} "
+                          f"to {layout.name} is not supported")
+    vals, bsz = GGML_BLOCKS[info.ggml_type]
+    stride = cols // vals * bsz
+    chunk_rows = max(1, READ_CHUNK // max(stride, layout.row_bytes(cols) * 4))
     for start in range(0, rows, chunk_rows):
         n = min(rows - start, chunk_rows)
         data = gguf.read(n * stride)
-        # All supported wire blocks start with a little-endian FP16
-        # scale. A set exponent field (0x7c00) represents infinity or NaN.
-        scales = np.frombuffer(data, dtype="<u2")[::layout.block_bytes // 2]
-        if np.any((scales & 0x7C00) == 0x7C00):
-            raise ExportError(f"{spec.name}: non-finite {layout.name} scale")
-        out.write(layout.pack_rows(data, n, cols) if layout.pack_rows else data)
+        w = decoder(data, n, cols)
+        if not np.isfinite(w).all():
+            raise ExportError(f"{name}: non-finite {layout.name} weight")
+        out.write(quantizer(w))
 
 
 def write_asmbin(out, gguf, c, tok_blob, plan):
@@ -459,6 +619,8 @@ def write_asmbin(out, gguf, c, tok_blob, plan):
     flags = layout.header_flags | FLAG_QK_NORM | FLAG_FP16_SCALES | (FLAG_TIED_EMB if c["tied"] else 0)
     if plan.q4_mask:
         flags |= FLAG_Q4_LAYERS
+    if plan.q4k:
+        flags |= FLAG_Q4K
     out.seek(0)
     out.write(struct.pack(
         "<4s9I2f4I7QI4x", MAGIC, plan.version, c["dim"], c["hidden_dim"], c["n_layers"],
@@ -478,12 +640,17 @@ def import_model(gguf_path, out_path, max_seq_len=None, *, unscaled_rope=False):
         if input_embed is None:
             raise ExportError("missing GGUF tensor 'token_embd.weight'")
         layout = {m.ggml_type: m for m in (Q8_0, Q4_0, Q1_0)}.get(input_embed.ggml_type)
+        embed_sources = ()
+        if layout is None and input_embed.ggml_type in (GGML_Q4_K, GGML_Q6_K):
+            # No Q4_K / Q6_K embedding kernel: requantize token_embd to Q8_0.
+            layout = Q8_0
+            embed_sources = (GGML_Q8_0, GGML_Q4_K, GGML_Q6_K)
         if layout is None:
-            raise ExportError("token_embd.weight: expected GGML Q8_0, Q4_0 or Q1_0")
+            raise ExportError("token_embd.weight: expected GGML Q8_0, Q4_0, Q4_K, Q6_K or Q1_0")
         if unscaled_rope and layout is not Q1_0:
             raise ExportError("--unscaled-rope is only supported for Q1_0 models")
         c = qwen3_config(gguf, max_seq_len, unscaled_rope=unscaled_rope)
-        plan = qwen3_plan(gguf, c, layout)
+        plan = qwen3_plan(gguf, c, layout, embed_sources)
         validate_tensors(gguf, plan)
         tok_blob = qwen3_tokenizer(gguf)
 
@@ -494,7 +661,8 @@ def import_model(gguf_path, out_path, max_seq_len=None, *, unscaled_rope=False):
         print("YaRN disabled by request; this file uses unscaled RoPE at the requested context")
     quant = layout.name
     if plan.q4_mask or layout is Q4_0:
-        quant = f"Q4_0 mask=0x{plan.q4_mask:02x}, embedding={layout.name}"
+        layers = "Q4_K" if plan.q4k else "Q4_0"
+        quant = f"{layers} mask=0x{plan.q4_mask:02x}, embedding={layout.name}"
     print(f"Wrote {out_path}: .asmbin v{plan.version} {quant}, {size:,} bytes, "
           f"{c['n_layers']} layers, {c['vocab_size']} tokens, context {c['max_seq_len']}, "
           f"{'tied' if c['tied'] else 'untied'} output")
