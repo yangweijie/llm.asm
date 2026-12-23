@@ -571,11 +571,13 @@ kernel void q4_gdn_rec(device float *S [[buffer(0)]], device const float *q [[bu
 kernel void q4_moe_route(device const float *logits [[buffer(0)]], device uint *sel [[buffer(1)]],
                          device float *w [[buffer(2)]], constant uint &E [[buffer(3)]],
                          constant uint &topk [[buffer(4)]], uint tid [[thread_position_in_grid]]) {
-    // One 256-thread threadgroup: expf/div in parallel, sums and the stable
-    // top-k selection in thread 0 in the exact sequential order of the old
-    // single-thread kernel (bit-identical results).
+    // One 256-thread threadgroup: expf/div in parallel; the top-k selection is
+    // a 32-way parallel reduction per round (ties: lowest index, matching the
+    // original stable single-thread scan bit for bit).
     threadgroup float tmp[256];
     threadgroup float gsum[1];
+    threadgroup float lm[32];
+    threadgroup uint li[32];
     float m = -3.4028234663852886e+38f;
     for (uint i = tid; i < E; i += 256u) m = fmax(m, logits[i]);
     tmp[tid] = m;
@@ -598,21 +600,36 @@ kernel void q4_moe_route(device const float *logits [[buffer(0)]], device uint *
     float sum = gsum[0];
     for (uint i = tid; i < E; i += 256u) tmp[i] = tmp[i] / sum;
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (tid == 0u) {
-        float psum = 0.0f;
-        for (uint k = 0u; k < topk; ++k) {
-            int best = -1;
-            float bp = -1.0f;
-            for (uint i = 0u; i < E; ++i) {
-                if (tmp[i] > bp) { bp = tmp[i]; best = int(i); }
+    float psum = 0.0f;
+    for (uint k = 0u; k < topk; ++k) {
+        if (tid < 32u) {
+            float bv = -1.0f;
+            uint bi = 0u;
+            for (uint j = 0u; j < 8u; ++j) {
+                uint idx = tid * 8u + j;
+                if (idx < E && tmp[idx] > bv) { bv = tmp[idx]; bi = idx; }
             }
-            uint bi = (best >= 0) ? uint(best) : 0u;
-            tmp[bi] = -2.0f;   // mark picked (all probabilities are >= 0)
-            sel[k] = bi;
-            w[k] = bp;
-            psum += bp;
+            lm[tid] = bv;
+            li[tid] = bi;
         }
-        for (uint k = 0u; k < topk; ++k) w[k] = w[k] / psum;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid == 0u) {
+            float bv = -1.0f;
+            uint bi = 0u;
+            for (uint t = 0u; t < 32u; ++t) {
+                if (lm[t] > bv) { bv = lm[t]; bi = li[t]; }
+            }
+            sel[k] = bi;
+            w[k] = bv;
+            psum += bv;
+            tmp[bi] = -2.0f;
+            if (k + 1u == topk) gsum[0] = psum;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (tid == 0u) {
+        float ps = gsum[0];
+        for (uint k = 0u; k < topk; ++k) w[k] = w[k] / ps;
     }
 }
 
@@ -1350,6 +1367,8 @@ kernel void q4_moe_route2(device const float *logits0 [[buffer(0)]], device cons
                           uint tid [[thread_position_in_grid]]) {
     threadgroup float tmp[2][256];
     threadgroup float gsum[2];
+    threadgroup float lm[2][32];
+    threadgroup uint li[2][32];
     for (uint t = 0u; t < 2u; ++t) {
         device const float *logits = (t == 0u) ? logits0 : logits1;
         float m = -3.4028234663852886e+38f;
@@ -1375,27 +1394,44 @@ kernel void q4_moe_route2(device const float *logits0 [[buffer(0)]], device cons
         for (uint i = tid; i < E; i += 256u) tmp[t][i] = tmp[t][i] / sum;
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    if (tid == 0u) {
-        for (uint t = 0u; t < 2u; ++t) {
-            device uint *sel = (t == 0u) ? sel0 : sel1;
-            device float *w = (t == 0u) ? w0 : w1;
-            float psum = 0.0f;
-            for (uint k = 0u; k < topk; ++k) {
-                int best = -1;
-                float bp = -1.0f;
-                for (uint i = 0u; i < E; ++i) {
-                    if (tmp[t][i] > bp) { bp = tmp[t][i]; best = int(i); }
+    for (uint t = 0u; t < 2u; ++t) {
+        device uint *sel = (t == 0u) ? sel0 : sel1;
+        device float *w = (t == 0u) ? w0 : w1;
+        float psum = 0.0f;
+        for (uint k = 0u; k < topk; ++k) {
+            if (tid < 32u) {
+                float bv = -1.0f;
+                uint bi = 0u;
+                for (uint j = 0u; j < 8u; ++j) {
+                    uint idx = tid * 8u + j;
+                    if (idx < E && tmp[t][idx] > bv) { bv = tmp[t][idx]; bi = idx; }
                 }
-                uint bi = (best >= 0) ? uint(best) : 0u;
-                tmp[t][bi] = -2.0f;
-                sel[k] = bi;
-                w[k] = bp;
-                psum += bp;
+                lm[t][tid] = bv;
+                li[t][tid] = bi;
             }
-            for (uint k = 0u; k < topk; ++k) w[k] = w[k] / psum;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (tid == 0u) {
+                float bv = -1.0f;
+                uint bi = 0u;
+                for (uint q = 0u; q < 32u; ++q) {
+                    if (lm[t][q] > bv) { bv = lm[t][q]; bi = li[t][q]; }
+                }
+                sel[k] = bi;
+                w[k] = bv;
+                psum += bv;
+                tmp[t][bi] = -2.0f;
+                if (k + 1u == topk) gsum[t] = psum;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
         }
+        if (tid == 0u) {
+            float ps = gsum[t];
+            for (uint k = 0u; k < topk; ++k) w[k] = w[k] / ps;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 }
+
 kernel void q4_zero2(device float *v0 [[buffer(0)]], device float *v1 [[buffer(1)]],
                      constant uint &n [[buffer(2)]], uint i [[thread_position_in_grid]]) {
     if (i >= n) return;
