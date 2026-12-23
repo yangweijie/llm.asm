@@ -26,7 +26,7 @@
     .global dequant_row_iq1_m, dequant_row_iq2_xxs, dequant_row_iq2_xs
     .global matmul_iq1_s, matmul_iq1_m, matmul_iq2_xxs, matmul_iq2_xs
     .global gdn_rec_head, conv1d_silu, q4exp_expf, rmsnorm_f32, moe_route
-    .global matmul_q8_0_ggml
+    .global matmul_q8_0_ggml, matmul_f32, matmul_bf16
 
     .macro adrl reg, sym
     .ifdef DARWIN
@@ -1018,6 +1018,60 @@ matmul_q8_0_ggml:
     subs    x3, x3, #1
     b.ne    .Lm8_row
 .Lm8_ret:
+    ret
+
+
+/* ---------------------------------------------------------------------------
+ * float32-activation gemvs (router, PLE key/value, indexer).
+ * matmul_f32(x0=W, x1=x, x2=out, x3=rows, x4=K):  W rows of K float32.
+ * matmul_bf16(x0=W, x1=x, x2=out, x3=rows, x4=K): W rows of K bf16
+ *   (u16 << 16 as float32 bits).
+ * Spec (float32, sequential k ascending, F from +0.0f):
+ *   F = fma(w[r][k], x[k], F); out[r] = F
+ * Clobbers x5-x9, s0-s2, NZCV.
+ * ------------------------------------------------------------------------- */
+matmul_f32:
+    cbz     x3, .Lmf_ret
+    lsl     x5, x4, #2
+.Lmf_row:
+    mov     x6, x0
+    mov     x7, x1
+    fmov    s0, wzr
+    mov     x8, x4
+.Lmf_k:
+    ldr     s1, [x6], #4
+    ldr     s2, [x7], #4
+    fmadd   s0, s1, s2, s0
+    subs    x8, x8, #1
+    b.ne    .Lmf_k
+    str     s0, [x2], #4
+    add     x0, x0, x5
+    subs    x3, x3, #1
+    b.ne    .Lmf_row
+.Lmf_ret:
+    ret
+
+matmul_bf16:
+    cbz     x3, .Lmb_ret
+    lsl     x5, x4, #1
+.Lmb_row:
+    mov     x6, x0
+    mov     x7, x1
+    fmov    s0, wzr
+    mov     x8, x4
+.Lmb_k:
+    ldrh    w9, [x6], #2
+    lsl     w9, w9, #16
+    fmov    s1, w9
+    ldr     s2, [x7], #4
+    fmadd   s0, s1, s2, s0
+    subs    x8, x8, #1
+    b.ne    .Lmb_k
+    str     s0, [x2], #4
+    add     x0, x0, x5
+    subs    x3, x3, #1
+    b.ne    .Lmb_row
+.Lmb_ret:
     ret
 
 

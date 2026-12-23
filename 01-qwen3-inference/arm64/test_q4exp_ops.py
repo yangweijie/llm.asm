@@ -41,6 +41,10 @@ extern void moe_route(const float *logits, unsigned *sel, float *w, u64 E) __asm
 void t_route(const float *logits, unsigned *sel, float *w, u64 E) { moe_route(logits, sel, w, E); }
 extern void matmul_q8_0_ggml(const void *W, const void *x, float *out, u64 rows, u64 K) __asm__("matmul_q8_0_ggml");
 void t_mm_q8(const void *W, const void *x, float *out, u64 rows, u64 K) { matmul_q8_0_ggml(W, x, out, rows, K); }
+extern void matmul_f32(const float *W, const float *x, float *out, u64 rows, u64 K) __asm__("matmul_f32");
+extern void matmul_bf16(const void *W, const float *x, float *out, u64 rows, u64 K) __asm__("matmul_bf16");
+void t_mm_f32(const float *W, const float *x, float *out, u64 rows, u64 K) { matmul_f32(W, x, out, rows, K); }
+void t_mm_bf16(const void *W, const float *x, float *out, u64 rows, u64 K) { matmul_bf16(W, x, out, rows, K); }
 """
 
 MATH_S = os.path.join(HERE, "..", "..", "shared", "arm64", "math.S")
@@ -79,6 +83,8 @@ class Lib:
         self.lib.t_rms.argtypes = [ctypes.c_void_p] * 3 + [ctypes.c_uint64, ctypes.c_float]
         self.lib.t_route.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint64]
         self.lib.t_mm_q8.argtypes = [ctypes.c_void_p] * 3 + [ctypes.c_uint64, ctypes.c_uint64]
+        for name in ("t_mm_f32", "t_mm_bf16"):
+            getattr(self.lib, name).argtypes = [ctypes.c_void_p] * 3 + [ctypes.c_uint64, ctypes.c_uint64]
 
 
 def gdn_ref(S, q, k, v, beta, eg):
@@ -256,6 +262,35 @@ def check_mm_q8(lib, rng, label, rows, K):
     print(f"PASS matmul_q8_0_ggml {label} rows={rows} K={K}: bit-exact")
 
 
+def mm_float_ref(W, x, rows, K):
+    out = np.zeros(rows, np.float32)
+    for r in range(rows):
+        F = np.float32(0.0)
+        for k in range(K):
+            F = fma32(W[r, k], x[k], F)
+        out[r] = F
+    return out
+
+
+def check_mm_float(lib, rng, label, rows, K, bf16=False):
+    W = rng.normal(0, 0.05, (rows, K)).astype(np.float32)
+    x = rng.normal(0, 1.0, K).astype(np.float32)
+    out = np.zeros(rows, np.float32)
+    if bf16:
+        u = (W.view(np.uint32) >> 16).astype(np.uint16)
+        Wr = (u.astype(np.uint32) << 16).view(np.float32)     # bf16 round-trip
+        wbuf = np.ascontiguousarray(u)
+        lib.lib.t_mm_bf16(wbuf.ctypes.data, x.ctypes.data, out.ctypes.data, rows, K)
+        want = mm_float_ref(Wr, x, rows, K)
+    else:
+        lib.lib.t_mm_f32(W.ctypes.data, x.ctypes.data, out.ctypes.data, rows, K)
+        want = mm_float_ref(W, x, rows, K)
+    if not np.array_equal(out.view(np.uint32), want.view(np.uint32)):
+        bad = np.flatnonzero(out.view(np.uint32) != want.view(np.uint32))[:4]
+        raise AssertionError(f"{label} rows={rows} K={K}: {bad} {out[bad]} vs {want[bad]}")
+    print(f"PASS {label} rows={rows} K={K}: bit-exact")
+
+
 def main():
     with tempfile.TemporaryDirectory(prefix="q4exp-ops-") as temp:
         import pathlib
@@ -287,6 +322,10 @@ def main():
         check_route(lib, "small E", np.array([0.1, -1.0, 2.0, 2.0, 0.5, -0.5, 1.0, 1.0], np.float32))
         check_mm_q8(lib, rng, "random", 1, 256)
         check_mm_q8(lib, rng, "random", 3, 1024)
+        check_mm_float(lib, rng, "matmul_f32", 1, 256)
+        check_mm_float(lib, rng, "matmul_f32", 4, 1024)
+        check_mm_float(lib, rng, "matmul_bf16", 1, 256, bf16=True)
+        check_mm_float(lib, rng, "matmul_bf16", 4, 1024, bf16=True)
         print("PASS all qwen4 arm64 ops bit-exact")
 
 
