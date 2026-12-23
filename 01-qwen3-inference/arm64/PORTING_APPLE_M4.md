@@ -201,6 +201,10 @@ Worker 共用机器时绝对值 ±10–30%，所以下面的 `→` 主要看方�
 | 10. Q4_0 权重 | v4 asmbin，Q4 行 `K/2 + K/16`；`gemv_q4_0`(8b) / `_16b`、`gemv_q4_0_x4` / `_x4_w8` | 权重流量 **633 → 413 MB/token**；e2e **14.9 → 10.9 ms/token**（67 → ~94 tok/s） |
 | 11. Q4 embed/lm_head | `--embed-quant q4_0`（mask bit7 + `Q4_EMBED`），lm_head 165.3 → 87.5 MB | −1.1 ms/token：10.9 → **9.3 ms/token（~107 tok/s）** |
 | 12. x4 16b | `rows ≥ 4096` 走 `gemv_q8_0_x4_16b`（32 行/tg） | qkv 4096×1024 **−6.3%**（103.5 → 97.0 µs）；gate_up **+7.6%**（16b grid 只 192 tg，欠饱和；留待调每 tg 行数） |
+| 13. Q4_K（CPU + Metal） | `q4k.S` `matmul_q4_k`（F/G 双累加器，对齐 x86 顺序）+ Metal `gemv_q4_k`（x 码预转 float 放 16 KB threadgroup 共享缓存，88–95 GB/s）/ `gemv_q4_k_x4` | 0.6B Q4_K decode ~100–115 tok/s（8.7–10 ms/tok），prefill 384-token **1.47–1.60 s**（此前单 token 回退明显更慢） |
+| 14. 批量 prefill 融合 | `attn_decode_quantize_batch`（4×heads 一格，3.3–4.6×）、`rmsnorm_quantize_rows` 256 线程（3.7–5×）、`silu_mul_quantize_batch`、`residual_rmsnorm_quantize_rows`、`qk_norm_rope_batch` v2 | 384-token prefill：Q8 2.29 → 1.70 s；Q4 2.62 → 1.62 s |
+| 15. `argmax_f32` 分层归约 + `residual_rmsnorm_quantize` v3（512 线程） | 1024 次串行合并 → simdgroup 树归约；rrq 的 norm 部分 128 → 512 线程 | argmax 38 → 19 µs；rrq 14.6 → 3.7 µs（×56/token ≈ 0.6 ms） |
+| 16. 宿主小项 | 热路径 ObjC selector 缓存（`metal_init` 一次解析）、`METAL_DEVICE`、`recommendedMaxWorkingSetSize` warning、`text.S`+`TEXT=1`、`sample.S` 采样 | 每 token 少 ~3000 次 `sel_registerName`；文本/采样与 CPU 构建一致 |
 
 ### 实测后决定不做的（负结果也算结论）
 
@@ -215,6 +219,14 @@ Worker 共用机器时绝对值 ±10–30%，所以下面的 `→` 主要看方�
   `cmp x4, #32768`，改完必须用 `prof_q4.py` 的「全 8b vs host 混合」配对 A/B 确认。
 - **`gemv_q4_0_x4` 的阈值**是 `rows > 2048 → 16b`，否则 `_w8`（`k_gemv_q4_x4`
   的 `cmp x1, #2048 / b.hi`）。
+- **Q8 单 token 16 字节加载**（`gemv_q8_16b` 原型）：lm_head 0.93–0.96×（w8 已在
+  DRAM 墙），1024 行 0.82–0.90×（32 行/tg 并行度不足）。
+- **转置 KV cache 布局**：只转置 v 逐位一致但 pos=64 持平、256/512 反而 −3~−8%
+  （输出阶段已被 128 线程沿 d 的合并访问摊平；pos=512 时 kernel 已 ~90–97 GB/s）。
+- **prefill 批量 GQA2**：逐位一致但只快 4–9%（每 kv head 的 k/v 仅 ~2 MB，第二份
+  读命中 L2）→ 不接入。
+- **`gemv_q4_k_x4` 的 int8 共享缓存**（K 1024–4096 存 int8 码）：逐位一致但
+  384-token prefill 1.58 vs 1.59 s，无收益 → 回退，保留 K≤1024 浮点缓存 + 设备回退。
 
 ### 剩余空间（按收益排序，详见 PROFILE_Q4 §8 / PROFILE2 §6）
 
@@ -222,9 +234,9 @@ Worker 共用机器时绝对值 ±10–30%，所以下面的 `→` 主要看方�
    gate_up / down）。
 2. 长上下文 attention（pos=512 时 28 层 ~3.4 ms，占 Q4 token 的 31%）；按 key
    区间切 tg 或加宽展开。
-3. `residual_rmsnorm_quantize_128` 的 norm+量化部分仍只有 128 线程（可照
-   `rmsnorm_quantize_rows` 的 nsg=8 方案）。
-4. 非 GPU 的 CPU 侧每步 1.4–2.1 ms（255 次 encode、embed 反量化、rope cos/sin、
-   commit+wait），与 gemv 带宽同量级，值得单独 profile。
+3. ~~`residual_rmsnorm_quantize_128` 只有 128 线程~~ → 已改 512 线程 v3
+   （14.6 → 3.7 µs）。
+4. CPU 侧开销实测只有 ~0.08 ms/token（`/usr/bin/time -l`：n=128 时 user 0.02 s
+   / sys 0.05 s，启动固定开销占大头），不是瓶颈；此前估计的 1.4–2.1 ms 不成立。
 5. 更大的 prefill chunk（8/16）或 `simdgroup_matrix` GEMM tile——会改累加顺序，
    需要精度许可，当前不做。
