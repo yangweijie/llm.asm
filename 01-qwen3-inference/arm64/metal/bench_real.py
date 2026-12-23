@@ -21,9 +21,11 @@ import time
 GEN_RE = re.compile(r"GEN_TOKENS:\s*([0-9,\s]*)")
 
 DEFAULT_MODELS = [
-    "/tmp/qwen3-0.6b/model.asmbin",
-    "/tmp/m2fix/tiny.asmbin",
-    "/tmp/m2fix/hd128.asmbin",
+    "/tmp/qwen3-0.6b/model.asmbin",        # Q8_0
+    "/tmp/qwen3-0.6b/model-q4.asmbin",     # Q4_0 layers, Q8 lm_head
+    "/tmp/qwen3-0.6b/model-q4e.asmbin",    # Q4_0 + Q4 embed/lm_head
+    "/tmp/qwen3-0.6b/model-q4k.asmbin",    # Q4_K layers, Q8 lm_head
+    "/tmp/qwen3-0.6b/model-q4ke.asmbin",   # Q4_K + Q4 embed/lm_head
 ]
 
 DEFAULT_PROMPT_LENS = [1, 32, 128]
@@ -215,6 +217,10 @@ def parse_args(argv=None):
     here = os.path.dirname(os.path.abspath(__file__))
     default_metal = os.path.join(here, "build", "asm-llm-metal")
     default_cpu = os.path.normpath(os.path.join(here, "..", "build", "macos", "asm-llm"))
+    # The Q4 build (Q4=1) loads Q8_0 v1/v2 as well as Q4_0/Q4_K v4 models.
+    q4_cpu = os.path.normpath(os.path.join(here, "..", "build", "macos", "q4", "asm-llm"))
+    if os.path.exists(q4_cpu):
+        default_cpu = q4_cpu
 
     p = argparse.ArgumentParser(
         description="CPU vs Metal benchmark for the asm-llm engines."
