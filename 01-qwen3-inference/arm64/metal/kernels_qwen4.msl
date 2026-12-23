@@ -1821,6 +1821,79 @@ kernel void q4_gemv2w_2(device const uchar *Wg [[buffer(0)]], device const uchar
     }
 }
 
+// Split-K (2 threads per row, simd_shuffle_xor(1) pair sum) versions of the
+// dual-weight two-token GEMVs for small-row projections (shared gate+up,
+// k+v). K must be a multiple of 512.
+kernel void q4_gemv2w_2s(device const uchar *Wg [[buffer(0)]], device const uchar *Wu [[buffer(1)]],
+                         device const float *x0 [[buffer(2)]], device const float *x1 [[buffer(3)]],
+                         device float *og0 [[buffer(4)]], device float *ou0 [[buffer(5)]],
+                         device float *og1 [[buffer(6)]], device float *ou1 [[buffer(7)]],
+                         constant uint &rows [[buffer(8)]], constant uint &K [[buffer(9)]],
+                         constant uint &dtype_g [[buffer(10)]], constant uint &dtype_u [[buffer(11)]],
+                         uint gid [[thread_position_in_grid]]) {
+    uint idx = gid >> 1u;
+    uint part = gid & 1u;
+    uint mat = idx / rows;
+    uint r = idx - mat * rows;
+    float2 acc = float2(0.0f, 0.0f);
+    if (mat < 2u) {
+        device const uchar *w = (mat == 0u)
+            ? (Wg + r * q4_row_bytes(dtype_g, K))
+            : (Wu + r * q4_row_bytes(dtype_u, K));
+        uint dtype = (mat == 0u) ? dtype_g : dtype_u;
+        uint nb = K / 256u;
+        uint hn = nb >> 1u;
+        uint b0 = part * hn;
+        for (uint b = b0; b < b0 + hn; ++b) {
+            float2 d = q4_dot_block2(w + b * q4_row_bytes(dtype, 256u), x0, x1, dtype, b * 256u);
+            acc.x += d.x;
+            acc.y += d.y;
+        }
+    }
+    float sx = acc.x + simd_shuffle_xor(acc.x, ushort(1));
+    float sy = acc.y + simd_shuffle_xor(acc.y, ushort(1));
+    if (part == 0u && mat < 2u) {
+        if (mat == 0u) { og0[r] = sx; og1[r] = sy; }
+        else { ou0[r] = sx; ou1[r] = sy; }
+    }
+}
+
+kernel void q4_gemv2wr_2s(device const uchar *Wg [[buffer(0)]], device const uchar *Wu [[buffer(1)]],
+                          device const float *x0 [[buffer(2)]], device const float *x1 [[buffer(3)]],
+                          device float *og0 [[buffer(4)]], device float *ou0 [[buffer(5)]],
+                          device float *og1 [[buffer(6)]], device float *ou1 [[buffer(7)]],
+                          constant uint &rows_g [[buffer(8)]], constant uint &rows_u [[buffer(9)]],
+                          constant uint &K [[buffer(10)]], constant uint &dtype_g [[buffer(11)]],
+                          constant uint &dtype_u [[buffer(12)]],
+                          uint gid [[thread_position_in_grid]]) {
+    uint idx = gid >> 1u;
+    uint part = gid & 1u;
+    bool is_g = idx < rows_g;
+    bool valid = is_g || idx < rows_g + rows_u;
+    uint r = is_g ? idx : idx - rows_g;
+    float2 acc = float2(0.0f, 0.0f);
+    if (valid) {
+        device const uchar *w = is_g
+            ? (Wg + r * q4_row_bytes(dtype_g, K))
+            : (Wu + r * q4_row_bytes(dtype_u, K));
+        uint dtype = is_g ? dtype_g : dtype_u;
+        uint nb = K / 256u;
+        uint hn = nb >> 1u;
+        uint b0 = part * hn;
+        for (uint b = b0; b < b0 + hn; ++b) {
+            float2 d = q4_dot_block2(w + b * q4_row_bytes(dtype, 256u), x0, x1, dtype, b * 256u);
+            acc.x += d.x;
+            acc.y += d.y;
+        }
+    }
+    float sx = acc.x + simd_shuffle_xor(acc.x, ushort(1));
+    float sy = acc.y + simd_shuffle_xor(acc.y, ushort(1));
+    if (part == 0u && valid) {
+        if (is_g) { og0[r] = sx; og1[r] = sy; }
+        else { ou0[r] = sx; ou1[r] = sy; }
+    }
+}
+
 // Fuse the 4 HC prep dispatches (scale 0.25, copy lo, copy inj, silu):
 // thread i < nlo: lo[i] = li[i]*0.25, lo_silu[i] = silu(lo[i]);
 // thread i in [nlo, nlo+4): inj[i-nlo] = li[i]*0.25. Bit-identical to the

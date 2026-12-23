@@ -738,11 +738,11 @@ class Qwen4Metal:
                  [c_uint(16), c_uint(256), c_uint(64)], [16 * 32, 1, 1])
         W41, off41 = self._wbuf(41, l)
         W42, off42 = self._wbuf(42, l)
-        g.encode("q4_gemv2wr_2", [W41, W42, x0, x1,
-                                  b["k"][0], b["v"][0], b["k"][1], b["v"][1]],
+        g.encode("q4_gemv2wr_2s", [W41, W42, x0, x1,
+                                   b["k"][0], b["v"][0], b["k"][1], b["v"][1]],
                  [c_uint(512), c_uint(512), c_uint(2048),
                   c_uint(self._t(41, l)[0]), c_uint(self._t(42, l)[0])],
-                 [1024, 1, 1], offsets=[off41, off42, 0, 0, 0, 0, 0, 0])
+                 [2 * 1024, 1, 1], offsets=[off41, off42, 0, 0, 0, 0, 0, 0])
         W44, off44 = self._wbuf(44, l)
         g.encode("q4_copy2", [b["k"][0], b["kn2"][0], b["k"][1], b["kn2"][1]],
                  [c_uint(512)], [512, 1, 1])
@@ -836,10 +836,10 @@ class Qwen4Metal:
                  [c_uint(2048), c_uint(8)], [2048, 1, 1])
         W15, off15 = self._wbuf(15, l)
         W16, off16 = self._wbuf(16, l)
-        g.encode("q4_gemv2w_2", [W15, W16, b["x"][0], b["x"][1],
-                                 b["gt"][0], b["up"][0], b["gt"][1], b["up"][1]],
+        g.encode("q4_gemv2w_2s", [W15, W16, b["x"][0], b["x"][1],
+                                  b["gt"][0], b["up"][0], b["gt"][1], b["up"][1]],
                  [c_uint(512), c_uint(2048), c_uint(self._t(15, l)[0]), c_uint(self._t(16, l)[0])],
-                 [2 * 512, 1, 1], offsets=[off15, off16, 0, 0, 0, 0, 0, 0])
+                 [2 * 2 * 512, 1, 1], offsets=[off15, off16, 0, 0, 0, 0, 0, 0])
         g.encode("q4_silu_mul2", [b["gt"][0], b["up"][0], b["gu"][0],
                                   b["gt"][1], b["up"][1], b["gu"][1]], [c_uint(512)], [512, 1, 1])
         self._gemv2(17, l, b["gu"][0], b["gu"][1], b["sh"][0], b["sh"][1], 2048, 512)
