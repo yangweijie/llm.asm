@@ -92,6 +92,10 @@ jobs:
         run: make -C 01-qwen3-inference/arm64/metal parity
       - name: Check the Q4_0 synthetic models
         run: python3 01-qwen3-inference/arm64/test_q4.py --smoke 01-qwen3-inference/arm64/metal/build/asm-llm-metal
+      - name: Check the Q4_K kernels
+        run: python3 01-qwen3-inference/arm64/test_q4k.py
+      - name: Check the sampling module
+        run: python3 01-qwen3-inference/arm64/test_sample.py
 
   arm64-kernels:
     name: ARMv8-A math and Q8_0 (Cortex-A72, QEMU)
