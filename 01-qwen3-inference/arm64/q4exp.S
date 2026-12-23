@@ -25,6 +25,7 @@
     .global dequant_row_bf16, dequant_row_iq4_nl, dequant_row_iq1_s
     .global dequant_row_iq1_m, dequant_row_iq2_xxs, dequant_row_iq2_xs
     .global matmul_iq1_s, matmul_iq1_m, matmul_iq2_xxs, matmul_iq2_xs
+    .global gdn_rec_head
 
     .macro adrl reg, sym
     .ifdef DARWIN
@@ -698,10 +699,89 @@ matmul_iq2_xs:
 .Lq2sm_ret:
     ret
 
+
+/* ---------------------------------------------------------------------------
+ * DeltaNet single-head recurrence (Gated DeltaNet, dk = 128).
+ * gdn_rec_head(x0=S, x1=q, x2=k, x3=v, x4=out, s0=beta, s1=eg)
+ *   S: 128 x 128 float32 row-major (row i = k index, column j = v index, row
+ *      stride 512 B), updated in place. q, k, v, out: 128 float32 each.
+ *      eg = exp(g) is passed in by the caller.
+ * Spec (float32; columns in chunks of 4, rows i ascending):
+ *   S[i][j]  = fl(S[i][j] * eg)
+ *   mem[j]   = fma(k[i], S[i][j], mem[j])        i = 0..127 from +0.0f
+ *   delta[j] = fl(fl(v[j] - mem[j]) * beta)
+ *   S[i][j]  = fma(k[i], delta[j], S[i][j])
+ *   out[j]   = fl(sum_i fma(q[i], S[i][j])) * fl(1/sqrt(128))
+ * Clobbers x0-x11, v0-v4, v8, v9, NZCV.
+ * ------------------------------------------------------------------------- */
+gdn_rec_head:
+    mov     x10, x2                     /* k base */
+    mov     x11, x1                     /* q base */
+    adrl    x5, gdn_inv_sqrt128
+    ldr     s9, [x5]
+    dup     v9.4s, v9.s[0]
+    dup     v2.4s, v1.s[0]              /* eg (s1) */
+    dup     v8.4s, v0.s[0]              /* beta (s0) */
+    mov     x5, #0                      /* chunk 0..31 (4 columns) */
+.Lgdn_chunk:
+    lsl     x6, x5, #4                  /* column byte offset */
+    add     x7, x0, x6
+    movi    v0.4s, #0                   /* mem */
+    mov     x8, x7
+    mov     x2, x10
+    mov     x9, #128
+.Lgdn_p1:
+    ldr     q1, [x8]
+    fmul    v1.4s, v1.4s, v2.4s
+    str     q1, [x8]
+    ldr     s3, [x2], #4
+    dup     v3.4s, v3.s[0]
+    fmla    v0.4s, v3.4s, v1.4s
+    add     x8, x8, #512
+    subs    x9, x9, #1
+    b.ne    .Lgdn_p1
+    add     x8, x3, x6
+    ldr     q4, [x8]
+    fsub    v4.4s, v4.4s, v0.4s
+    fmul    v0.4s, v4.4s, v8.4s         /* delta */
+    mov     x8, x7
+    mov     x2, x10
+    mov     x9, #128
+.Lgdn_p2:
+    ldr     q1, [x8]
+    ldr     s3, [x2], #4
+    dup     v3.4s, v3.s[0]
+    fmla    v1.4s, v3.4s, v0.4s
+    str     q1, [x8]
+    add     x8, x8, #512
+    subs    x9, x9, #1
+    b.ne    .Lgdn_p2
+    movi    v4.4s, #0
+    mov     x8, x7
+    mov     x2, x11
+    mov     x9, #128
+.Lgdn_p3:
+    ldr     q1, [x8]
+    ldr     s3, [x2], #4
+    dup     v3.4s, v3.s[0]
+    fmla    v4.4s, v3.4s, v1.4s
+    add     x8, x8, #512
+    subs    x9, x9, #1
+    b.ne    .Lgdn_p3
+    fmul    v4.4s, v4.4s, v9.4s
+    add     x8, x4, x6
+    str     q4, [x8]
+    add     x5, x5, #1
+    cmp     x5, #32
+    b.ne    .Lgdn_chunk
+    ret
+
     .ifdef DARWIN
     .const
     .else
     .section .rodata
     .endif
     .align 4
+gdn_inv_sqrt128:
+    .word   0x3db504f3            /* fl(1/sqrt(128)) */
     .include "q4exp_tables.inc"

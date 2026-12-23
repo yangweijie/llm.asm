@@ -1,0 +1,128 @@
+#!/usr/bin/env python3
+"""Unit tests for the arm64 qwen4exp ops in q4exp.S (beyond the GGML quants).
+
+  gdn_rec_head(S, q, k, v, out, beta, eg): Gated DeltaNet single-head
+    recurrence on a 128x128 float32 state (row i = k index, column j = v
+    index, row stride 512 B), updated in place:
+      S[i][j]  = fl(S[i][j] * eg)
+      mem[j]   = fma(k[i], S[i][j], mem[j])        i = 0..127 from +0.0f
+      delta[j] = fl(fl(v[j] - mem[j]) * beta)
+      S[i][j]  = fma(k[i], delta[j], S[i][j])
+      out[j]   = fl(sum_i fma(q[i], S[i][j])) * fl(1/sqrt(128))
+
+Checked bit-for-bit (uint32 view) against a numpy/libm-fmaf reference.
+"""
+import ctypes
+import os
+import subprocess
+import sys
+import tempfile
+
+import numpy as np
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+SRC = os.path.join(HERE, "q4exp.S")
+
+SHIM = """
+typedef unsigned long u64;
+extern void gdn_rec_head(float *S, const float *q, const float *k, const float *v,
+                         float *out, float beta, float eg) __asm__("gdn_rec_head");
+void t_gdn(float *S, const float *q, const float *k, const float *v, float *out,
+           float beta, float eg) {
+    gdn_rec_head(S, q, k, v, out, beta, eg);
+}
+"""
+
+_libsys = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+_fmaf = _libsys.fmaf
+_fmaf.argtypes = [ctypes.c_float, ctypes.c_float, ctypes.c_float]
+_fmaf.restype = ctypes.c_float
+
+
+def fma32(a, b, c):
+    return np.float32(_fmaf(float(a), float(b), float(c)))
+
+
+INV = np.uint32(0x3DB504F3).view(np.float32)     # fl(1/sqrt(128))
+
+
+class Lib:
+    def __init__(self, tmp):
+        obj = tmp / "q4exp.o"
+        subprocess.run(["clang", "-arch", "arm64", "-Wa,-defsym,DARWIN=1",
+                        "-x", "assembler", "-c", SRC, "-o", str(obj)], check=True)
+        shim = tmp / "shim.c"
+        shim.write_text(SHIM)
+        dylib = tmp / "libq4exp_ops.dylib"
+        subprocess.run(["clang", "-arch", "arm64", "-dynamiclib", "-o", str(dylib),
+                        str(obj), str(shim), "-lSystem"], check=True)
+        self.lib = ctypes.CDLL(str(dylib))
+        self.lib.t_gdn.argtypes = [ctypes.c_void_p] * 5 + [ctypes.c_float, ctypes.c_float]
+
+
+def gdn_ref(S, q, k, v, beta, eg):
+    S = S.astype(np.float32).copy()
+    q = q.astype(np.float32)
+    k = k.astype(np.float32)
+    v = v.astype(np.float32)
+    eg = np.float32(eg)
+    beta = np.float32(beta)
+    mem = np.zeros(128, np.float32)
+    for i in range(128):
+        row = (S[i] * eg).astype(np.float32)
+        S[i] = row
+        ki = float(k[i])
+        for j in range(128):
+            mem[j] = fma32(ki, float(row[j]), mem[j])
+    delta = ((v - mem) * beta).astype(np.float32)
+    for i in range(128):
+        ki = float(k[i])
+        for j in range(128):
+            S[i, j] = fma32(ki, float(delta[j]), S[i, j])
+    out = np.zeros(128, np.float32)
+    for i in range(128):
+        qi = float(q[i])
+        for j in range(128):
+            out[j] = fma32(qi, float(S[i, j]), out[j])
+    out = (out * INV).astype(np.float32)
+    return S, out
+
+
+def check(lib, label, S, q, k, v, beta, eg):
+    S0 = S.astype(np.float32).copy()
+    out = np.zeros(128, np.float32)
+    lib.lib.t_gdn(S0.ctypes.data, q.ctypes.data, k.ctypes.data, v.ctypes.data,
+                  out.ctypes.data, float(beta), float(eg))
+    ref_S, ref_out = gdn_ref(S, q, k, v, beta, eg)
+    if not np.array_equal(S0.view(np.uint32), ref_S.view(np.uint32)):
+        bad = np.argwhere(S0.view(np.uint32) != ref_S.view(np.uint32))[:4]
+        raise AssertionError(f"{label}: state mismatch at {bad}: "
+                             f"{S0[tuple(bad[0])]} vs {ref_S[tuple(bad[0])]}")
+    if not np.array_equal(out.view(np.uint32), ref_out.view(np.uint32)):
+        bad = np.flatnonzero(out.view(np.uint32) != ref_out.view(np.uint32))[:4]
+        raise AssertionError(f"{label}: out mismatch at {bad}: {out[bad]} vs {ref_out[bad]}")
+    print(f"PASS gdn_rec_head {label}: state + out bit-exact")
+
+
+def main():
+    with tempfile.TemporaryDirectory(prefix="q4exp-ops-") as temp:
+        import pathlib
+        lib = Lib(pathlib.Path(temp))
+        rng = np.random.default_rng(2024)
+        # random state, unit-ish inputs (the real model's beta/eg ranges)
+        S = rng.normal(0, 0.05, (128, 128)).astype(np.float32)
+        q = rng.normal(0, 0.2, 128).astype(np.float32)
+        k = rng.normal(0, 0.2, 128).astype(np.float32)
+        v = rng.normal(0, 0.5, 128).astype(np.float32)
+        check(lib, "random", S, q, k, v, 0.6, 0.87)
+        # beta = 0: state only decays, delta = 0
+        check(lib, "beta=0", S, q, k, v, 0.0, 0.9)
+        # eg = 1: no decay
+        check(lib, "eg=1", S, q, k, v, 0.25, 1.0)
+        # zero state with v != 0: first write
+        check(lib, "zero state", np.zeros((128, 128), np.float32), q, k, v, 0.5, 0.5)
+        print("PASS all qwen4 arm64 ops bit-exact")
+
+
+if __name__ == "__main__":
+    main()
