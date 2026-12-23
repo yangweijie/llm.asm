@@ -1,0 +1,179 @@
+#!/usr/bin/env python3
+"""GGML IQ quants (numpy reference) for the qwen4exp arm64 port.
+
+Ported from llama.cpp ggml-quants.c (MIT):
+  dequantize_row_iq1_s, dequantize_row_iq1_m, dequantize_row_iq2_xxs,
+  dequantize_row_iq2_xs, dequantize_row_iq4_nl
+plus BF16 -> float32. Block geometry:
+  IQ1_S   50 B / 256: d f16, qs[32], qh[8] u16
+  IQ1_M   56 B / 256: qs[32], qh[16], scales[8]
+  IQ2_XXS 66 B / 256: d f16, qs[16] u16
+  IQ2_XS  74 B / 256: d f16, qs[32] u16, scales[8]
+  IQ4_NL  18 B / 32 : d f16, qs[16]
+"""
+import numpy as np
+
+from qwen4_tables import iq1s_grid, iq2xxs_grid, iq2xs_grid, kmask_iq2xs, ksigns_iq2xs, kvalues_iq4nl
+
+IQ1S_DELTA = 0.125
+IQ4NL_VALUES = np.frombuffer(kvalues_iq4nl, dtype=np.int8).astype(np.float32)   # [16]
+_IQ2_KMASK = np.frombuffer(kmask_iq2xs, dtype=np.uint8)                          # [8]
+_IQ2_KSIGNS = np.frombuffer(ksigns_iq2xs, dtype=np.uint8)                        # [128]
+
+
+def _grid(raw):
+    return np.frombuffer(raw, dtype="<u8").view(np.uint8).reshape(-1, 8)
+
+
+IQ2XXS_GRID_U8 = _grid(iq2xxs_grid)                      # [256, 8] uint8
+IQ2XS_GRID_U8 = _grid(iq2xs_grid)                        # [512, 8] uint8
+IQ1S_GRID_I8 = np.frombuffer(iq1s_grid, dtype="<u8").view(np.int8).reshape(-1, 8)  # [2048, 8] int8
+
+
+def _signs(idx):
+    """ksigns_iq2xs[idx] as float ±1 [..., 8]."""
+    s = _IQ2_KSIGNS[idx][..., None]                      # [..., 1]
+    neg = (s & _IQ2_KMASK) != 0
+    return np.where(neg, -1.0, 1.0).astype(np.float32)
+
+
+def deq_iq2_xxs(raw, nblocks):
+    """raw: (nblocks, 66) uint8 -> float32 (nblocks * 256)."""
+    b = np.frombuffer(raw, dtype=np.uint8).reshape(nblocks, 66)
+    d = b[:, 0:2].copy().view("<f2").astype(np.float32).reshape(nblocks)   # [nb]
+    qs = b[:, 2:66].copy().view("<u4").reshape(nblocks, 8, 2)
+    a0, a1 = qs[:, :, 0], qs[:, :, 1]                        # [nb, 8]
+    l = np.arange(4)
+    idx = ((a0[:, :, None] >> (8 * l)) & 0xFF).astype(np.int64)      # [nb, 8, 4]
+    sgn = _signs(((a1[:, :, None] >> (7 * l)) & 127).astype(np.int64))  # [nb, 8, 4, 8]
+    db = d[:, None] * (0.5 + (a1 >> 28).astype(np.float32)) * 0.25   # [nb, 8]
+    y = db[:, :, None, None] * IQ2XXS_GRID_U8[idx].astype(np.float32) * sgn
+    return y.reshape(nblocks * 256)
+
+
+def deq_iq2_xs(raw, nblocks):
+    """raw: (nblocks, 74) uint8 -> float32 (nblocks * 256)."""
+    b = np.frombuffer(raw, dtype=np.uint8).reshape(nblocks, 74)
+    d = b[:, 0:2].copy().view("<f2").astype(np.float32).reshape(nblocks)
+    qs = b[:, 2:66].copy().view("<u2").reshape(nblocks, 8, 4)        # [nb, 8, 4]
+    sc = b[:, 66:74].astype(np.uint8)                                # [nb, 8]
+    db0 = d[:, None] * (0.5 + (sc & 0xF).astype(np.float32)) * 0.25
+    db1 = d[:, None] * (0.5 + (sc >> 4).astype(np.float32)) * 0.25
+    idx = (qs & 511).astype(np.int64)
+    sgn = _signs((qs >> 9).astype(np.int64))                         # [nb, 8, 4, 8]
+    db = np.stack([db0, db0, db1, db1], axis=2)                      # [nb, 8, 4]: l//2
+    y = db[:, :, :, None] * IQ2XS_GRID_U8[idx].astype(np.float32) * sgn
+    return y.reshape(nblocks * 256)
+
+
+def deq_iq1_s(raw, nblocks):
+    """raw: (nblocks, 50) uint8 -> float32 (nblocks * 256)."""
+    b = np.frombuffer(raw, dtype=np.uint8).reshape(nblocks, 50)
+    d = b[:, 0:2].copy().view("<f2").astype(np.float32).reshape(nblocks)
+    qs = b[:, 2:34]                                                  # [nb, 32]
+    qh = b[:, 34:50].copy().view("<u2")                              # [nb, 8]
+    l = np.arange(4)
+    ib = np.arange(8)
+    dl = d[:, None] * (2.0 * ((qh >> 12) & 7).astype(np.float32) + 1.0)   # [nb, 8]
+    delta = np.where((qh & 0x8000) != 0, -IQ1S_DELTA, IQ1S_DELTA).astype(np.float32)
+    idx = qs.reshape(nblocks, 8, 4).astype(np.int64) | ((((qh[:, :, None] >> (3 * l)) & 7).astype(np.int64)) << 8)
+    g = IQ1S_GRID_I8[idx].astype(np.float32)                         # [nb, 8, 4, 8]
+    y = dl[:, :, None, None] * (g + delta[:, :, None, None])
+    return y.reshape(nblocks * 256)
+
+
+def deq_iq1_m(raw, nblocks):
+    """raw: (nblocks, 56) uint8 -> float32 (nblocks * 256)."""
+    b = np.frombuffer(raw, dtype=np.uint8).reshape(nblocks, 56)
+    qs = b[:, 0:32].reshape(nblocks, 8, 4)                           # [nb, 8, 4]
+    qh = b[:, 32:48].reshape(nblocks, 8, 2)                          # [nb, 8, 2]
+    sc = b[:, 48:56].copy().view("<u2")                              # [nb, 4]
+    scale_u16 = (sc[:, 0] >> 12) | ((sc[:, 1] >> 8) & 0x00F0) | ((sc[:, 2] >> 4) & 0x0F00) | (sc[:, 3] & 0xF000)
+    d = scale_u16.astype("<u2").view("<f2").astype(np.float32)       # [nb]
+    ib = np.arange(8)
+    pair, half = ib // 2, ib % 2
+    dl1 = d[:, None] * (2.0 * ((sc[:, pair] >> (6 * half)) & 7).astype(np.float32) + 1.0)
+    dl2 = d[:, None] * (2.0 * ((sc[:, pair] >> (6 * half + 3)) & 7).astype(np.float32) + 1.0)
+    h0 = qh[:, :, 0].astype(np.uint32)
+    h1 = qh[:, :, 1].astype(np.uint32)
+    q = qs.astype(np.uint32)
+    idx = np.stack([
+        q[:, :, 0] | ((h0 << 8) & 0x700),
+        q[:, :, 1] | ((h0 << 4) & 0x700),
+        q[:, :, 2] | ((h1 << 8) & 0x700),
+        q[:, :, 3] | ((h1 << 4) & 0x700),
+    ], axis=2).astype(np.int64)                                      # [nb, 8, 4]
+    delta = np.stack([
+        np.where((qh[:, :, 0] & 0x08) != 0, -IQ1S_DELTA, IQ1S_DELTA),
+        np.where((qh[:, :, 0] & 0x80) != 0, -IQ1S_DELTA, IQ1S_DELTA),
+        np.where((qh[:, :, 1] & 0x08) != 0, -IQ1S_DELTA, IQ1S_DELTA),
+        np.where((qh[:, :, 1] & 0x80) != 0, -IQ1S_DELTA, IQ1S_DELTA),
+    ], axis=2).astype(np.float32)                                    # [nb, 8, 4]
+    g = IQ1S_GRID_I8[idx].astype(np.float32)
+    dl = np.stack([dl1, dl1, dl2, dl2], axis=2)                      # [nb, 8, 4]
+    y = dl[:, :, :, None] * (g + delta[:, :, :, None])
+    return y.reshape(nblocks * 256)
+
+
+def deq_iq4_nl(raw, nblocks):
+    """raw: (nblocks, 18) uint8 -> float32 (nblocks * 32)."""
+    b = np.frombuffer(raw, dtype=np.uint8).reshape(nblocks, 18)
+    d = b[:, 0:2].copy().view("<f2").astype(np.float32).reshape(nblocks)
+    q = b[:, 2:18]
+    idx = np.stack([q & 0xF, q >> 4], axis=2).reshape(nblocks, 32).astype(np.int64)
+    return (IQ4NL_VALUES[idx] * d[:, None]).reshape(nblocks * 32)
+
+
+def deq_bf16(raw):
+    u = np.frombuffer(raw, dtype="<u2").astype(np.uint32)
+    return (u << 16).view(np.float32)
+
+
+def deq_f16(raw):
+    return np.frombuffer(raw, dtype="<f2").astype(np.float32)
+
+
+def deq_f32(raw):
+    return np.frombuffer(raw, dtype="<f4").astype(np.float32)
+
+
+BLOCK_BYTES = {0: 4, 1: 2, 30: 2, 19: 50, 29: 56, 16: 66, 17: 74, 20: 18}
+BLOCK_VALS = {0: 1, 1: 1, 30: 1, 19: 256, 29: 256, 16: 256, 17: 256, 20: 32}
+DECODERS = {19: deq_iq1_s, 29: deq_iq1_m, 16: deq_iq2_xxs, 17: deq_iq2_xs, 20: deq_iq4_nl}
+
+
+def dequant_row(raw, dtype, ncols):
+    """Decode one row (ncols values) of a GGML block type to float32."""
+    if dtype == 0:
+        return deq_f32(raw[: 4 * ncols])
+    if dtype == 1:
+        return deq_f16(raw[: 2 * ncols])
+    if dtype == 30:
+        return deq_bf16(raw[: 2 * ncols])
+    vals = BLOCK_VALS[dtype]
+    nb = ncols // vals
+    return DECODERS[dtype](raw[: nb * BLOCK_BYTES[dtype]], nb)
+
+
+if __name__ == "__main__":
+    # self-test: block geometry and value ranges
+    import os
+    import struct
+    rs = np.random.default_rng(1)
+    for name, fn, bsz, nb in (("IQ1_S", deq_iq1_s, 50, 3), ("IQ1_M", deq_iq1_m, 56, 3),
+                              ("IQ2_XXS", deq_iq2_xxs, 66, 3), ("IQ2_XS", deq_iq2_xs, 74, 3),
+                              ("IQ4_NL", deq_iq4_nl, 18, 24)):
+        raw = bytearray()
+        for i in range(nb):
+            body = rs.integers(0, 256, bsz, dtype=np.uint8).tobytes()
+            if name in ("IQ1_S", "IQ2_XXS", "IQ2_XS"):
+                raw += struct.pack("<e", 0.01) + body[2:]
+            elif name == "IQ4_NL":
+                raw += struct.pack("<e", 0.01) + body[2:]
+            else:
+                raw += body
+        y = fn(bytes(raw), nb)
+        assert y.size == nb * (32 if name == "IQ4_NL" else 256), (name, y.size)
+        assert np.isfinite(y).all(), name
+        print(f"{name}: ok, absmax {np.abs(y).max():.4f}")
+    print("PASS qwen4_quants self-test")
