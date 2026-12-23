@@ -41,7 +41,7 @@ sys.path.insert(0, str(HERE))
 import test_kernels as tk  # noqa: E402  (ctypes Metal harness)
 
 MSL = HERE / "kernels.msl"
-ASMBIN = Path("/tmp/qwen3-0.6b/model-q4.asmbin")
+ASMBIN = HERE.parent.parent.parent.parent / "models" / "qwen3-0.6b" / "model-q4e.asmbin"
 
 # ---- Qwen3-0.6B defaults (used if the asmbin is missing) -------------------
 DEF = dict(dim=1024, hidden=3072, layers=28, heads=16, kv_heads=8, hd=128,

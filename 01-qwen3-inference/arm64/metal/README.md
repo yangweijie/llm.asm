@@ -68,11 +68,15 @@ make -C 01-qwen3-inference/arm64 -f Makefile.macos METAL=1 smoke
 `q4.o` 都带 `-defsym,Q4=1`，按模型 header 的 `q4_mask` 与 `Q4_EMBED` 分派）：
 
 ```sh
-# 0.6B（fp16 scale）：Q8_0 / Q4（Q8 tied lm_head）/ Q4e（Q4 embed+lm_head）
-M=/tmp/qwen3-0.6b/model.asmbin
+# 模型放在仓库根的 models/（已 gitignore），从 metal/ 目录用相对路径访问
+# 0.6B（fp16 scale）：Q8_0 / Q4e（Q4 embed+lm_head）/ Q4_Ke（Q4_K 层 + Q4 embed）
+MODELS=../../../models
+M=$MODELS/qwen3-0.6b/model.asmbin
 build/asm-llm-metal -m $M --tokens 9707 -n 128 --print-tokens
-build/asm-llm-metal -m /tmp/qwen3-0.6b/model-q4.asmbin --tokens 9707 -n 128 --print-tokens
-build/asm-llm-metal -m /tmp/qwen3-0.6b/model-q4e.asmbin --tokens 9707 -n 128 --print-tokens
+build/asm-llm-metal -m $MODELS/qwen3-0.6b/model-q4e.asmbin --tokens 9707 -n 128 --print-tokens
+build/asm-llm-metal -m $MODELS/qwen3-0.6b/model-q4ke.asmbin --tokens 9707 -n 128 --print-tokens
+# 1.7B（28 层，Q4_K + Q4 embed，978 MB）
+build/asm-llm-metal -m $MODELS/qwen3-1.7b/model-q4ke.asmbin --tokens 9707 -n 64 --print-tokens
 
 # 采样：--temperature T --top-k K --top-p P --seed S（默认贪心；--temperature 0 即贪心）
 build/asm-llm-metal -m $M --tokens 9707 -n 64 --print-tokens --temperature 0.7 --top-k 20 --top-p 0.9 --seed 123

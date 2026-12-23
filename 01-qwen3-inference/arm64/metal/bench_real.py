@@ -20,12 +20,16 @@ import time
 
 GEN_RE = re.compile(r"GEN_TOKENS:\s*([0-9,\s]*)")
 
+# Models live in the repo-root models/ directory (gitignored).
+_REPO = os.path.dirname(
+    os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+)
+_MODELS = os.path.join(_REPO, "models", "qwen3-0.6b")
+
 DEFAULT_MODELS = [
-    "/tmp/qwen3-0.6b/model.asmbin",        # Q8_0
-    "/tmp/qwen3-0.6b/model-q4.asmbin",     # Q4_0 layers, Q8 lm_head
-    "/tmp/qwen3-0.6b/model-q4e.asmbin",    # Q4_0 + Q4 embed/lm_head
-    "/tmp/qwen3-0.6b/model-q4k.asmbin",    # Q4_K layers, Q8 lm_head
-    "/tmp/qwen3-0.6b/model-q4ke.asmbin",   # Q4_K + Q4 embed/lm_head
+    os.path.join(_MODELS, "model.asmbin"),       # Q8_0
+    os.path.join(_MODELS, "model-q4e.asmbin"),   # Q4_0 + Q4 embed/lm_head
+    os.path.join(_MODELS, "model-q4ke.asmbin"),  # Q4_K + Q4 embed/lm_head
 ]
 
 DEFAULT_PROMPT_LENS = [1, 32, 128]

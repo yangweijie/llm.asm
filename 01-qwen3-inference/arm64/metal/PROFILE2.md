@@ -150,7 +150,7 @@ prefill 侧（同一口径，112 dispatch / cb）：
 「逐项链 8–30 ms」与「4 token 连跑 52 ms」之间还有一档时钟差）。
 prefill：逐项 12552 vs 全链 13455（+7%），vs 持续全链 14364（+14%）。
 
-**端到端**（`build/asm-llm-metal -m /tmp/qwen3-0.6b/model.asmbin --print-tokens`，3 次取 min）：
+**端到端**（`build/asm-llm-metal -m ../../../models/qwen3-0.6b/model.asmbin --print-tokens`，3 次取 min）：
 
 | 场景 | 实测 | 换算 |
 |---|---|---|

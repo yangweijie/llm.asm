@@ -1,6 +1,6 @@
 # Metal decode 时间拆解（Qwen3-0.6B Q8_0, Apple M4）
 
-模型：`/tmp/qwen3-0.6b/model.asmbin`（643,469,504 B；权重 633,233,408 B + ~10.2 MB 非权重），28 层，dim=1024，hidden=3072，vocab=151936，GQA 16/8，head_dim=128。
+模型：`models/qwen3-0.6b/model.asmbin`（仓库根 models/，已 gitignore；643,469,504 B；权重 633,233,408 B + ~10.2 MB 非权重），28 层，dim=1024，hidden=3072，vocab=151936，GQA 16/8，head_dim=128。
 权重布局（按 kernel `gemv_q8_0` 与文件大小核对）：每行 = K 个 int8 + K/32 个 fp16 scale → 每行 `K + K/32*2` 字节 = **1.0625 B/权重**。
 所有数字均为本机实测（ctypes 驱动 `kernels.msl`，`test_kernels.Metal`；e2e 为 `build/asm-llm-metal`），标注「估算」者为推算。
 

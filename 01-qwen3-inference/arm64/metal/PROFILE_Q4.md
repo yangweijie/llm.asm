@@ -1,7 +1,7 @@
 # Q4_0 decode 分项剖析（Qwen3-0.6B Q4_0, Apple M4）
 
-本文剖析 Q4_0 模型（`/tmp/qwen3-0.6b/model-q4.asmbin`，423,268,544 B，`q4_mask=0x7F`，
-Q8_0 tied embed/lm_head）在**当前 `host.S` decode 路径**（`transformer_forward`，255 个
+本文剖析 Q4_0 模型（`models/qwen3-0.6b/model-q4e.asmbin`，`q4_mask=0x7F` + Q4_EMBED；
+Q4_0 embed/lm_head）在**当前 `host.S` decode 路径**（`transformer_forward`，255 个
 dispatch / 254 个 barrier）上的 GPU 时间，全部数字由 `prof_q4.py` 实测。
 
 剖析时的 `kernels.msl` 版本：sha256 前缀 `079c622e`、size 136,452、
@@ -290,7 +290,7 @@ python3 prof_q4.py            # 全量，约 60–90 s
 python3 prof_q4.py --quick    # 5 samples / 8 reps，约 15 s
 ```
 
-`prof_q4.py` 只读 `kernels.msl`、`test_kernels.py` 与 `/tmp/qwen3-0.6b/model-q4.asmbin` 的
+`prof_q4.py` 只读 `kernels.msl`、`test_kernels.py` 与 `models/qwen3-0.6b/model-q4e.asmbin` 的
 128 B 头，不写任何文件；输出直接是 Markdown 表格。表头会打印 `kernels.msl` 的 sha256 前缀与
 mtime，便于对照内核版本。
 
