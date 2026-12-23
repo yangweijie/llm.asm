@@ -922,9 +922,8 @@ q4_gdn:
     lsl     x11, x28, #9                 /* h * 128 * 4 */
     add     x3, x25, x11                 /* v[h] */
     add     x4, x21, x11                 /* o[h] */
-    ldr     s0, [x24, x28, lsl #2]       /* beta[h] */
-    ldr     s1, [x23, x28, lsl #2]       /* g[h] */
-    bl      q4exp_expf                   /* s0 = exp(g[h]) -> eg in s1? */
+    ldr     s0, [x23, x28, lsl #2]       /* g[h] */
+    bl      q4exp_expf                   /* s0 = exp(g[h]) */
     fmov    s1, s0                       /* eg */
     ldr     s0, [x24, x28, lsl #2]       /* beta */
     bl      gdn_rec_head
