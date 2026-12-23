@@ -583,66 +583,52 @@ kernel void q4_gdn_rec(device float *S [[buffer(0)]], device const float *q [[bu
 // moe_route: stable softmax + top-8 (one thread, strict >, lowest index wins).
 kernel void q4_moe_route(device const float *logits [[buffer(0)]], device uint *sel [[buffer(1)]],
                          device float *w [[buffer(2)]], constant uint &E [[buffer(3)]],
-                         constant uint &topk [[buffer(4)]], uint tid [[thread_position_in_grid]]) {
-    // One 256-thread threadgroup: expf/div in parallel; the top-k selection is
-    // a 32-way parallel reduction per round (ties: lowest index, matching the
-    // original stable single-thread scan bit for bit).
-    threadgroup float tmp[256];
-    threadgroup float gsum[1];
-    threadgroup float lm[32];
-    threadgroup uint li[32];
+                         constant uint &topk [[buffer(4)]],
+                         uint lane [[thread_index_in_threadgroup]]) {
+    // One warp (32 lanes), 8 experts per lane (E = 256): warp reductions only,
+    // no threadgroup barriers. Ties break to the lowest expert index.
+    uint base = lane * 8u;
+    float v[8];
     float m = -3.4028234663852886e+38f;
-    for (uint i = tid; i < E; i += 256u) m = fmax(m, logits[i]);
-    tmp[tid] = m;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (tid == 0u) {
-        float mx = tmp[0];
-        for (uint i = 1u; i < 256u; ++i) mx = fmax(mx, tmp[i]);
-        tmp[0] = mx;
+    for (uint j = 0; j < 8u; ++j) {
+        uint idx = base + j;
+        float x = (idx < E) ? logits[idx] : -3.4028234663852886e+38f;
+        v[j] = x;
+        m = fmax(m, x);
     }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    float mx = tmp[0];
-    for (uint i = tid; i < E; i += 256u) tmp[i] = q4_fast_expf(logits[i] - mx);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (tid == 0u) {
-        float sum = 0.0f;
-        for (uint i = 0u; i < E; ++i) sum += tmp[i];
-        gsum[0] = sum;
+    float mx = simd_max(m);
+    float s = 0.0f;
+    for (uint j = 0; j < 8u; ++j) {
+        uint idx = base + j;
+        float p = (idx < E) ? q4_fast_expf(v[j] - mx) : 0.0f;
+        v[j] = p;
+        s += p;
     }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    float sum = gsum[0];
-    for (uint i = tid; i < E; i += 256u) tmp[i] = tmp[i] / sum;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float sum = simd_sum(s);
+    for (uint j = 0; j < 8u; ++j) v[j] = v[j] / sum;
     float psum = 0.0f;
-    for (uint k = 0u; k < topk; ++k) {
-        if (tid < 32u) {
-            float bv = -1.0f;
-            uint bi = 0u;
-            for (uint j = 0u; j < 8u; ++j) {
-                uint idx = tid * 8u + j;
-                if (idx < E && tmp[idx] > bv) { bv = tmp[idx]; bi = idx; }
-            }
-            lm[tid] = bv;
-            li[tid] = bi;
+    for (uint k = 0; k < topk; ++k) {
+        float lbv = -1.0f;
+        uint lbi = base;
+        for (uint j = 0; j < 8u; ++j) {
+            if (v[j] > lbv) { lbv = v[j]; lbi = base + j; }
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (tid == 0u) {
-            float bv = -1.0f;
-            uint bi = 0u;
-            for (uint t = 0u; t < 32u; ++t) {
-                if (lm[t] > bv) { bv = lm[t]; bi = li[t]; }
-            }
-            sel[k] = bi;
-            w[k] = bv;
-            psum += bv;
-            tmp[bi] = -2.0f;
-            if (k + 1u == topk) gsum[0] = psum;
+        float bv = lbv;
+        uint bi = lbi;
+        for (int off = 16; off >= 1; off >>= 1) {
+            float ov = simd_shuffle_xor(bv, ushort(off));
+            uint oi = simd_shuffle_xor(bi, ushort(off));
+            if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (lane == 0u) { sel[k] = bi; w[k] = bv; }
+        psum += bv;
+        if ((bi >> 3u) == lane) {
+            for (uint q = 0; q < 8u; ++q)
+                if (base + q == bi) v[q] = -1.0f;
+        }
     }
-    if (tid == 0u) {
-        float ps = gsum[0];
-        for (uint k = 0u; k < topk; ++k) w[k] = w[k] / ps;
+    if (lane == 0u) {
+        for (uint k = 0; k < topk; ++k) w[k] = w[k] / psum;
     }
 }
 
@@ -1406,71 +1392,54 @@ kernel void q4_moe_route2(device const float *logits0 [[buffer(0)]], device cons
                           device uint *sel0 [[buffer(2)]], device uint *sel1 [[buffer(3)]],
                           device float *w0 [[buffer(4)]], device float *w1 [[buffer(5)]],
                           constant uint &E [[buffer(6)]], constant uint &topk [[buffer(7)]],
-                          uint tid [[thread_position_in_grid]]) {
-    threadgroup float tmp[2][256];
-    threadgroup float gsum[2];
-    threadgroup float lm[2][32];
-    threadgroup uint li[2][32];
-    for (uint t = 0u; t < 2u; ++t) {
-        device const float *logits = (t == 0u) ? logits0 : logits1;
-        float m = -3.4028234663852886e+38f;
-        for (uint i = tid; i < E; i += 256u) m = fmax(m, logits[i]);
-        tmp[t][tid] = m;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (tid == 0u) {
-            float mx = tmp[t][0];
-            for (uint i = 1u; i < 256u; ++i) mx = fmax(mx, tmp[t][i]);
-            tmp[t][0] = mx;
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        float mx = tmp[t][0];
-        for (uint i = tid; i < E; i += 256u) tmp[t][i] = q4_fast_expf(logits[i] - mx);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (tid == 0u) {
-            float sum = 0.0f;
-            for (uint i = 0u; i < E; ++i) sum += tmp[t][i];
-            gsum[t] = sum;
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        float sum = gsum[t];
-        for (uint i = tid; i < E; i += 256u) tmp[t][i] = tmp[t][i] / sum;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+                          uint t [[threadgroup_position_in_grid]],
+                          uint lane [[thread_index_in_threadgroup]]) {
+    // One warp per token (grid [2,1,1], threads (32,1,1)), 8 experts per lane.
+    device const float *logits = (t == 0u) ? logits0 : logits1;
+    device uint *sel = (t == 0u) ? sel0 : sel1;
+    device float *w = (t == 0u) ? w0 : w1;
+    uint base = lane * 8u;
+    float v[8];
+    float m = -3.4028234663852886e+38f;
+    for (uint j = 0; j < 8u; ++j) {
+        uint idx = base + j;
+        float x = (idx < E) ? logits[idx] : -3.4028234663852886e+38f;
+        v[j] = x;
+        m = fmax(m, x);
     }
-    for (uint t = 0u; t < 2u; ++t) {
-        device uint *sel = (t == 0u) ? sel0 : sel1;
-        device float *w = (t == 0u) ? w0 : w1;
-        float psum = 0.0f;
-        for (uint k = 0u; k < topk; ++k) {
-            if (tid < 32u) {
-                float bv = -1.0f;
-                uint bi = 0u;
-                for (uint j = 0u; j < 8u; ++j) {
-                    uint idx = tid * 8u + j;
-                    if (idx < E && tmp[t][idx] > bv) { bv = tmp[t][idx]; bi = idx; }
-                }
-                lm[t][tid] = bv;
-                li[t][tid] = bi;
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            if (tid == 0u) {
-                float bv = -1.0f;
-                uint bi = 0u;
-                for (uint q = 0u; q < 32u; ++q) {
-                    if (lm[t][q] > bv) { bv = lm[t][q]; bi = li[t][q]; }
-                }
-                sel[k] = bi;
-                w[k] = bv;
-                psum += bv;
-                tmp[t][bi] = -2.0f;
-                if (k + 1u == topk) gsum[t] = psum;
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
+    float mx = simd_max(m);
+    float s = 0.0f;
+    for (uint j = 0; j < 8u; ++j) {
+        uint idx = base + j;
+        float p = (idx < E) ? q4_fast_expf(v[j] - mx) : 0.0f;
+        v[j] = p;
+        s += p;
+    }
+    float sum = simd_sum(s);
+    for (uint j = 0; j < 8u; ++j) v[j] = v[j] / sum;
+    float psum = 0.0f;
+    for (uint k = 0; k < topk; ++k) {
+        float lbv = -1.0f;
+        uint lbi = base;
+        for (uint j = 0; j < 8u; ++j) {
+            if (v[j] > lbv) { lbv = v[j]; lbi = base + j; }
         }
-        if (tid == 0u) {
-            float ps = gsum[t];
-            for (uint k = 0u; k < topk; ++k) w[k] = w[k] / ps;
+        float bv = lbv;
+        uint bi = lbi;
+        for (int off = 16; off >= 1; off >>= 1) {
+            float ov = simd_shuffle_xor(bv, ushort(off));
+            uint oi = simd_shuffle_xor(bi, ushort(off));
+            if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (lane == 0u) { sel[k] = bi; w[k] = bv; }
+        psum += bv;
+        if ((bi >> 3u) == lane) {
+            for (uint q = 0; q < 8u; ++q)
+                if (base + q == bi) v[q] = -1.0f;
+        }
+    }
+    if (lane == 0u) {
+        for (uint k = 0; k < topk; ++k) w[k] = w[k] / psum;
     }
 }
 

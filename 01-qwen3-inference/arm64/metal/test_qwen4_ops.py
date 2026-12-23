@@ -172,7 +172,7 @@ def main():
     lg = rng.normal(0, 3, E).astype(np.float32)
     sel = np.zeros(topk, np.uint32); ww3 = np.zeros(topk, np.float32)
     bsel = gpu.buffer(sel); bw3 = gpu.buffer(ww3)
-    gpu.run("q4_moe_route", [gpu.buffer(lg), bsel, bw3], [u(E), u(topk)], [1, 1, 1], [256, 1, 1])
+    gpu.run("q4_moe_route", [gpu.buffer(lg), bsel, bw3], [u(E), u(topk)], [1, 1, 1], [32, 1, 1])
     sel[:] = np.frombuffer(gpu.read(bsel, sel.nbytes), np.uint32)
     ww3[:] = np.frombuffer(gpu.read(bw3, ww3.nbytes), np.float32)
     p = np.exp(lg - lg.max()).astype(np.float64); p /= p.sum()
