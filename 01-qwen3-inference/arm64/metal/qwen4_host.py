@@ -459,7 +459,7 @@ class Qwen4Metal:
                  [c_uint(16), c_uint(128), c_float(self.EPS), c_uint(0)], [16, 1, 1],
                  offsets=[8192, 0, 0, 0, 0])
         g.encode("q4_gdn_rec", [b["ssm"], b["qn"], b["kn"], b["co"], b["o"], b["beta"], b["g"]],
-                 [], [128, 32, 1], offsets=[sbase, 0, 0, 16384, 0, 0, 0])
+                 [], [4, 32, 1], threads=(32, 1, 1), offsets=[sbase, 0, 0, 16384, 0, 0, 0])
         W34, off34 = self._wbuf(34, l)
         g.encode("q4_vec_sigmoid", [b["qkvz"], b["zsig"]], [c_uint(4096)], [4096, 1, 1],
                  offsets=[32768, 0, 0])
@@ -707,7 +707,7 @@ class Qwen4Metal:
         for t in (0, 1):  # ssm recurrence is sequential in position order
             g.encode("q4_gdn_rec", [self.b["ssm"], b["qn"][t], b["kn"][t], b["co"][t], b["o"][t],
                                     b["beta"][t], b["g"][t]],
-                     [], [128, 32, 1], offsets=[sbase, 0, 0, 16384, 0, 0, 0])
+                     [], [4, 32, 1], threads=(32, 1, 1), offsets=[sbase, 0, 0, 16384, 0, 0, 0])
             if t == 0:  # ssm state after token 0, for rollback on draft reject
                 g.encode("q4_copy", [self.b["ssm"], self.snap_ssm], [c_uint(32 * 128 * 128)],
                          [32 * 128 * 128, 1, 1], offsets=[sbase, sbase, 0])

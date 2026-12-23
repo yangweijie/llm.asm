@@ -568,18 +568,24 @@ kernel void q4_gdn_rec(device float *S [[buffer(0)]], device const float *q [[bu
     device const float *qh = q + kh * 128u;
     device const float *kk = k + kh * 128u;
     device float *Sh = S + h * 128u * 128u;
+    float decay = exp(eg[h]);
     float mem = 0.0f;
+    for (uint i = 0; i < 128u; ++i)
+        mem = fma(kk[i], Sh[i * 128u + j] * decay, mem);
+    float delta = (v[h * 128u + j] - mem) * beta[h];
+    // Decay is applied on the fly in both passes: S is read twice and written
+    // once (no intermediate decayed write). q @ (s + k*delta) is split into
+    // (q @ s) + delta * (q @ k) to avoid a third pass over S.
+    float acc = 0.0f;
+    float qk = 0.0f;
     for (uint i = 0; i < 128u; ++i) {
         uint ofs = i * 128u + j;
-        float s = Sh[ofs] * exp(eg[h]);
-        Sh[ofs] = s;
-        mem = fma(kk[i], s, mem);
+        float s = Sh[ofs] * decay;
+        acc = fma(qh[i], s, acc);
+        qk = fma(qh[i], kk[i], qk);
+        Sh[ofs] = fma(kk[i], delta, s);
     }
-    float delta = (v[h * 128u + j] - mem) * beta[h];
-    for (uint i = 0; i < 128u; ++i) Sh[i * 128u + j] = fma(kk[i], delta, Sh[i * 128u + j]);
-    float acc = 0.0f;
-    for (uint i = 0; i < 128u; ++i) acc = fma(qh[i], Sh[i * 128u + j], acc);
-    out[h * 128u + j] = acc * 0.08838834764831845f;  // 1/sqrt(128)
+    out[h * 128u + j] = (acc + delta * qk) * 0.08838834764831845f;  // 1/sqrt(128)
 }
 
 // moe_route: stable softmax + top-8 (one thread, strict >, lowest index wins).
