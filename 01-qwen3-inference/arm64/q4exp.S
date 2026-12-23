@@ -24,6 +24,7 @@
     .text
     .global dequant_row_bf16, dequant_row_iq4_nl, dequant_row_iq1_s
     .global dequant_row_iq1_m, dequant_row_iq2_xxs, dequant_row_iq2_xs
+    .global matmul_iq1_s, matmul_iq1_m, matmul_iq2_xxs, matmul_iq2_xs
 
     .macro adrl reg, sym
     .ifdef DARWIN
@@ -337,6 +338,364 @@ dequant_row_iq2_xs:
     subs    x2, x2, #256
     b.ne    .Lq2s_blk
 .Lq2s_done:
+    ret
+
+
+/* ---------------------------------------------------------------------------
+ * IQ matmuls (x is packed Q8_0: K int8 codes then K/32 fp32 scales).
+ * Accumulation order (the arm64 engine spec; Metal mirrors it):
+ *   per 32-value block b (ascending), xs_b = fl(xs[b]), xsum_b = xsum[b]:
+ *     for l = 0..3 (8-value sub-groups inside the block):
+ *       T  = exact integer sum of (signed grid code) * xq over the 8 values
+ *       S  = fl(dl * xs_b)                dl = the sub-group's fp32 scale
+ *       F  = fma(float(T), S, F)
+ *   IQ1_S / IQ1_M (w = dl * (grid + delta)):
+ *       M  = fl(dl * delta)               delta = ±0.125
+ *       G  = fma(M, xsum_b, G)
+ *   out = fl(F + G)   (IQ2_XXS / IQ2_XS: out = F)
+ * F and G start at +0.0f. xsum_b = fl(xs_b * float(sum of the 32 xq)) is
+ * computed on the stack first (nb = K/32 entries) for the IQ1 types.
+ * ------------------------------------------------------------------------- */
+    .macro dot8_q1 tacc
+    mov     \tacc, #0
+    .irp j, 0, 1, 2, 3, 4, 5, 6, 7
+    sbfx    x25, x23, #(8*\j), #8
+    ldrsb   w26, [x10], #1
+    madd    \tacc, w25, w26, \tacc
+    .endr
+    .endm
+
+    .macro dot8_q2 tacc, signs
+    mov     \tacc, #0
+    .irp j, 0, 1, 2, 3, 4, 5, 6, 7
+    ubfx    x25, x23, #(8*\j), #8
+    ldrsb   w26, [x10], #1
+    tst     \signs, #(1 << \j)
+    b.eq    6f
+    neg     w25, w25
+6:
+    madd    \tacc, w25, w26, \tacc
+    .endr
+    .endm
+
+    .macro xsum_buf
+    lsr     x6, x4, #5
+    lsl     x7, x6, #2
+    add     x7, x7, #15
+    bic     x7, x7, #15
+    sub     sp, sp, x7
+    mov     x9, x1
+    mov     x13, sp
+    add     x14, x1, x4
+    mov     x11, x6
+1:
+    mov     w10, #32
+    mov     w12, #0
+2:
+    ldrsb   w15, [x9], #1
+    add     w12, w12, w15
+    subs    w10, w10, #1
+    b.ne    2b
+    ldr     s1, [x14], #4
+    scvtf   s2, w12
+    fmul    s2, s2, s1
+    str     s2, [x13], #4
+    subs    x11, x11, #1
+    b.ne    1b
+    .endm
+
+/* x0=W, x1=packed x, x2=out, x3=rows, x4=K (multiple of 256). */
+matmul_iq1_s:
+    cbz     x3, .Lq1sm_ret
+    xsum_buf
+    adrl    x8, iq1s_grid
+    movz    w16, #0x3e00, lsl #16
+    fmov    s7, w16                     /* 0.125f */
+    lsr     x17, x4, #8                 /* blocks of 256 */
+    mov     x18, #50
+    mul     x18, x17, x18               /* row stride */
+.Lq1sm_row:
+    mov     x9, x0
+    mov     x10, x1
+    add     x11, x1, x4
+    mov     x12, sp
+    fmov    s0, wzr
+    fmov    s1, wzr
+    mov     x5, x17
+.Lq1sm_blk:
+    ldrh    w16, [x9]
+    fmov    h3, w16
+    fcvt    s2, h3                      /* d */
+    add     x13, x9, #2                 /* qs */
+    add     x15, x9, #34                /* qh */
+    mov     w19, #8
+.Lq1sm_ib:
+    ldrh    w16, [x15], #2              /* qh[ib] */
+    ubfx    w20, w16, #12, #3
+    lsl     w20, w20, #1
+    add     w20, w20, #1
+    scvtf   s3, w20
+    fmul    s3, s2, s3                  /* dl */
+    fmov    s4, s7
+    tst     w16, #0x8000
+    b.eq    2f
+    fneg    s4, s4                      /* delta */
+2:
+    ldr     s5, [x11], #4               /* xs_b */
+    fmul    s5, s3, s5                  /* S = fl(dl * xs_b) */
+    fmul    s6, s3, s4                  /* M = fl(dl * delta) */
+    ldr     s10, [x12], #4              /* xsum_b */
+    .irp l, 0, 1, 2, 3
+    ldrb    w22, [x13], #1
+    ubfx    w27, w16, #(3*\l), #3
+    orr     w22, w22, w27, lsl #8
+    add     x22, x8, x22, lsl #3
+    ldr     x23, [x22]
+    dot8_q1 w24
+    scvtf   s11, w24
+    fmadd   s0, s11, s5, s0
+    fmadd   s1, s6, s10, s1
+    .endr
+    subs    w19, w19, #1
+    b.ne    .Lq1sm_ib
+    add     x9, x9, #50
+    subs    x5, x5, #1
+    b.ne    .Lq1sm_blk
+    fadd    s0, s0, s1
+    str     s0, [x2], #4
+    add     x0, x0, x18
+    subs    x3, x3, #1
+    b.ne    .Lq1sm_row
+    add     sp, sp, x7
+.Lq1sm_ret:
+    ret
+
+/* One IQ1_M 8-value group: qh byte \qhreg, index shift \sh, delta bit \bit,
+ * scale register \dlreg; xs_b in s5, xsum_b in s10. */
+    .macro iq1m_l qhreg, sh, bit, dlreg
+    ldrb    w22, [x13], #1
+    lsl     w27, \qhreg, #\sh
+    and     w27, w27, #0x700
+    orr     w22, w22, w27
+    add     x22, x8, x22, lsl #3
+    ldr     x23, [x22]
+    fmov    s4, s7
+    tst     \qhreg, #\bit
+    b.eq    5f
+    fneg    s4, s4
+5:
+    dot8_q1 w24
+    fmul    s9, \dlreg, s5              /* S = fl(dl * xs_b) */
+    scvtf   s11, w24
+    fmadd   s0, s11, s9, s0
+    fmul    s12, \dlreg, s4             /* M = fl(dl * delta) */
+    fmadd   s1, s12, s10, s1
+    .endm
+
+/* x0=W, x1=packed x, x2=out, x3=rows, x4=K (multiple of 256). */
+matmul_iq1_m:
+    cbz     x3, .Lq1mm_ret
+    xsum_buf
+    adrl    x8, iq1s_grid
+    movz    w16, #0x3e00, lsl #16
+    fmov    s7, w16
+    lsr     x17, x4, #8
+    mov     x18, #56
+    mul     x18, x17, x18
+.Lq1mm_row:
+    mov     x9, x0
+    mov     x10, x1
+    add     x11, x1, x4
+    mov     x12, sp
+    fmov    s0, wzr
+    fmov    s1, wzr
+    mov     x5, x17
+.Lq1mm_blk:
+    ldrh    w16, [x9, #48]
+    ldrh    w28, [x9, #50]
+    ldrh    w20, [x9, #52]
+    ldrh    w21, [x9, #54]
+    lsr     w22, w16, #12
+    lsr     w23, w28, #8
+    and     w23, w23, #0xf0
+    orr     w22, w22, w23
+    lsr     w23, w20, #4
+    and     w23, w23, #0xf00
+    orr     w22, w22, w23
+    and     w23, w21, #0xf000
+    orr     w22, w22, w23
+    fmov    h3, w22
+    fcvt    s2, h3                      /* d */
+    mov     x13, x9                     /* qs[32] */
+    add     x15, x9, #32                /* qh[16] */
+    mov     w19, #0                     /* ib = 0..7 */
+.Lq1mm_ib:
+    lsr     w22, w19, #1
+    and     w22, w22, #3
+    add     w22, w22, w22
+    add     x22, x9, x22
+    ldrh    w22, [x22, #48]             /* sc[ib/2] */
+    and     w23, w19, #1
+    add     w23, w23, w23, lsl #1
+    lsl     w23, w23, #1                /* 6*half */
+    lsr     w24, w22, w23
+    and     w24, w24, #7
+    lsl     w24, w24, #1
+    add     w24, w24, #1
+    scvtf   s3, w24
+    fmul    s3, s2, s3                  /* dl1 */
+    add     w24, w23, #3
+    lsr     w24, w22, w24
+    and     w24, w24, #7
+    lsl     w24, w24, #1
+    add     w24, w24, #1
+    scvtf   s8, w24
+    fmul    s8, s2, s8                  /* dl2 */
+    ldrb    w16, [x15], #1              /* qh[2*ib] */
+    ldrb    w6, [x15], #1               /* qh[2*ib+1] */
+    ldr     s5, [x11], #4               /* xs_b */
+    ldr     s10, [x12], #4              /* xsum_b */
+    iq1m_l  w16, 8, 0x08, s3
+    iq1m_l  w16, 4, 0x80, s3
+    iq1m_l  w6, 8, 0x08, s8
+    iq1m_l  w6, 4, 0x80, s8
+    add     w19, w19, #1
+    cmp     w19, #8
+    b.ne    .Lq1mm_ib
+    add     x9, x9, #56
+    subs    x5, x5, #1
+    b.ne    .Lq1mm_blk
+    fadd    s0, s0, s1
+    str     s0, [x2], #4
+    add     x0, x0, x18
+    subs    x3, x3, #1
+    b.ne    .Lq1mm_row
+    add     sp, sp, x7
+.Lq1mm_ret:
+    ret
+
+/* x0=W, x1=packed x, x2=out, x3=rows, x4=K (multiple of 256). */
+matmul_iq2_xxs:
+    cbz     x3, .Lq2xm_ret
+    adrl    x8, iq2xxs_grid
+    adrl    x16, ksigns_iq2xs
+    movz    w17, #0x3f00, lsl #16
+    fmov    s7, w17                     /* 0.5f */
+    movz    w17, #0x3e80, lsl #16
+    fmov    s8, w17                     /* 0.25f */
+    lsr     x17, x4, #8
+    mov     x18, #66
+    mul     x18, x17, x18
+.Lq2xm_row:
+    mov     x9, x0
+    mov     x10, x1
+    add     x11, x1, x4
+    fmov    s0, wzr
+    mov     x5, x17
+.Lq2xm_blk:
+    ldrh    w20, [x9]
+    fmov    h3, w20
+    fcvt    s2, h3                      /* d */
+    add     x13, x9, #2                 /* qs = 8 x (a0, a1) */
+    mov     w19, #8
+.Lq2xm_ib:
+    ldr     w21, [x13]                  /* a0 */
+    ldr     w28, [x13, #4]              /* a1 */
+    add     x13, x13, #8
+    lsr     w23, w28, #28
+    scvtf   s3, w23
+    fadd    s3, s3, s7
+    fmul    s3, s2, s3
+    fmul    s3, s3, s8                  /* db */
+    ldr     s5, [x11], #4               /* xs_b */
+    fmul    s3, s3, s5                  /* S = fl(db * xs_b) */
+    .irp l, 0, 1, 2, 3
+    ubfx    w24, w21, #(8*\l), #8
+    add     x22, x8, x24, lsl #3
+    ldr     x23, [x22]
+    ubfx    w27, w28, #(7*\l), #7
+    ldrb    w27, [x16, w27, uxtw]
+    dot8_q2 w24, w27
+    scvtf   s11, w24
+    fmadd   s0, s11, s3, s0
+    .endr
+    subs    w19, w19, #1
+    b.ne    .Lq2xm_ib
+    add     x9, x9, #66
+    subs    x5, x5, #1
+    b.ne    .Lq2xm_blk
+    str     s0, [x2], #4
+    add     x0, x0, x18
+    subs    x3, x3, #1
+    b.ne    .Lq2xm_row
+.Lq2xm_ret:
+    ret
+
+/* x0=W, x1=packed x, x2=out, x3=rows, x4=K (multiple of 256). */
+matmul_iq2_xs:
+    cbz     x3, .Lq2sm_ret
+    adrl    x8, iq2xs_grid
+    adrl    x16, ksigns_iq2xs
+    movz    w17, #0x3f00, lsl #16
+    fmov    s7, w17
+    movz    w17, #0x3e80, lsl #16
+    fmov    s8, w17
+    lsr     x17, x4, #8
+    mov     x18, #74
+    mul     x18, x17, x18
+.Lq2sm_row:
+    mov     x9, x0
+    mov     x10, x1
+    add     x11, x1, x4
+    fmov    s0, wzr
+    mov     x5, x17
+.Lq2sm_blk:
+    ldrh    w20, [x9]
+    fmov    h3, w20
+    fcvt    s2, h3
+    add     x13, x9, #2                 /* qs[32] u16 */
+    add     x15, x9, #66                /* scales[8] */
+    mov     w19, #8
+.Lq2sm_ib:
+    ldrb    w20, [x15], #1
+    and     w21, w20, #15
+    scvtf   s3, w21
+    fadd    s3, s3, s7
+    fmul    s3, s2, s3
+    fmul    s3, s3, s8                  /* db0 (l=0,1) */
+    lsr     w21, w20, #4
+    scvtf   s4, w21
+    fadd    s4, s4, s7
+    fmul    s4, s2, s4
+    fmul    s4, s4, s8                  /* db1 (l=2,3) */
+    ldr     s5, [x11], #4               /* xs_b */
+    fmul    s3, s3, s5                  /* S0 */
+    fmul    s4, s4, s5                  /* S1 */
+    .irp l, 0, 1, 2, 3
+    ldrh    w24, [x13], #2
+    and     w25, w24, #511
+    add     x22, x8, x25, lsl #3
+    ldr     x23, [x22]
+    lsr     w27, w24, #9
+    ldrb    w27, [x16, w27, uxtw]
+    dot8_q2 w24, w27
+    scvtf   s11, w24
+    .if \l < 2
+    fmadd   s0, s11, s3, s0
+    .else
+    fmadd   s0, s11, s4, s0
+    .endif
+    .endr
+    subs    w19, w19, #1
+    b.ne    .Lq2sm_ib
+    add     x9, x9, #74
+    subs    x5, x5, #1
+    b.ne    .Lq2sm_blk
+    str     s0, [x2], #4
+    add     x0, x0, x18
+    subs    x3, x3, #1
+    b.ne    .Lq2sm_row
+.Lq2sm_ret:
     ret
 
     .ifdef DARWIN
