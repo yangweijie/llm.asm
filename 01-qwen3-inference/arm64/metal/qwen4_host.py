@@ -100,6 +100,7 @@ class M4Metal:
         self._b_buf = _bind("setBuffer:offset:atIndex:", None, [c_void_p, c_uint64, c_uint64])
         self._b_bytes = _bind("setBytes:length:atIndex:", None, [c_void_p, c_uint64, c_uint64])
         self._b_disp = _bind("dispatchThreadgroups:threadsPerThreadgroup:", None, [MTLSize, MTLSize])
+        self._msize = {}
 
     def _pipeline(self, name):
         pso = self._pso.get(name)
@@ -169,9 +170,14 @@ class M4Metal:
         fn, sel = self._b_bytes
         base = len(buffers)
         for j, value in enumerate(params):
-            fn(enc, sel, cast(byref(value), c_void_p), sizeof(value), base + j)
+            fn(enc, sel, byref(value), sizeof(value), base + j)
         fn, sel = self._b_disp
-        fn(enc, sel, MTLSize(*grid), MTLSize(*threads))
+        key = (tuple(grid), threads)
+        sz = self._msize.get(key)
+        if sz is None:
+            sz = (MTLSize(*grid), MTLSize(*threads))
+            self._msize[key] = sz
+        fn(enc, sel, sz[0], sz[1])
         self.dispatches += 1
 
     def commit(self):
@@ -231,6 +237,9 @@ class Qwen4Metal:
                                   for i in range(self.RDIM // 2)], dtype=np.float64)
         self.toks = [-1, -1, -1]
         self.extra_bufs = {}
+        self._wbuf_cache = {}
+        self._emb_cache = {}
+        self._ple_row_cache = {}
         self._alloc_state()
 
     def _alloc_state(self):
@@ -287,18 +296,26 @@ class Qwen4Metal:
         return rows * rb
 
     def _wbuf(self, role, layer):
+        key = (role, layer)
+        hit = self._wbuf_cache.get(key)
+        if hit is not None:
+            return hit
         dtype, dims, fid, off = self._t(role, layer)
         file_off = (192 if fid else 11006560) + off
         nbytes = self._tensor_bytes(role, layer)
+        res = None
         for start, buf in self.Wbufs:
             if start <= file_off and file_off + nbytes <= start + 4 * 1024 ** 3:
-                return buf, file_off - start
-        # tensor straddles a chunk boundary: stage a private copy once
-        key = (role, layer)
-        if key not in self.extra_bufs:
-            src = self.f1 if fid else self.f0
-            self.extra_bufs[key] = self.gpu.buffer(src[file_off:file_off + nbytes])
-        return self.extra_bufs[key], 0
+                res = (buf, file_off - start)
+                break
+        if res is None:
+            # tensor straddles a chunk boundary: stage a private copy once
+            if key not in self.extra_bufs:
+                src = self.f1 if fid else self.f0
+                self.extra_bufs[key] = self.gpu.buffer(src[file_off:file_off + nbytes])
+            res = (self.extra_bufs[key], 0)
+        self._wbuf_cache[key] = res
+        return res
 
     def _gemv(self, role, layer, xbuf, outbuf, rows, K, row_offset=0):
         dtype = self._t(role, layer)[0]
@@ -319,6 +336,30 @@ class Qwen4Metal:
         self.gpu.upload(cos_buf, np.cos(ang).astype(np.float32))
         self.gpu.upload(sin_buf, np.sin(ang).astype(np.float32))
 
+    def _embed_tok(self, tok):
+        e = self._emb_cache.get(tok)
+        if e is None:
+            dtype, dims, fid, off = self._t(1, -1)
+            src = self.f1 if fid else self.f0
+            base = (192 if fid else 11006560) + off + tok * 1152
+            e = qq.dequant_row(src[base:base + 1152], 20, 2048).astype(np.float32)
+            if len(self._emb_cache) >= 4096:
+                self._emb_cache.clear()
+            self._emb_cache[tok] = e
+        return e
+
+    def _ple_emb_row(self, r):
+        e = self._ple_row_cache.get(r)
+        if e is None:
+            dtype, dims, fid, off = self._t(6, -1)
+            src = self.f1 if fid else self.f0
+            base = (192 if fid else 11006560) + off
+            e = qq.dequant_row(src[base + r * 72: base + (r + 1) * 72], 20, 128).astype(np.float32)
+            if len(self._ple_row_cache) >= 8192:
+                self._ple_row_cache.clear()
+            self._ple_row_cache[r] = e
+        return e
+
     def _upload_ple_emb(self, toks):
         M = (1 << 64) - 1
         ctx = [toks[0]]
@@ -336,12 +377,9 @@ class Qwen4Metal:
             for gi in range(self.ple_per):
                 h = (n - 2) * self.ple_per + gi
                 rows.append(mixed % self.ple_voc[h] + self.ple_off[h])
-        dtype, dims, fid, off = self._t(6, -1)
-        src = self.f1 if fid else self.f0
-        base = (192 if fid else 11006560) + off
         emb = np.zeros(2048, np.float32)
         for i, r in enumerate(rows):
-            emb[i * 128:(i + 1) * 128] = qq.dequant_row(src[base + r * 72: base + (r + 1) * 72], 20, 128)
+            emb[i * 128:(i + 1) * 128] = self._ple_emb_row(r)
         self.gpu.upload(self.b["ple_emb"], emb)
 
     def _hc_read(self, pre, l, res_key="res", inject=True):
@@ -824,13 +862,9 @@ class Qwen4Metal:
             for gi in range(self.ple_per):
                 h = (n - 2) * self.ple_per + gi
                 rows.append(mixed % self.ple_voc[h] + self.ple_off[h])
-        dtype, dims, fid, off = self._t(6, -1)
-        src = self.f1 if fid else self.f0
-        base = (192 if fid else 11006560) + off
         emb = np.zeros(2048, np.float32)
         for i, r in enumerate(rows):
-            emb[i * 128:(i + 1) * 128] = qq.dequant_row(
-                src[base + r * 72: base + (r + 1) * 72], 20, 128)
+            emb[i * 128:(i + 1) * 128] = self._ple_emb_row(r)
         self.gpu.upload(buf, emb)
 
     def _ple_ctx(self, toks):
@@ -854,11 +888,7 @@ class Qwen4Metal:
             raise ValueError(f"pos {pos} out of range [0, {CTX - 1})")
         g, b = self.gpu, self.b2
         for t, tok in ((0, tok0), (1, tok1)):
-            dtype, dims, fid, off = self._t(1, -1)
-            src = self.f1 if fid else self.f0
-            base = (192 if fid else 11006560) + off + tok * 1152
-            e = qq.dequant_row(src[base:base + 1152], 20, 2048).astype(np.float32)
-            g.upload(b["res"][t], np.tile(e, 4))
+            g.upload(b["res"][t], np.tile(self._embed_tok(tok), 4))
         ctx0 = self._ple_ctx([tok0, ctx_prev[0], ctx_prev[1]])
         ctx1 = self._ple_ctx([tok1, tok0, ctx_prev[0]])
         g.begin()
@@ -913,11 +943,7 @@ class Qwen4Metal:
         self.toks = [int(tok), self.toks[0], self.toks[1]]
         g, b = self.gpu, self.b
         # embed: dequant_row_iq4_nl(token_embd[tok]) -> res (4 identical streams)
-        dtype, dims, fid, off = self._t(1, -1)
-        src = self.f1 if fid else self.f0
-        base = (192 if fid else 11006560) + off + tok * 1152
-        e = qq.dequant_row(src[base:base + 1152], 20, 2048).astype(np.float32)
-        g.upload(b["res"], np.tile(e, 4))
+        g.upload(b["res"], np.tile(self._embed_tok(tok), 4))
         g.begin()
         gdn_idx = 0
         for l in range(40):
@@ -968,11 +994,7 @@ class Qwen4Metal:
         (draft_id, dispatches), or (logits, dispatches) when want_logits=True.
         """
         g, b = self.gpu, self.b
-        dtype, dims, fid, off = self._t(1, -1)
-        src = self.f1 if fid else self.f0
-        base = (192 if fid else 11006560) + off + tok * 1152
-        e = qq.dequant_row(src[base:base + 1152], 20, 2048).astype(np.float32)
-        g.upload(b["e"], e)
+        g.upload(b["e"], self._embed_tok(tok))
         g.begin()
         W70, o70 = self._wbuf(70, 40)
         g.encode("q4_rmsnorm_shared_w", [b["e"], W70, b["e2"]],
