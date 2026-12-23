@@ -177,3 +177,103 @@ if __name__ == "__main__":
         assert np.isfinite(y).all(), name
         print(f"{name}: ok, absmax {np.abs(y).max():.4f}")
     print("PASS qwen4_quants self-test")
+
+
+# ---- GGML K-quants and IQ4_XS (block decoders, float32) --------------------
+def _f16_col(raw, a):
+    return raw[:, a:a + 2].copy().view("<f2").astype(np.float32)[:, 0]
+
+
+def _kscales(raw):
+    sc = raw[:, 4:16].astype(np.int32)
+    s = np.zeros((raw.shape[0], 8), np.int32)
+    m = np.zeros((raw.shape[0], 8), np.int32)
+    s[:, :4] = sc[:, 0:4] & 63
+    m[:, :4] = sc[:, 4:8] & 63
+    s[:, 4:] = (sc[:, 8:12] & 15) | ((sc[:, 0:4] >> 6) << 4)
+    m[:, 4:] = (sc[:, 8:12] >> 4) | ((sc[:, 4:8] >> 6) << 4)
+    return s, m
+
+
+def deq_q8_0(raw, nblocks):
+    b = np.frombuffer(raw, dtype=np.uint8).reshape(nblocks, 34)
+    d = _f16_col(b, 0)
+    q = b[:, 2:34].copy().view(np.int8).astype(np.float32)
+    return (q * d[:, None]).reshape(nblocks * 32)
+
+
+def deq_q4_k(raw, nblocks):
+    b = np.frombuffer(raw, dtype=np.uint8).reshape(nblocks, 144)
+    d, dmin = _f16_col(b, 0), _f16_col(b, 2)
+    s, m = _kscales(b)
+    qs = b[:, 16:144].reshape(nblocks, 4, 32).astype(np.int32)
+    q = np.empty((nblocks, 8, 32), np.int32)
+    q[:, 0::2] = qs & 15
+    q[:, 1::2] = qs >> 4
+    v = d[:, None, None] * s[:, :, None].astype(np.float32) * q - dmin[:, None, None] * m[:, :, None].astype(np.float32)
+    return v.reshape(nblocks * 256)
+
+
+def deq_q5_k(raw, nblocks):
+    b = np.frombuffer(raw, dtype=np.uint8).reshape(nblocks, 176)
+    d, dmin = _f16_col(b, 0), _f16_col(b, 2)
+    s, m = _kscales(b)
+    qh = b[:, 16:48].astype(np.int32)
+    qs = b[:, 48:176].reshape(nblocks, 4, 32).astype(np.int32)
+    q = np.empty((nblocks, 8, 32), np.int32)
+    for c in range(4):
+        q[:, 2 * c] = (qs[:, c] & 15) | (((qh >> (2 * c)) & 1) << 4)
+        q[:, 2 * c + 1] = (qs[:, c] >> 4) | (((qh >> (2 * c + 1)) & 1) << 4)
+    v = d[:, None, None] * s[:, :, None].astype(np.float32) * q - dmin[:, None, None] * m[:, :, None].astype(np.float32)
+    return v.reshape(nblocks * 256)
+
+
+def deq_q6_k(raw, nblocks):
+    b = np.frombuffer(raw, dtype=np.uint8).reshape(nblocks, 210)
+    ql = b[:, 0:128].astype(np.int32)
+    qh = b[:, 128:192].astype(np.int32)
+    sc = b[:, 192:208].copy().view(np.int8).astype(np.float32)
+    d = _f16_col(b, 208)
+    q = np.empty((nblocks, 256), np.int32)
+    for n in range(2):
+        L = ql[:, 64 * n:64 * n + 64]
+        H = qh[:, 32 * n:32 * n + 32]
+        y = 128 * n
+        q[:, y + 0:y + 32] = (L[:, 0:32] & 15) | ((H & 3) << 4)
+        q[:, y + 32:y + 64] = (L[:, 32:64] & 15) | (((H >> 2) & 3) << 4)
+        q[:, y + 64:y + 96] = (L[:, 0:32] >> 4) | (((H >> 4) & 3) << 4)
+        q[:, y + 96:y + 128] = (L[:, 32:64] >> 4) | (((H >> 6) & 3) << 4)
+    scale = np.repeat(sc, 16, axis=1)
+    return (d[:, None] * scale * (q - 32)).reshape(nblocks * 256)
+
+
+def deq_iq4_xs(raw, nblocks):
+    b = np.frombuffer(raw, dtype=np.uint8).reshape(nblocks, 136)
+    d = _f16_col(b, 0)
+    sh = b[:, 2:4].copy().view("<u2").astype(np.int32)[:, 0]
+    sl = b[:, 4:8].astype(np.int32)
+    ib = np.arange(8)
+    ls = ((sl[:, ib // 2] >> (4 * (ib % 2))) & 15) | (((sh[:, None] >> (2 * ib)) & 3) << 4)
+    qs = b[:, 8:136].reshape(nblocks, 8, 16).astype(np.int32)
+    q = np.concatenate([qs & 15, qs >> 4], axis=2)
+    v = (d[:, None] * (ls - 32).astype(np.float32))[:, :, None] * IQ4NL_VALUES[q]
+    return v.reshape(nblocks * 256)
+
+
+BLOCK_BYTES.update({8: 34, 12: 144, 13: 176, 14: 210, 23: 136})
+BLOCK_VALS.update({8: 32, 12: 256, 13: 256, 14: 256, 23: 256})
+DECODERS.update({8: deq_q8_0, 12: deq_q4_k, 13: deq_q5_k, 14: deq_q6_k, 23: deq_iq4_xs})
+
+
+def dequant_rows(raw, dtype, nrows, ncols):
+    """Decode nrows rows (nrows*ncols values) of a GGML block type to float32."""
+    if dtype in (0, 1, 30):
+        n = nrows * ncols
+        if dtype == 0:
+            return np.frombuffer(raw[:4 * n], dtype="<f4").astype(np.float32)
+        if dtype == 1:
+            return np.frombuffer(raw[:2 * n], dtype="<f2").astype(np.float32)
+        return deq_bf16(raw[:2 * n])
+    vals = BLOCK_VALS[dtype]
+    nb = nrows * ncols // vals
+    return DECODERS[dtype](raw[: nb * BLOCK_BYTES[dtype]], nb)
