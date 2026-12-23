@@ -120,7 +120,7 @@ def deq_iq4_nl(raw, nblocks):
     b = np.frombuffer(raw, dtype=np.uint8).reshape(nblocks, 18)
     d = b[:, 0:2].copy().view("<f2").astype(np.float32).reshape(nblocks)
     q = b[:, 2:18]
-    idx = np.stack([q & 0xF, q >> 4], axis=2).reshape(nblocks, 32).astype(np.int64)
+    idx = np.concatenate([q & 0xF, q >> 4], axis=1).astype(np.int64)
     return (IQ4NL_VALUES[idx] * d[:, None]).reshape(nblocks * 32)
 
 

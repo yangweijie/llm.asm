@@ -16,7 +16,13 @@ NAMES = ("kmask_iq2xs", "ksigns_iq2xs", "iq2xxs_grid", "iq2xs_grid", "iq1s_grid"
 
 
 def main():
-    src = open(sys.argv[1]).read()
+    args = [a for a in sys.argv[1:]]
+    asm_out = None
+    if "--asm" in args:
+        i = args.index("--asm")
+        asm_out = args[i + 1]
+        del args[i:i + 2]
+    src = open(args[0]).read()
 
     def table(name):
         m = re.search(r"GGML_TABLE_BEGIN\((\w+), " + name + r", [^)]+\)(.*?)GGML_TABLE_END\(\)", src, re.S)
@@ -38,6 +44,19 @@ def main():
            '"""',
            "import base64",
            ""]
+    if asm_out:
+        out = ["/* Generated from scripts/qwen4_tables.py (llama.cpp ggml-common.h, MIT).",
+               " * Regenerate: python3 scripts/qwen4_make_tables.py <ggml-common.h> --asm <this file>",
+               " * Byte order: 8-byte grid entries little-endian (entry i byte j = grid[i][j]).",
+               " */"]
+        for name in NAMES:
+            _, data = table(name)
+            out.append("")
+            out.append(f"{name}:")
+            for i in range(0, len(data), 16):
+                out.append("    .byte " + ", ".join(f"0x{b:02x}" for b in data[i:i + 16]))
+        open(asm_out, "w").write("\n".join(out) + "\n")
+        return
     for name in NAMES:
         desc, data = table(name)
         b64 = base64.b64encode(data).decode()
