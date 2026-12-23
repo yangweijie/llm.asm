@@ -201,7 +201,35 @@ def main():
                             gpu.buffer(cells), bqo],
             [u(cl), u(qh_nh), u(qh_nkv), u(qh_hd), fl(scale)], [qh_nh, 1, 1], [1, 1, 1])
     check("q4_qsa_attn", np.frombuffer(gpu.read(bqo, qh_nh * qh_hd * 4), np.float32).reshape(qh_nh, qh_hd), want_a)
-    print("PASS all qwen4 Metal norm/activation/hc/ple/gdn/moe/qsa ops")
+
+    # indexer_scores
+    nv, ih, ikr = 17, 4, 32
+    P = rng.normal(0, 0.5, (nv, ih * ikr)).astype(np.float32)
+    iq = rng.normal(0, 0.5, (ih, ikr)).astype(np.float32)
+    bsc = np.zeros(nv, np.float32)
+    bbsc = gpu.buffer(bsc)
+    gpu.run("q4_indexer_scores", [gpu.buffer(P), gpu.buffer(iq), bbsc],
+            [u(nv), u(ih), u(ikr)], [nv, 1, 1], [1, 1, 1])
+    bsc[:] = np.frombuffer(gpu.read(bbsc, bsc.nbytes), np.float32)
+    want_is = np.array([sum(np.maximum(np.dot(P[b, h * ikr:(h + 1) * ikr], iq[h]), 0.0)
+                            for h in range(ih)) for b in range(nv)], np.float32)
+    check("q4_indexer_scores", bsc, want_is)
+
+    # topk_blocks
+    ntop = 5
+    sel = np.zeros(ntop, np.uint32)
+    used = np.zeros(nv, np.uint8)
+    bsel2 = gpu.buffer(sel); bused = gpu.buffer(used)
+    gpu.run("q4_topk_blocks", [gpu.buffer(bsc), bsel2, bused],
+            [u(nv), u(ntop)], [1, 1, 1], [1, 1, 1])
+    sel[:] = np.frombuffer(gpu.read(bsel2, sel.nbytes), np.uint32)
+    used[:] = np.frombuffer(gpu.read(bused, used.nbytes), np.uint8)
+    order = np.argsort(-bsc, kind="stable")[:ntop]
+    want_sel = np.sort(order).astype(np.uint32)
+    assert np.array_equal(sel, want_sel), f"topk_blocks {sel} vs {want_sel}"
+    assert used.sum() == ntop
+    print("PASS q4_topk_blocks: exact")
+    print("PASS all qwen4 Metal norm/activation/hc/ple/gdn/moe/qsa/indexer ops")
 
 
 if __name__ == "__main__":

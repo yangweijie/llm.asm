@@ -514,3 +514,48 @@ kernel void q4_qsa_attn(device const float *q [[buffer(0)]], device const float 
     }
     for (uint j = 0; j < hd; ++j) oh[j] = oh[j] * q4_sigmoid(gh[j]);
 }
+
+// Indexer scores: scores[b] = sum_h relu(dot(P[b,h,:], iq[h,:])).
+// P layout [nv, ih*ikr], iq layout [ih, ikr].
+kernel void q4_indexer_scores(device const float *P [[buffer(0)]], device const float *iq [[buffer(1)]],
+                              device float *scores [[buffer(2)]], constant uint &nv [[buffer(3)]],
+                              constant uint &ih [[buffer(4)]], constant uint &ikr [[buffer(5)]],
+                              uint b [[thread_position_in_grid]]) {
+    if (b >= nv) return;
+    uint hsz = ih * ikr;
+    float sum = 0.0f;
+    for (uint h = 0; h < ih; ++h) {
+        device const float *pb = P + b * hsz + h * ikr;
+        device const float *qh = iq + h * ikr;
+        float dot = 0.0f;
+        for (uint k = 0; k < ikr; ++k) dot = fma(pb[k], qh[k], dot);
+        sum += fmax(dot, 0.0f);
+    }
+    scores[b] = sum;
+}
+
+// topk_blocks: stable descending argmax of unused entries + ascending sort.
+kernel void q4_topk_blocks(device const float *scores [[buffer(0)]], device uint *sel [[buffer(1)]],
+                           device uchar *used [[buffer(2)]], constant uint &nv [[buffer(3)]],
+                           constant uint &ntop [[buffer(4)]], uint tid [[thread_position_in_grid]]) {
+    if (tid != 0u) return;
+    uint chosen[512];
+    for (uint k = 0; k < ntop; ++k) {
+        float best = -3.4028234663852886e+38f;
+        int bi = -1;
+        for (uint j = 0; j < nv; ++j) {
+            if (used[j] != 0u) continue;
+            float s = scores[j];
+            if (s > best) { best = s; bi = int(j); }
+        }
+        chosen[k] = uint(bi);
+        if (bi >= 0) used[bi] = 1u;
+    }
+    for (uint i = 1; i < ntop; ++i) {
+        uint key = chosen[i];
+        int j = int(i) - 1;
+        while (j >= 0 && chosen[j] > key) { chosen[j + 1u] = chosen[j]; --j; }
+        chosen[j + 1u] = key;
+    }
+    for (uint i = 0; i < ntop; ++i) sel[i] = chosen[i];
+}
