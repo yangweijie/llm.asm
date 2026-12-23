@@ -1824,3 +1824,89 @@ kernel void q4_gemv2wr_2(device const uchar *Wg [[buffer(0)]], device const ucha
         ou1[r] = d.y;
     }
 }
+
+// Warp-per-row GEMV for coalesced memory access: one 32-lane simdgroup per
+// output row. Each lane covers a contiguous slice of every block; the final
+// sum is a simd_sum tree (slightly different rounding order from the
+// sequential q4_gemv, so it is a separate kernel selected by dtype).
+static inline float q4_dot_block_sg(device const uchar *b, device const float *x,
+                                    uint dtype, uint j0, uint lane) {
+    float part = 0.0f;
+    if (dtype == 8u) {  // Q8_0: block of 32 -> one value per lane
+        float d = q4_f16(q4_u16(b));
+        float w = float(int((signed char)b[2u + lane])) * d;
+        part = w * x[j0 + lane];
+    } else if (dtype == 12u || dtype == 13u) {  // Q4_K / Q5_K: block of 256 -> 8 values per lane
+        float d = q4_f16(q4_u16(b));
+        float dmin = q4_f16(q4_u16(b + 2));
+        uint sc[12];
+        for (uint i = 0; i < 12u; ++i) sc[i] = uint(b[4u + i]);
+        uint s[8], m[8];
+        for (uint j = 0; j < 4u; ++j) {
+            s[j] = sc[j] & 63u;
+            s[j + 4u] = (sc[8u + j] & 15u) | ((sc[j] >> 6) << 4);
+            m[j] = sc[4u + j] & 63u;
+            m[j + 4u] = (sc[8u + j] >> 4) | ((sc[4u + j] >> 6) << 4);
+        }
+        uint qh_ofs = (dtype == 13u) ? 16u : 0u;
+        uint qs_ofs = (dtype == 13u) ? 48u : 16u;
+        uint j = lane >> 2u;          // sub-block 0..7
+        uint k0 = (lane & 3u) * 8u;   // 8 values inside the sub-block
+        float scale = d * float(s[j]);
+        float mn = dmin * float(m[j]);
+        uint c = j >> 1u;
+        uint shift = (j & 1u) << 2;
+        device const uchar *qp = b + qs_ofs + 32u * c + k0;
+        device const float *xp = x + j0 + 32u * j + k0;
+        for (uint k = 0; k < 8u; ++k) {
+            uint q = (uint(qp[k]) >> shift) & 15u;
+            if (dtype == 13u) q |= ((uint(b[qh_ofs + k0 + k]) >> j) & 1u) << 4;
+            part = fma(scale * float(q) - mn, xp[k], part);
+        }
+    }
+    return part;
+}
+
+kernel void q4_gemv_sg(device const uchar *W [[buffer(0)]], device const float *x [[buffer(1)]],
+                       device float *out [[buffer(2)]], constant uint &rows [[buffer(3)]],
+                       constant uint &K [[buffer(4)]], constant uint &dtype [[buffer(5)]],
+                       constant uint &row_offset [[buffer(6)]],
+                       uint r [[threadgroup_position_in_grid]],
+                       uint lane [[thread_index_in_threadgroup]]) {
+    if (r >= rows) return;
+    uint rb = q4_row_bytes(dtype, K);
+    device const uchar *w = W + (row_offset + r) * rb;
+    uint bsz = (dtype == 8u || dtype == 20u) ? 32u : 256u;
+    uint nb = K / bsz;
+    float part = 0.0f;
+    for (uint b = 0; b < nb; ++b)
+        part += q4_dot_block_sg(w + b * q4_row_bytes(dtype, bsz), x, dtype, b * bsz, lane);
+    float total = simd_sum(part);
+    if (lane == 0u) out[r] = total;
+}
+
+// Two-token warp-per-row variant for Q8_0 (small-row projections).
+kernel void q4_gemv2_sg(device const uchar *W [[buffer(0)]],
+                        device const float *x0 [[buffer(1)]], device const float *x1 [[buffer(2)]],
+                        device float *out0 [[buffer(3)]], device float *out1 [[buffer(4)]],
+                        constant uint &rows [[buffer(5)]], constant uint &K [[buffer(6)]],
+                        constant uint &dtype [[buffer(7)]], constant uint &row_offset [[buffer(8)]],
+                        uint r [[threadgroup_position_in_grid]],
+                        uint lane [[thread_index_in_threadgroup]]) {
+    if (r >= rows) return;
+    uint rb = q4_row_bytes(dtype, K);
+    device const uchar *w = W + (row_offset + r) * rb;
+    uint nb = K / 32u;
+    float p0 = 0.0f, p1 = 0.0f;
+    for (uint b = 0; b < nb; ++b) {
+        device const uchar *blk = w + b * 34u;
+        float d = q4_f16(q4_u16(blk));
+        float wv = float(int((signed char)blk[2u + lane])) * d;
+        uint idx = b * 32u + lane;
+        p0 = fma(wv, x0[idx], p0);
+        p1 = fma(wv, x1[idx], p1);
+    }
+    float t0 = simd_sum(p0);
+    float t1 = simd_sum(p1);
+    if (lane == 0u) { out0[r] = t0; out1[r] = t1; }
+}
