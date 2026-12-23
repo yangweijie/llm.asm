@@ -408,7 +408,7 @@ kernel void q4_conv1d_silu(device const float *seq [[buffer(0)]], device const f
                            uint i [[thread_position_in_grid]]) {
     if (i >= C) return;
     float acc = 0.0f;
-    for (uint k = 0; k < 4u; ++k) acc = fma(seq[k * C + i], w[k * C + i], acc);
+    for (uint k = 0; k < 4u; ++k) acc = fma(seq[k * C + i], w[i * 4u + k], acc);
     out[i] = acc * q4_sigmoid(acc);
 }
 
@@ -419,34 +419,37 @@ kernel void q4_ple_conv(device const float *seq [[buffer(0)]], device const floa
     if (i >= C) return;
     float acc = 0.0f;
     for (uint k = 0; k < 4u; ++k) {
-        uint row = 9u - 3u * k;
+        uint row = 3u * k;
         acc = fma(seq[row * C + i], w[i * 4u + k], acc);
     }
     out[i] = acc * q4_sigmoid(acc);
 }
 
-// gdn_rec_head: DeltaNet 128x128 state recurrence, one thread per column j.
-// S[i*128+j] updated in place; q,k,v,out are 128 floats; eg=exp(g), beta scalars.
+// gdn_rec_head: DeltaNet 128x128 state recurrence, grid (128 columns, 32 heads).
+// S layout [32,128,128]; q/k layout [16,128]; v/out layout [32,128].
 kernel void q4_gdn_rec(device float *S [[buffer(0)]], device const float *q [[buffer(1)]],
                        device const float *k [[buffer(2)]], device const float *v [[buffer(3)]],
-                       device float *out [[buffer(4)]], constant float &beta [[buffer(5)]],
-                       constant float &eg [[buffer(6)]], uint j [[thread_position_in_grid]]) {
-    if (j >= 128u) return;
+                       device float *out [[buffer(4)]], device const float *beta [[buffer(5)]],
+                       device const float *eg [[buffer(6)]],
+                       uint2 gid [[thread_position_in_grid]]) {
+    uint j = gid.x, h = gid.y;
+    if (j >= 128u || h >= 32u) return;
+    uint kh = h % 16u;
+    device const float *qh = q + kh * 128u;
+    device const float *kk = k + kh * 128u;
+    device float *Sh = S + h * 128u * 128u;
     float mem = 0.0f;
     for (uint i = 0; i < 128u; ++i) {
         uint ofs = i * 128u + j;
-        float s = S[ofs] * eg;
-        S[ofs] = s;
-        mem = fma(k[i], s, mem);
+        float s = Sh[ofs] * exp(eg[h]);
+        Sh[ofs] = s;
+        mem = fma(kk[i], s, mem);
     }
-    float delta = (v[j] - mem) * beta;
-    for (uint i = 0; i < 128u; ++i) {
-        uint ofs = i * 128u + j;
-        S[ofs] = fma(k[i], delta, S[ofs]);
-    }
+    float delta = (v[h * 128u + j] - mem) * beta[h];
+    for (uint i = 0; i < 128u; ++i) Sh[i * 128u + j] = fma(kk[i], delta, Sh[i * 128u + j]);
     float acc = 0.0f;
-    for (uint i = 0; i < 128u; ++i) acc = fma(q[i], S[i * 128u + j], acc);
-    out[j] = acc * 0.08838834764831845f;  // 1/sqrt(128)
+    for (uint i = 0; i < 128u; ++i) acc = fma(qh[i], Sh[i * 128u + j], acc);
+    out[h * 128u + j] = acc * 0.08838834764831845f;  // 1/sqrt(128)
 }
 
 // moe_route: stable softmax + top-8 (one thread, strict >, lowest index wins).
@@ -522,10 +525,9 @@ kernel void q4_indexer_scores(device const float *P [[buffer(0)]], device const 
                               constant uint &ih [[buffer(4)]], constant uint &ikr [[buffer(5)]],
                               uint b [[thread_position_in_grid]]) {
     if (b >= nv) return;
-    uint hsz = ih * ikr;
+    device const float *pb = P + b * ikr;
     float sum = 0.0f;
     for (uint h = 0; h < ih; ++h) {
-        device const float *pb = P + b * hsz + h * ikr;
         device const float *qh = iq + h * ikr;
         float dot = 0.0f;
         for (uint k = 0; k < ikr; ++k) dot = fma(pb[k], qh[k], dot);
@@ -558,4 +560,141 @@ kernel void q4_topk_blocks(device const float *scores [[buffer(0)]], device uint
         chosen[j + 1u] = key;
     }
     for (uint i = 0; i < ntop; ++i) sel[i] = chosen[i];
+}
+
+// ---------------------------------------------------------------------------
+// Small elementwise / buffer helpers for the single-command-buffer host (M8.2e).
+// ---------------------------------------------------------------------------
+kernel void q4_copy(device const float *src [[buffer(0)]], device float *dst [[buffer(1)]],
+                    constant uint &n [[buffer(2)]], uint i [[thread_position_in_grid]]) {
+    if (i >= n) return;
+    dst[i] = src[i];
+}
+kernel void q4_silu_mul(device const float *a [[buffer(0)]], device const float *b [[buffer(1)]],
+                        device float *out [[buffer(2)]], constant uint &n [[buffer(3)]],
+                        uint i [[thread_position_in_grid]]) {
+    if (i >= n) return;
+    out[i] = (a[i] * q4_sigmoid(a[i])) * b[i];
+}
+kernel void q4_saxpy(device float *y [[buffer(0)]], device const float *x [[buffer(1)]],
+                     constant uint &n [[buffer(2)]], constant float &alpha [[buffer(3)]],
+                     uint i [[thread_position_in_grid]]) {
+    if (i >= n) return;
+    y[i] = fma(alpha, x[i], y[i]);
+}
+kernel void q4_vec_add3(device float *a [[buffer(0)]], device const float *b [[buffer(1)]],
+                        device const float *c [[buffer(2)]], constant uint &n [[buffer(3)]],
+                        uint i [[thread_position_in_grid]]) {
+    if (i >= n) return;
+    a[i] = a[i] + b[i] + c[i];
+}
+kernel void q4_vec_mul(device const float *a [[buffer(0)]], device const float *b [[buffer(1)]],
+                       device float *out [[buffer(2)]], constant uint &n [[buffer(3)]],
+                       uint i [[thread_position_in_grid]]) {
+    if (i >= n) return;
+    out[i] = a[i] * b[i];
+}
+kernel void q4_deq_f16(device const uchar *src [[buffer(0)]], device float *dst [[buffer(1)]],
+                       constant uint &n [[buffer(2)]], uint i [[thread_position_in_grid]]) {
+    if (i >= n) return;
+    dst[i] = q4_f16(q4_u16(src + 2u * i));
+}
+// Single thread: shift rows 1..nrows-1 down by one (oldest row 0 dropped).
+kernel void q4_shift_rows(device float *buf [[buffer(0)]], constant uint &row_floats [[buffer(1)]],
+                          constant uint &nrows [[buffer(2)]], uint tid [[thread_position_in_grid]]) {
+    if (tid != 0u) return;
+    for (uint r = 1u; r < nrows; ++r) {
+        device float *d = buf + (r - 1u) * row_floats;
+        device const float *s = buf + r * row_floats;
+        for (uint i = 0; i < row_floats; ++i) d[i] = s[i];
+    }
+}
+kernel void q4_qsa_deint(device const float *qg [[buffer(0)]], device float *q [[buffer(1)]],
+                         device float *gate [[buffer(2)]], constant uint &nh [[buffer(3)]],
+                         constant uint &hd [[buffer(4)]], uint idx [[thread_position_in_grid]]) {
+    uint total = nh * hd;
+    if (idx >= total) return;
+    uint h = idx / hd, j = idx - h * hd;
+    uint base = h * 2u * hd + j;
+    q[idx] = qg[base];
+    gate[idx] = qg[base + hd];
+}
+
+// beta[h] = sigmoid(ba[h]); g[h] = softplus(ba[32+h] + dt_bias[h]) * ssm_a[h].
+kernel void q4_gdn_beta_g(device const float *ba [[buffer(0)]], device const float *dt_bias [[buffer(1)]],
+                          device const float *ssm_a [[buffer(2)]], device float *beta [[buffer(3)]],
+                          device float *g [[buffer(4)]], constant uint &nvh [[buffer(5)]],
+                          uint h [[thread_position_in_grid]]) {
+    if (h >= nvh) return;
+    beta[h] = q4_sigmoid(ba[h]);
+    g[h] = q4_softplus(ba[nvh + h] + dt_bias[h]) * ssm_a[h];
+}
+
+// Expand top[512] blocks into 2048 cells + tail [4*nv, pos] (sparse QSA).
+kernel void q4_expand_cells(device const uint *top [[buffer(0)]], device uint *cells [[buffer(1)]],
+                            constant uint &pos [[buffer(2)]], constant uint &nv [[buffer(3)]],
+                            uint idx [[thread_position_in_grid]]) {
+    if (idx < 2048u) {
+        cells[idx] = 4u * top[idx >> 2u] + (idx & 3u);
+    } else {
+        uint v = 4u * nv + (idx - 2048u);
+        cells[idx] = (v <= pos) ? v : 0x7fffffffu;
+    }
+}
+
+// gemv with row_offset fetched from row_idx[k] * rows_per_idx (MoE experts).
+kernel void q4_gemv_idx(device const uchar *W [[buffer(0)]], device const float *x [[buffer(1)]],
+                        device float *out [[buffer(2)]], device const uint *row_idx [[buffer(3)]],
+                        constant uint &rows [[buffer(4)]], constant uint &K [[buffer(5)]],
+                        constant uint &dtype [[buffer(6)]], constant uint &k [[buffer(7)]],
+                        constant uint &rows_per_idx [[buffer(8)]],
+                        uint r [[thread_position_in_grid]]) {
+    if (r >= rows) return;
+    uint rb = q4_row_bytes(dtype, K);
+    uint base_row = row_idx[k] * rows_per_idx + r;
+    device const uchar *w = W + base_row * rb;
+    float acc = 0.0f;
+    if (dtype == 0u) {
+        device const float *wf = reinterpret_cast<device const float *>(w);
+        for (uint j = 0; j < K; ++j) acc = fma(wf[j], x[j], acc);
+    } else if (dtype == 1u) {
+        for (uint j = 0; j < K; ++j) acc = fma(q4_f16(q4_u16(w + 2u * j)), x[j], acc);
+    } else if (dtype == 30u) {
+        for (uint j = 0; j < K; ++j) acc = fma(q4_bf16(q4_u16(w + 2u * j)), x[j], acc);
+    } else {
+        uint bsz = (dtype == 8u || dtype == 20u) ? 32u : 256u;
+        uint nb = K / bsz;
+        for (uint b = 0; b < nb; ++b)
+            acc += q4_dot_block(w + b * q4_row_bytes(dtype, bsz), x, dtype, b * bsz);
+    }
+    out[r] = acc;
+}
+
+// saxpy with alpha = w[k] (MoE routing weights).
+kernel void q4_saxpy_idx(device float *y [[buffer(0)]], device const float *x [[buffer(1)]],
+                         device const float *w [[buffer(2)]], constant uint &n [[buffer(3)]],
+                         constant uint &k [[buffer(4)]], uint i [[thread_position_in_grid]]) {
+    if (i >= n) return;
+    y[i] = fma(w[k], x[i], y[i]);
+}
+
+// Pool last 4 R vectors into pk (128 floats), rmsnorm with norm_w, apply rope(pos-3).
+kernel void q4_pool_pk(device const float *ikr_hist [[buffer(0)]], device const float *norm_w [[buffer(1)]],
+                       device const float *cs [[buffer(2)]], device const float *sn [[buffer(3)]],
+                       device float *pk [[buffer(4)]], constant uint &ql [[buffer(5)]],
+                       constant uint &pos [[buffer(6)]], uint j [[thread_position_in_grid]]) {
+    if (j >= 128u) return;
+    uint base = ql * 64u * 128u + (pos - 3u) * 128u;
+    float v = (ikr_hist[base + j] + ikr_hist[base + 128u + j] +
+               ikr_hist[base + 256u + j] + ikr_hist[base + 384u + j]) * 0.25f;
+    pk[j] = v;
+}
+
+kernel void q4_zero(device float *v [[buffer(0)]], constant uint &n [[buffer(1)]], uint i [[thread_position_in_grid]]) {
+    if (i < n) v[i] = 0.0f;
+}
+kernel void q4_scale_buf(device float *v [[buffer(0)]], device const float *s [[buffer(1)]],
+                         constant uint &n [[buffer(2)]], uint i [[thread_position_in_grid]]) {
+    if (i >= n) return;
+    v[i] = v[i] * s[0];
 }

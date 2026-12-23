@@ -131,12 +131,12 @@ def main():
     # conv1d_silu (GDN)
     C = 8192
     seq = rng.normal(0, 0.5, (4, C)).astype(np.float32)
-    ww = rng.normal(0, 0.2, (4, C)).astype(np.float32)
+    ww = rng.normal(0, 0.2, (C, 4)).astype(np.float32)
     co = np.zeros(C, np.float32)
     bco = gpu.buffer(co)
     gpu.run("q4_conv1d_silu", [gpu.buffer(seq), gpu.buffer(ww), bco], [u(C)], [C, 1, 1], [1, 1, 1])
     co[:] = np.frombuffer(gpu.read(bco, co.nbytes), np.float32)
-    acc = (seq * ww).sum(axis=0)
+    acc = sum(ww[:, k] * seq[k, :] for k in range(4))
     check("q4_conv1d_silu", co, acc * sig(acc))
 
     # ple_conv (dilated)
@@ -146,25 +146,26 @@ def main():
     bpo = gpu.buffer(po)
     gpu.run("q4_ple_conv", [gpu.buffer(seq10), gpu.buffer(ww2), bpo], [u(C)], [C, 1, 1], [1, 1, 1])
     po[:] = np.frombuffer(gpu.read(bpo, po.nbytes), np.float32)
-    acc2 = sum(ww2[:, k] * seq10[9 - 3 * k, :] for k in range(4))
+    acc2 = sum(ww2[:, k] * seq10[3 * k, :] for k in range(4))
     check("q4_ple_conv", po, acc2 * sig(acc2))
 
-    # gdn_rec
-    qq = rng.normal(0, 0.5, 128).astype(np.float32)
-    kk = rng.normal(0, 0.5, 128).astype(np.float32)
-    vv = rng.normal(0, 0.5, 128).astype(np.float32)
-    S = rng.normal(0, 0.1, (128, 128)).astype(np.float32)
-    beta = np.float32(0.4); eg = np.float32(0.97)
-    bS = gpu.buffer(S.copy()); bo2 = gpu.buffer(np.zeros(128, np.float32))
-    gpu.run("q4_gdn_rec", [bS, gpu.buffer(qq), gpu.buffer(kk), gpu.buffer(vv), bo2],
-            [fl(beta), fl(eg)], [128, 1, 1], [1, 1, 1])
-    Sr = S * eg
-    mem = (kk[:, None] * Sr).sum(axis=0)
-    delta = (vv - mem) * beta
-    Sr = Sr + kk[:, None] * delta[None, :]
-    out2 = (qq[:, None] * Sr).sum(axis=0) * np.float32(1.0 / np.sqrt(128.0))
-    check("q4_gdn_rec out", np.frombuffer(gpu.read(bo2, 128 * 4), np.float32), out2)
-    check("q4_gdn_rec S", np.frombuffer(gpu.read(bS, S.nbytes), np.float32).reshape(128, 128), Sr)
+    # gdn_rec (32 heads, 128x128 state, beta/g per head)
+    qq = rng.normal(0, 0.5, (16, 128)).astype(np.float32)
+    kk = rng.normal(0, 0.5, (16, 128)).astype(np.float32)
+    vv = rng.normal(0, 0.5, (32, 128)).astype(np.float32)
+    S = rng.normal(0, 0.1, (32, 128, 128)).astype(np.float32)
+    beta = rng.uniform(0.1, 0.9, 32).astype(np.float32)
+    eg = rng.uniform(0.8, 1.0, 32).astype(np.float32)
+    bS = gpu.buffer(S.copy()); bo2 = gpu.buffer(np.zeros((32, 128), np.float32))
+    gpu.run("q4_gdn_rec", [bS, gpu.buffer(qq), gpu.buffer(kk), gpu.buffer(vv), bo2,
+                           gpu.buffer(beta), gpu.buffer(eg)], [], [128, 32, 1], [1, 1, 1])
+    Sr = S * np.exp(eg[:, None, None])
+    mem = np.array([kk[h % 16] @ Sr[h] for h in range(32)])
+    delta = (vv - mem) * beta[:, None]
+    Sr = Sr + np.array([np.outer(kk[h % 16], delta[h]) for h in range(32)])
+    out2 = np.array([qq[h % 16] @ Sr[h] for h in range(32)]) * np.float32(1.0 / np.sqrt(128.0))
+    check("q4_gdn_rec out", np.frombuffer(gpu.read(bo2, 32 * 128 * 4), np.float32).reshape(32, 128), out2)
+    check("q4_gdn_rec S", np.frombuffer(gpu.read(bS, S.nbytes), np.float32).reshape(32, 128, 128), Sr)
 
     # moe_route
     E, topk = 256, 8
@@ -204,14 +205,14 @@ def main():
 
     # indexer_scores
     nv, ih, ikr = 17, 4, 32
-    P = rng.normal(0, 0.5, (nv, ih * ikr)).astype(np.float32)
+    P = rng.normal(0, 0.5, (nv, ikr)).astype(np.float32)
     iq = rng.normal(0, 0.5, (ih, ikr)).astype(np.float32)
     bsc = np.zeros(nv, np.float32)
     bbsc = gpu.buffer(bsc)
     gpu.run("q4_indexer_scores", [gpu.buffer(P), gpu.buffer(iq), bbsc],
             [u(nv), u(ih), u(ikr)], [nv, 1, 1], [1, 1, 1])
     bsc[:] = np.frombuffer(gpu.read(bbsc, bsc.nbytes), np.float32)
-    want_is = np.array([sum(np.maximum(np.dot(P[b, h * ikr:(h + 1) * ikr], iq[h]), 0.0)
+    want_is = np.array([sum(np.maximum(np.dot(P[b], iq[h]), 0.0)
                             for h in range(ih)) for b in range(nv)], np.float32)
     check("q4_indexer_scores", bsc, want_is)
 
