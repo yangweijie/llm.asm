@@ -42,6 +42,14 @@ void t_hcs(float*x,unsigned long n,float s){ hc_scale4(x,n,s); }
 void t_hcg(const float*x,const float*g,float*o,unsigned long D,unsigned long hc){ hc_mix_gate(x,g,o,D,hc); }
 void t_hcc(float*r,const float*o,const float*inj,unsigned long D,unsigned long hc){ hc_combine(r,o,inj,D,hc); }
 void t_pleg(const float*k,const float*q,const float*v,float*o,unsigned long D,unsigned long hc){ ple_gate(k,q,v,o,D,hc); }
+extern void ple_hash(const unsigned long*,const unsigned long*,const unsigned long*,const unsigned long*,unsigned long*,unsigned long,unsigned long) __asm__("ple_hash");
+extern void indexer_scores(const float*,const float*,float*,unsigned long,unsigned long,unsigned long) __asm__("indexer_scores");
+extern void topk_blocks(const float*,unsigned long,unsigned long,unsigned*,unsigned char*) __asm__("topk_blocks");
+extern void qsa_attn(const float*,const float*,const float*,const float*,const unsigned*,float*,float*,const unsigned long*,float) __asm__("qsa_attn");
+void t_ph(const unsigned long*h,const unsigned long*m,const unsigned long*v,const unsigned long*o,unsigned long*r,unsigned long n,unsigned long p){ ple_hash(h,m,v,o,r,n,p); }
+void t_is(const float*P,const float*q,float*s,unsigned long nv,unsigned long ih,unsigned long ikr){ indexer_scores(P,q,s,nv,ih,ikr); }
+void t_tk(const float*s,unsigned long nv,unsigned long k,unsigned*sel,unsigned char*used){ topk_blocks(s,nv,k,sel,used); }
+void t_qsa(const float*q,const float*g,const float*K,const float*V,const unsigned*c,float*o,float*sc,const unsigned long*cfg,float scale){ qsa_attn(q,g,K,V,c,o,sc,cfg,scale); }
 """
 _libsys = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
 _fmaf = _libsys.fmaf
@@ -106,6 +114,10 @@ class Lib:
         self.lib.t_hcg.argtypes = [ctypes.c_void_p] * 3 + [ctypes.c_uint64, ctypes.c_uint64]
         self.lib.t_hcc.argtypes = [ctypes.c_void_p] * 3 + [ctypes.c_uint64, ctypes.c_uint64]
         self.lib.t_pleg.argtypes = [ctypes.c_void_p] * 4 + [ctypes.c_uint64, ctypes.c_uint64]
+        self.lib.t_ph.argtypes = [ctypes.c_void_p] * 5 + [ctypes.c_uint64, ctypes.c_uint64]
+        self.lib.t_is.argtypes = [ctypes.c_void_p] * 3 + [ctypes.c_uint64] * 3
+        self.lib.t_tk.argtypes = [ctypes.c_void_p] * 5
+        self.lib.t_qsa.argtypes = [ctypes.c_void_p] * 8 + [ctypes.c_float]
 
 
 def eq32(a, b, label):
@@ -245,6 +257,78 @@ def check_ple_gate(lib, rng, D=64, hc=4):
     print(f"PASS ple_gate D={D} hc={hc}: bit-exact")
 
 
+def check_ple_hash(lib, rng):
+    M = (1 << 64) - 1
+    mult = np.array([23703573157769, 20109073645365, 8052911324071], np.uint64)
+    voc = rng.integers(1000, 100000, 16, dtype=np.uint64)
+    off = rng.integers(0, 1000000, 16, dtype=np.uint64)
+    hist = rng.integers(0, 250000, 3, dtype=np.uint64)
+    got = np.zeros(16, np.uint64)
+    lib.lib.t_ph(hist.ctypes.data, mult.ctypes.data, voc.ctypes.data,
+                 off.ctypes.data, got.ctypes.data, 3, 8)
+    want = []
+    for n in (2, 3):
+        mixed = (int(hist[0]) * int(mult[0])) & M
+        for j in range(1, n):
+            mixed ^= (int(hist[j]) * int(mult[j])) & M
+        for gi in range(8):
+            h = (n - 2) * 8 + gi
+            want.append(mixed % int(voc[h]) + int(off[h]))
+    assert np.array_equal(got, np.array(want, np.uint64)), (got, want)
+    print("PASS ple_hash 16 rows: exact")
+
+
+def check_indexer(lib, rng, nv=17, ih=4, ikr=32, ntop=5):
+    P = rng.normal(0, 0.3, (nv, ih, ikr)).astype(np.float32)
+    iq = rng.normal(0, 0.3, (ih, ikr)).astype(np.float32)
+    got = np.zeros(nv, np.float32)
+    lib.lib.t_is(P.ctypes.data, iq.ctypes.data, got.ctypes.data, nv, ih, ikr)
+    want = np.zeros(nv, np.float32)
+    for b in range(nv):
+        s = np.float32(0.0)
+        for h in range(ih):
+            d = np.float32(0.0)
+            for k in range(ikr):
+                d = fma32(P[b, h, k], iq[h, k], d)
+            s = f32(s + f32(max(float(d), 0.0)))
+        want[b] = s
+    eq32(got, want, "indexer_scores")
+    print(f"PASS indexer_scores nv={nv} ih={ih} ikr={ikr}: bit-exact")
+    sel = np.zeros(ntop, np.uint32)
+    used = np.zeros(nv, np.uint8)
+    lib.lib.t_tk(got.ctypes.data, nv, ntop, sel.ctypes.data, used.ctypes.data)
+    want_sel = np.sort(np.argsort(-want, kind="stable")[:ntop]).astype(np.uint32)
+    assert np.array_equal(sel, want_sel), (sel, want_sel)
+    print(f"PASS topk_blocks nv={nv} ntop={ntop}: exact")
+
+
+def check_qsa_attn(lib, rng, nh=4, nkv=2, hd=32, ntok=7, cl=5):
+    q = rng.normal(0, 0.5, (nh, hd)).astype(np.float32)
+    gate = rng.normal(0, 0.5, (nh, hd)).astype(np.float32)
+    K = rng.normal(0, 0.5, (ntok, nkv, hd)).astype(np.float32)
+    V = rng.normal(0, 0.5, (ntok, nkv, hd)).astype(np.float32)
+    cells = rng.choice(ntok, cl, replace=False).astype(np.uint32)
+    out = np.zeros((nh, hd), np.float32)
+    sc = np.zeros(cl, np.float32)
+    scale = np.float32(1.0 / np.sqrt(hd))
+    cfg = np.array([cl, nh, nkv, hd], np.uint64)
+    lib.lib.t_qsa(q.ctypes.data, gate.ctypes.data, K.ctypes.data, V.ctypes.data,
+                  cells.ctypes.data, out.ctypes.data, sc.ctypes.data, cfg.ctypes.data, scale)
+    want = np.zeros((nh, hd), np.float32)
+    grp = nh // nkv
+    for h in range(nh):
+        kv = h // grp
+        s = K[cells, kv, :] @ q[h] * scale
+        s = s - s.max()
+        p = np.exp(s).astype(np.float32)
+        p /= p.sum()
+        o = (p[:, None] * V[cells, kv, :]).sum(axis=0).astype(np.float32)
+        want[h] = o * (np.float32(1.0) / (np.float32(1.0) + np.exp(-gate[h]).astype(np.float32)))
+    err = np.abs(out - want).max()
+    assert err < 2e-5, f"qsa_attn max err {err}"
+    print(f"PASS qsa_attn nh={nh} nkv={nkv} hd={hd} cl={cl}: max err {err:.2e}")
+
+
 def main():
     rng = np.random.default_rng(31415)
     with tempfile.TemporaryDirectory(prefix="q4exp-ops2-") as temp:
@@ -256,7 +340,10 @@ def main():
         check_l2(lib, rng, 2, 64, True)
         check_hc(lib, rng, 64, 4)
         check_ple_gate(lib, rng, 64, 4)
-        print("PASS all qwen4 activation/head/hc/ple ops bit-exact")
+        check_ple_hash(lib, rng)
+        check_indexer(lib, rng)
+        check_qsa_attn(lib, rng)
+        print("PASS all qwen4 activation/head/hc/ple/indexer/qsa ops")
 
 
 if __name__ == "__main__":

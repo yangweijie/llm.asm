@@ -32,6 +32,7 @@
     .global q4exp_vec_sigmoid, q4exp_vec_silu, q4exp_vec_softplus
     .global rope_partial, l2norm_rows
     .global hc_norm4, hc_scale4, hc_mix_gate, hc_combine, ple_gate
+    .global ple_hash, qsa_attn, indexer_scores, topk_blocks
 
     .macro adrl reg, sym
     .ifdef DARWIN
@@ -1671,6 +1672,270 @@ ple_gate:
     b.ne    .Lpg_c
     ldp     d8, d9, [sp, #64]
     ldp     x29, x30, [sp, #48]
+    ldp     x23, x24, [sp, #32]
+    ldp     x21, x22, [sp, #16]
+    ldp     x19, x20, [sp, #0]
+    add     sp, sp, #128
+    ret
+
+/* ---------------------------------------------------------------------------
+ * PLE n-gram hash and QSA attention / indexer helpers.
+ *
+ * ple_hash(hist[0..ple_n-1] u64, mult[3] u64, voc[16] u64, off[16] u64,
+ *          out_rows[16] u64, ple_n, ple_per)
+ *   For n = 2..ple_n: mixed = (hist[0]*mult[0]) & 2^64-1, then
+ *   mixed ^= (hist[j]*mult[j]) & 2^64-1 for j=1..n-1;
+ *   out_rows[(n-2)*ple_per+gi] = (mixed % voc[h]) + off[h].
+ * ------------------------------------------------------------------------- */
+ple_hash:
+    mov     x7, #2                      /* n */
+.Lph_n:
+    cmp     x7, x5
+    b.hi    .Lph_done
+    ldr     x9, [x0]
+    ldr     x10, [x1]
+    mul     x9, x9, x10                 /* low 64 bits = & ((1<<64)-1) */
+    mov     x8, #1
+.Lph_xor:
+    cmp     x8, x7
+    b.hs    .Lph_rows
+    ldr     x10, [x0, x8, lsl #3]
+    ldr     x11, [x1, x8, lsl #3]
+    mul     x10, x10, x11
+    eor     x9, x9, x10
+    add     x8, x8, #1
+    b       .Lph_xor
+.Lph_rows:
+    sub     x14, x7, #2
+    mul     x14, x14, x6                /* h base */
+    mov     x16, #0                     /* gi */
+.Lph_gi:
+    add     x15, x14, x16
+    ldr     x13, [x2, x15, lsl #3]      /* voc[h] */
+    udiv    x12, x9, x13
+    msub    x12, x13, x12, x9           /* mixed % voc[h] */
+    ldr     x17, [x3, x15, lsl #3]      /* off[h] */
+    add     x12, x12, x17
+    str     x12, [x4, x15, lsl #3]
+    add     x16, x16, #1
+    cmp     x16, x6
+    b.ne    .Lph_gi
+    add     x7, x7, #1
+    b       .Lph_n
+.Lph_done:
+    ret
+
+/* ---------------------------------------------------------------------------
+ * Indexer scores: scores[b] = sum_h relu(dot(P[b,h,:], iq[h,:])).
+ * indexer_scores(P, iq, scores, nv, ih, ikr)
+ * ------------------------------------------------------------------------- */
+indexer_scores:
+    cbz     x3, .Lis_done
+    mul     x6, x4, x5
+    lsl     x6, x6, #2                  /* block bytes */
+    mov     x14, x1                     /* iq base */
+    mov     x15, x2                     /* scores base */
+    mov     x7, #0                      /* b */
+.Lis_b:
+    mul     x8, x7, x6
+    add     x11, x0, x8                 /* &P[b] */
+    mov     x13, x14                    /* iq cursor */
+    fmov    s0, wzr                     /* sum over heads */
+    mov     x9, x4                      /* ih */
+.Lis_h:
+    mov     x12, x13
+    fmov    s1, wzr                     /* dot */
+    mov     x10, x5                     /* ikr */
+.Lis_k:
+    ldr     s2, [x11], #4
+    ldr     s3, [x12], #4
+    fmadd   s1, s2, s3, s1
+    subs    x10, x10, #1
+    b.ne    .Lis_k
+    fmov    s2, wzr
+    fmax    s1, s1, s2                  /* relu */
+    fadd    s0, s0, s1
+    add     x13, x13, x5, lsl #2        /* next iq head */
+    subs    x9, x9, #1
+    b.ne    .Lis_h
+    str     s0, [x15, x7, lsl #2]
+    add     x7, x7, #1
+    cmp     x7, x3
+    b.ne    .Lis_b
+.Lis_done:
+    ret
+
+/* ---------------------------------------------------------------------------
+ * Top-ntop stable descending selection + ascending sort of block indices.
+ * topk_blocks(scores, nv, ntop, sel_out, used)
+ * ------------------------------------------------------------------------- */
+topk_blocks:
+    cbz     x2, .Ltk_done
+    mov     x5, #0                      /* k */
+.Ltk_k:
+    movz    w9, #0xffff, lsl #16        /* -FLT_MAX */
+    movk    w9, #0xff7f, lsl #16
+    movk    w9, #0xffff
+    fmov    s0, w9
+    mov     x10, #-1                    /* best */
+    mov     x11, #0                     /* j */
+.Ltk_scan:
+    ldrb    w12, [x4, x11]
+    cbnz    w12, .Ltk_next
+    ldr     s1, [x0, x11, lsl #2]
+    fcmp    s1, s0
+    b.le    .Ltk_next
+    fmov    s0, s1
+    mov     x10, x11
+.Ltk_next:
+    add     x11, x11, #1
+    cmp     x11, x1
+    b.ne    .Ltk_scan
+    str     w10, [x3, x5, lsl #2]
+    mov     w12, #1
+    strb    w12, [x4, x10]
+    add     x5, x5, #1
+    cmp     x5, x2
+    b.ne    .Ltk_k
+    /* insertion sort ascending on sel_out[0..ntop-1] */
+    mov     x6, #1
+.Ltk_sort_i:
+    cmp     x6, x2
+    b.hs    .Ltk_done
+    ldr     w13, [x3, x6, lsl #2]
+    sub     x7, x6, #1
+.Ltk_sort_j:
+    cmp     x7, #0
+    b.lt    .Ltk_place
+    ldr     w14, [x3, x7, lsl #2]
+    cmp     w14, w13
+    b.ls    .Ltk_place
+    add     x16, x3, x7, lsl #2
+    str     w14, [x16, #4]
+    sub     x7, x7, #1
+    b       .Ltk_sort_j
+.Ltk_place:
+    add     x16, x3, x7, lsl #2
+    str     w13, [x16, #4]
+    add     x6, x6, #1
+    b       .Ltk_sort_i
+.Ltk_done:
+    ret
+
+/* ---------------------------------------------------------------------------
+ * QSA attention over selected cells (hd=256, GQA 16/2, sigmoid output gate).
+ * qsa_attn(q, gate, kcache, vcache, cells, out, scores, cfg, scale(s0))
+ *   cfg = u64[4] {cell_len, nh, nkv, hd}; scores is scratch f32[cell_len].
+ *   kcache/vcache layout [t, nkv, hd] float32.
+ * ------------------------------------------------------------------------- */
+qsa_attn:
+    sub     sp, sp, #128
+    stp     x19, x20, [sp, #0]
+    stp     x21, x22, [sp, #16]
+    stp     x23, x24, [sp, #32]
+    stp     x25, x26, [sp, #48]
+    stp     x27, x28, [sp, #64]
+    str     x30, [sp, #80]
+    str     d8, [sp, #88]
+    str     s0, [sp, #96]
+    mov     x19, x0                      /* q */
+    mov     x20, x1                      /* gate */
+    mov     x21, x2                      /* kcache */
+    mov     x22, x3                      /* vcache */
+    mov     x23, x4                      /* cells */
+    mov     x25, x5                      /* out */
+    mov     x11, x6                      /* scores */
+    str     x11, [sp, #100]
+    ldr     x24, [x7]                    /* cell_len */
+    ldr     x26, [x7, #8]                /* nh */
+    ldr     x27, [x7, #16]               /* nkv */
+    ldr     x28, [x7, #24]               /* hd */
+    udiv    x13, x26, x27                /* grp = nh / nkv */
+    lsl     x6, x28, #2                  /* head bytes */
+    mul     x12, x27, x6                 /* cache stride per token */
+    mov     x14, #0                      /* h */
+.Lqa_h:
+    udiv    x15, x14, x13                /* kv = h / grp */
+    mul     x15, x15, x6                 /* kv offset in cache */
+    mul     x17, x14, x6
+    add     x18, x19, x17                /* q[h] */
+    mov     x16, #0                      /* t */
+.Lqa_score:
+    ldr     w9, [x23, x16, lsl #2]       /* cells[t] */
+    mul     x10, x9, x12
+    add     x11, x21, x10
+    add     x11, x11, x15                /* kcache[cells[t], kv] */
+    mov     x5, x18                      /* q[h] */
+    mov     x4, x28
+    fmov    s8, wzr
+.Lqa_dot:
+    ldr     s0, [x11], #4
+    ldr     s1, [x5], #4
+    fmadd   s8, s0, s1, s8
+    subs    x4, x4, #1
+    b.ne    .Lqa_dot
+    ldr     s0, [sp, #96]
+    fmul    s8, s8, s0
+    ldr     x11, [sp, #100]
+    str     s8, [x11, x16, lsl #2]
+    add     x16, x16, #1
+    cmp     x16, x24
+    b.ne    .Lqa_score
+    ldr     x11, [sp, #100]
+    mov     x0, x11
+    mov     x1, x24
+    bl      softmax                     /* in-place on scores, x0 = scores */
+    /* zero out[h] */
+    mul     x9, x14, x6
+    add     x10, x25, x9
+    mov     x11, #0
+.Lqa_zero:
+    str     wzr, [x10, x11, lsl #2]
+    add     x11, x11, #1
+    cmp     x11, x28
+    b.ne    .Lqa_zero
+    /* accumulate p[t] * vcache[cells[t], kv] */
+    mov     x16, #0
+.Lqa_out_t:
+    ldr     w9, [x23, x16, lsl #2]
+    mul     x5, x9, x12
+    add     x11, x22, x5
+    add     x11, x11, x15                /* vcache[cells[t], kv] */
+    ldr     s8, [x0, x16, lsl #2]        /* p[t] */
+    mov     x4, #0
+.Lqa_out_k:
+    ldr     s0, [x11], #4
+    ldr     s1, [x10, x4, lsl #2]
+    fmadd   s1, s8, s0, s1
+    str     s1, [x10, x4, lsl #2]
+    add     x4, x4, #1
+    cmp     x4, x28
+    b.ne    .Lqa_out_k
+    add     x16, x16, #1
+    cmp     x16, x24
+    b.ne    .Lqa_out_t
+    /* multiply by sigmoid(gate[h]) */
+    mul     x9, x14, x6
+    add     x5, x20, x9
+    mov     x4, #0
+.Lqa_gate:
+    ldr     s0, [x5, x4, lsl #2]
+    str     x30, [sp, #120]
+    bl      q4exp_sigmoid
+    ldr     x30, [sp, #120]
+    ldr     s1, [x10, x4, lsl #2]
+    fmul    s1, s1, s0
+    str     s1, [x10, x4, lsl #2]
+    add     x4, x4, #1
+    cmp     x4, x28
+    b.ne    .Lqa_gate
+    add     x14, x14, #1
+    cmp     x14, x26
+    b.ne    .Lqa_h
+    ldr     d8, [sp, #88]
+    ldr     x30, [sp, #80]
+    ldp     x27, x28, [sp, #64]
+    ldp     x25, x26, [sp, #48]
     ldp     x23, x24, [sp, #32]
     ldp     x21, x22, [sp, #16]
     ldp     x19, x20, [sp, #0]
