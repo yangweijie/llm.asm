@@ -511,7 +511,6 @@ class Qwen4Metal:
         self._gemv(10, l, b["x"], b["logits_e"], 256, 2048)
         g.encode("q4_moe_route", [b["logits_e"], b["sel"], b["w"]],
                  [c_uint(256), c_uint(8)], [1, 1, 1], threads=(256, 1, 1))
-        g.encode("q4_zero", [b["o"]], [c_uint(4096)], [4096, 1, 1])
         W12, off12 = self._wbuf(12, l)
         W13, off13 = self._wbuf(13, l)
         W14, off14 = self._wbuf(14, l)
@@ -774,7 +773,6 @@ class Qwen4Metal:
         g.encode("q4_moe_route2", [b["logits_e"][0], b["logits_e"][1],
                                    b["sel"][0], b["sel"][1], b["w"][0], b["w"][1]],
                  [c_uint(256), c_uint(8)], [1, 1, 1], threads=(256, 1, 1))
-        g.encode("q4_zero2", [b["o"][0], b["o"][1]], [c_uint(4096)], [4096, 1, 1])
         W12, off12 = self._wbuf(12, l)
         W13, off13 = self._wbuf(13, l)
         W14, off14 = self._wbuf(14, l)

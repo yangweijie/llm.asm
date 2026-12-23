@@ -1705,7 +1705,7 @@ kernel void q4_moe_combine8(device float *o [[buffer(0)]], device const float *d
                             device const float *w [[buffer(2)]], constant uint &rows [[buffer(3)]],
                             constant uint &topk [[buffer(4)]], uint r [[thread_position_in_grid]]) {
     if (r >= rows) return;
-    float acc = o[r];
+    float acc = 0.0f;   // caller no longer needs to zero o first
     for (uint k = 0; k < topk; ++k) acc = fma(w[k], down[k * rows + r], acc);
     o[r] = acc;
 }
@@ -1716,7 +1716,7 @@ kernel void q4_moe_combine8_2(device float *o0 [[buffer(0)]], device const float
                               constant uint &rows [[buffer(6)]], constant uint &topk [[buffer(7)]],
                               uint r [[thread_position_in_grid]]) {
     if (r >= rows) return;
-    float a0 = o0[r], a1 = o1[r];
+    float a0 = 0.0f, a1 = 0.0f;   // caller no longer needs to zero o0/o1 first
     for (uint k = 0; k < topk; ++k) {
         a0 = fma(w0[k], down0[k * rows + r], a0);
         a1 = fma(w1[k], down1[k * rows + r], a1);
