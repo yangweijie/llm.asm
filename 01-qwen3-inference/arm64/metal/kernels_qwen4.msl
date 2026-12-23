@@ -512,18 +512,20 @@ kernel void q4_l2norm_rows(device const float *x [[buffer(0)]], device const flo
 kernel void q4_ple_gate(device const float *key [[buffer(0)]], device const float *qry [[buffer(1)]],
                         device const float *val [[buffer(2)]], device float *gated [[buffer(3)]],
                         constant uint &D [[buffer(4)]], constant uint &hc [[buffer(5)]],
-                        uint c [[thread_position_in_grid]]) {
+                        uint c [[threadgroup_position_in_grid]],
+                        uint lane [[thread_index_in_threadgroup]]) {
     if (c >= hc) return;
     device const float *k = key + c * D;
     device const float *q = qry + c * D;
-    float dot = 0.0f;
-    for (uint i = 0; i < D; ++i) dot = fma(k[i], q[i], dot);
+    float part = 0.0f;
+    for (uint i = lane; i < D; i += 32u) part = fma(k[i], q[i], part);
+    float dot = simd_sum(part);
     float s = dot / sqrt(float(D));
     float a = sqrt(fmax(fabs(s), 1e-6f));
     if (s < 0.0f) a = -a;
     float g = q4_sigmoid(a);
     device float *y = gated + c * D;
-    for (uint i = 0; i < D; ++i) y[i] = val[i] * g;
+    for (uint i = lane; i < D; i += 32u) y[i] = val[i] * g;
 }
 
 // ---------------------------------------------------------------------------
@@ -1564,20 +1566,22 @@ kernel void q4_ple_gate2(device const float *key0 [[buffer(0)]], device const fl
                          device const float *key1 [[buffer(4)]], device const float *qry1 [[buffer(5)]],
                          device const float *val1 [[buffer(6)]], device float *g1 [[buffer(7)]],
                          constant uint &D [[buffer(8)]], constant uint &hc [[buffer(9)]],
-                         uint c [[thread_position_in_grid]]) {
+                         uint c [[threadgroup_position_in_grid]],
+                         uint lane [[thread_index_in_threadgroup]]) {
     if (c >= hc) return;
     for (uint t = 0; t < 2u; ++t) {
         device const float *k = ((t == 0u) ? key0 : key1) + c * D;
         device const float *q = ((t == 0u) ? qry0 : qry1) + c * D;
         device const float *v = (t == 0u) ? val0 : val1;
         device float *y = ((t == 0u) ? g0 : g1) + c * D;
-        float dot = 0.0f;
-        for (uint i = 0; i < D; ++i) dot = fma(k[i], q[i], dot);
+        float part = 0.0f;
+        for (uint i = lane; i < D; i += 32u) part = fma(k[i], q[i], part);
+        float dot = simd_sum(part);
         float s = dot / sqrt(float(D));
         float a = sqrt(fmax(fabs(s), 1e-6f));
         if (s < 0.0f) a = -a;
         float g = q4_sigmoid(a);
-        for (uint i = 0; i < D; ++i) y[i] = v[i] * g;
+        for (uint i = lane; i < D; i += 32u) y[i] = v[i] * g;
     }
 }
 kernel void q4_ple_conv2(device const float *seq0 [[buffer(0)]], device const float *seq1 [[buffer(1)]],

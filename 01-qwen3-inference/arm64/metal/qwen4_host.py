@@ -418,7 +418,7 @@ class Qwen4Metal:
                  [c_uint(2048), c_float(self.EPS)], [4, 1, 1], threads=(32, 1, 1),
                  offsets=[0, off, 0])
         g.encode("q4_ple_gate", [b["ple_key"], b["ple_qry"], b["ple_val"], b["ple_gated"]],
-                 [c_uint(2048), c_uint(4)], [4, 1, 1])
+                 [c_uint(2048), c_uint(4)], [4, 1, 1], threads=(32, 1, 1))
         W, off = self._wbuf(65, l)
         g.encode("q4_rmsnorm_w", [b["ple_gated"], W, b["ple_nrm"]],
                  [c_uint(2048), c_float(self.EPS)], [4, 1, 1], threads=(32, 1, 1),
@@ -651,7 +651,7 @@ class Qwen4Metal:
                      offsets=[0, o64, 0])
         g.encode("q4_ple_gate2", [b["ple_key"][0], b["ple_qry"][0], b["ple_val"][0], b["ple_gated"][0],
                                   b["ple_key"][1], b["ple_qry"][1], b["ple_val"][1], b["ple_gated"][1]],
-                 [c_uint(2048), c_uint(4)], [4, 1, 1])
+                 [c_uint(2048), c_uint(4)], [4, 1, 1], threads=(32, 1, 1))
         for t in (0, 1):
             g.encode("q4_rmsnorm_w", [b["ple_gated"][t], W65, b["ple_nrm"][t]],
                      [c_uint(2048), c_float(self.EPS)], [4, 1, 1], threads=(32, 1, 1),

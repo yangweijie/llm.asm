@@ -122,7 +122,7 @@ def main():
     gated = np.zeros((hc, D), np.float32)
     bg = gpu.buffer(gated)
     gpu.run("q4_ple_gate", [gpu.buffer(key), gpu.buffer(qry), gpu.buffer(val), bg],
-            [u(D), u(hc)], [hc, 1, 1], [1, 1, 1])
+            [u(D), u(hc)], [hc, 1, 1], [32, 1, 1])
     gated[:] = np.frombuffer(gpu.read(bg, gated.nbytes), np.float32).reshape(hc, D)
     s = (key * qry).sum(axis=1) / np.sqrt(D)
     g = sig(np.sign(s) * np.sqrt(np.maximum(np.abs(s), 1e-6)))
