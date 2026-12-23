@@ -8,9 +8,10 @@ MSL 在运行时由 `newLibraryWithSource:` 编译——只装 Xcode Command Lin
 
 ## 现状 / 特性
 
-- **量化**：支持 Q8_0（asmbin v1/v2）与 Q4_0（asmbin v4，含 Q4 embed / tied
-  lm_head，按 header 的 `q4_mask` 逐投影混合）。Q4_K / Q5_K / Q6_K / IQ4_XS
-  等 K-quant 未做，arm64 CPU 引擎同样不支持。
+- **量化**：支持 Q8_0（asmbin v1/v2）、Q4_0（asmbin v4，含 Q4 embed / tied
+  lm_head，按 header 的 `q4_mask` 逐投影混合）与 **Q4_K**（asmbin v4 + flag 32，
+  层投影用 Q4_K、tied embed/lm_head 仍 Q4_0；逐位复刻 arm64 CPU `matmul_q4_k`
+  的 F/G 双累加器顺序）。Q5_K / Q6_K / IQ4_XS 未做。
 - **decode**：每 token 一个 command buffer，**255 dispatch / 254 barrier**；
   一次 `cb_begin` → 全部层 + final norm + lm_head + argmax → `cb_wait`。
 - **prefill**：固定 4-token 批量（`metal_prefill`），每 chunk 一个 command
@@ -34,7 +35,7 @@ MSL 在运行时由 `newLibraryWithSource:` 编译——只装 Xcode Command Lin
 
 | 文件 | 职责 |
 |---|---|
-| `host.S` | Metal 版 `transformer_forward`（decode）、`metal_prefill`（4-token 批量）、`metal_init`（设备/队列/运行时编译 MSL/28 个 pipeline/buffer 表）、`cb_begin`/`cb_wait`/`barrier`、`encode_dispatch`、各内核包装（`k_gemv`、`k_proj`、`k_attn`、`k_rrq`、`k_smq`、`k_gemv_x4`、`k_rqb`、`k_attnb_b`、`k_argmax`…）与 `metal_argmax`。 |
+| `host.S` | Metal 版 `transformer_forward`（decode）、`metal_prefill`（4-token 批量）、`metal_init`（设备/队列/运行时编译 MSL/30 个 pipeline/buffer 表）、`cb_begin`/`cb_wait`/`barrier`、`encode_dispatch`、各内核包装（`k_gemv`、`k_proj`、`k_attn`、`k_rrq`、`k_smq`、`k_gemv_x4`、`k_rqb`、`k_attnb_b`、`k_argmax`…）与 `metal_argmax`。 |
 | `hello.S` | M1 独立宿主骨架：只用 ObjC runtime + Metal 跑 `hello` 内核，stdout 输出 32 个原始 float。 |
 | `kernels.msl` | 全部 MSL 内核源码，汇编时以 `.incbin` 嵌入二进制。 |
 | `Makefile` | 构建 `build/metal-hello` / `build/asm-llm-metal` / `build/test_logits`，以及 `smoke` / `test-kernels` / `parity` / `logits` 目标。 |
@@ -103,6 +104,7 @@ python3 scripts/export_weights.py --model-dir "$MODEL_DIR" --quant q4_0 --out mo
 | `gemv_q8_0` | Q8_0 / Q8 lm_head / Q8 embed 投影 | w8：8 字节 `int2` 加载，16 lane/行（2 行/simdgroup，8 行/128 线程 tg），grid-stride，`tree32` 归约，逐位复刻 CPU `matmul_q8_0`（fp16 scale 第 14 位取 `half`）。 |
 | `gemv_q4_0` | Q4_0 投影，`rows < 32768` | w8 字节加载，4 lane/行（16 行/tg），fp16 scale，`dot` 顺序同 CPU `matmul_q4_0`。 |
 | `gemv_q4_0_16b` | Q4_0 投影，`rows ≥ 32768` | 16 字节 `uint4` 加载，2 lane/行（32 行/tg）；0.6B 的所有层投影不触发（见下）。 |
+| `gemv_q4_k` | Q4_K 层投影（`CTX_Q4_TYPE==2` 且 mask 位 ≠ 7） | 8 lane/行（16 行/tg），16 字节加载，x 码预转 float 放 16 KB threadgroup 共享缓存（K≤4096，否则设备回退）；F/G 双累加器顺序同 CPU `matmul_q4_k`。 |
 
 ### 线性投影（prefill，4 token 共用一次权重读取）
 
@@ -112,6 +114,7 @@ python3 scripts/export_weights.py --model-dir "$MODEL_DIR" --quant q4_0 --out mo
 | `gemv_q8_0_x4_16b` | Q8_0，`rows ≥ 4096`（qkv / gate_up） | 16 字节加载，32 行/tg。 |
 | `gemv_q4_0_x4` | Q4_0，`rows > 2048` | 16 字节加载，32 行/tg。 |
 | `gemv_q4_0_x4_w8` | Q4_0，`rows ≤ 2048` | w8，16 行/tg（grid 更大，避免欠饱和）。 |
+| `gemv_q4_k_x4` | Q4_K 层投影 | 4 token 共享权重读，每 token F/G 累加器；threadgroup float x 缓存 K≤1024，否则设备回退；grid = ceil(rows/16)。 |
 
 ### Attention 与归一化
 
@@ -179,7 +182,8 @@ prefill（`metal_prefill`）同一结构但全部走 batch 内核：layer 0
 |---|---:|---:|---|---|---|
 | Q8_0（fp16 scale） | 643 MB | 633.2 MB | **~67 tok/s**（14.9 ms/tok） | ~0.64 s | ~1.7 s |
 | Q4_0（`q4_mask=0x7F`，Q8 lm_head） | 423 MB | 413.0 MB | **~94 tok/s**（10.6 ms/tok） | ~0.60 s | ~1.6–1.7 s |
-| Q4_0 + Q4e（Q4 embed/lm_head） | 345 MB | ~335.2 MB | **~107 tok/s**（9.3 ms/tok） | — | — |
+| Q4_0 + Q4e（Q4 embed/lm_head） | 345 MB | ~335.2 MB | **~107–120 tok/s**（8.3–9.3 ms/tok） | — | — |
+| Q4_K（层 Q4_K，Q8 lm_head） | 423 MB | 413.0 MB | **~100–115 tok/s**（8.7–10 ms/tok） | ~0.52–0.58 s | ~1.47–1.60 s |
 | CPU arm64 参考（Q8_0） | — | — | ~56 tok/s（55.7） | — | — |
 
 **测量口径**：机器 GPU 时钟抖动大（同一 dispatch 在 1.5 ms 的 cb 里 52 µs、
@@ -198,6 +202,7 @@ decode 每 token 必须读完**全部**权重（不可复用），这是硬下�
 | Q8_0 | 633.2 MB | 10.05 ms | 99.5 tok/s | 67 tok/s | ~67% |
 | Q4_0 | 413.0 MB | 6.56 ms | 152 tok/s | 94 tok/s | ~62% |
 | Q4e | ~335.2 MB | 5.32 ms | 188 tok/s | 107 tok/s | ~57% |
+| Q4_K | 413.0 MB | 6.56 ms | 152 tok/s | 115 tok/s | ~76% |
 
 - 633.2 MB = 28 × (qkv 4.46 + o 2.23 + gate_up 6.68 + down 3.34 MB = 16.71 MB)
   + lm_head 165.31 MB（tied embed，Q8）。
@@ -219,12 +224,18 @@ decode 每 token 必须读完**全部**权重（不可复用），这是硬下�
 | `make parity` | `test_parity.py --smoke`：合成模型 **7 prompts / 56 token IDs**，与记录的 x86-64 参考一致。 |
 | `python3 01-qwen3-inference/arm64/test_q4.py --smoke 01-qwen3-inference/arm64/metal/build/asm-llm-metal` | Q4_0 合成模型（4 个小模型：全 Q4 / 混合 mask / Q4 embed / 含 Q8 投影）prefill logits 与 token ID。 |
 | `make logits` | `build/test_logits`（`-defsym,DARWIN_TEST_LOGITS=1`）：prefill logits 与 CPU 逐位一致；tiny / Q4 模型 logits 逐位一致。 |
-| 0.6B 实机 | 0.6B 的 Q8 / Q4 / Q4e 生成 token 与 CPU 构建一致；TEXT 模式 `-p` / `--raw` 输出与 CPU TEXT 构建（`make -C 01-qwen3-inference/arm64 -f Makefile.macos TEXT=1`）一致。 |
+| `python3 01-qwen3-inference/arm64/test_q4k.py` | Q4_K 内核（`q4k.S` 的 `matmul_q4_k` / `dequant_row_q4_k`）72 例逐位一致（base + DOTPROD 构建）。 |
+| `python3 01-qwen3-inference/arm64/test_sample.py` | `sample_token`：贪心 == argmax、243 次采样与 float32 参考一致、按 seed 确定且分布合理。 |
+| 0.6B 实机 | 0.6B 的 Q8 / Q4 / Q4e / Q4_K 生成 token 与 CPU 构建一致（含 logits 逐位一致）；TEXT 模式 `-p` / `--raw` 输出与 CPU TEXT 构建（`make -C 01-qwen3-inference/arm64 -f Makefile.macos TEXT=1`）一致。 |
 
 ## 已知限制
 
-- **K-quant 未做**：只有 Q8_0（v1/v2）与 Q4_0（v4）；Q4_K / Q5_K / Q6_K / IQ4_XS
-  无内核（CPU arm64 引擎也不支持）。
+- **K-quant 仅做了 Q4_K**：Q5_K / Q6_K / IQ4_XS 无内核（CPU arm64 引擎也不支持）。
+  Q4_K 的层投影用 Q4_K、tied embed/lm_head 仍 Q4_0；`gemv_q4_k` 的共享缓存只在
+  K≤4096 生效（更大 K 走设备加载回退）。
+- **采样**：`--temperature/--top-k/--top-p/--seed`（`sample.S` 的 `sample_token`）：
+  temperature 0 走原有 argmax；>0 时在 top-64 候选内做 softmax + top_k/top_p +
+  xorshift64* 采样（候选上限 64，`--top-k 0` 表示不额外截断但仍限 64）。
 - **单 buffer 上限约 9.5 GB**（`newBufferWithBytesNoCopy` 的长度限制），16 GB
   机器的建议工作集约 13.6 GB；更大的权重需要按张量切片或分段建 buffer（当前
   没有做）。
