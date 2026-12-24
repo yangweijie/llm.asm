@@ -114,45 +114,56 @@ def cmd_noise(args):
 
 
 def cmd_long(args):
+    """One MTP decode, timing each command buffer at the submit/wait boundary.
+
+    The decode path overlaps CPU encoding with GPU work (S5-E7), so per-kernel
+    wall timing would double count: what is measured here is each command
+    buffer's GPU span (wait_end - submit) and the round wall (between successive
+    wait ends), which is what a caller actually waits for.
+    """
     from qwen4_host import Qwen4Metal
 
     h = Qwen4Metal()
     h.forward(9707, 0)
     h.reset()
-    passes, drafts = [], []
-    orig_f2, orig_draft = h.forward2, h._mtp_draft
+    cb_ms, rounds = [], []
+    st = {"submit": None, "last_wait": None}
+    orig_submit, orig_wait = h.gpu.commit_async, h.gpu.wait
 
-    def timed_f2(*a, **k):
-        t0 = time.perf_counter()
-        r = orig_f2(*a, **k)
-        passes.append((time.perf_counter() - t0) * 1000.0)
-        return r
+    def timed_submit(*a, **k):
+        cb = orig_submit(*a, **k)
+        st["submit"] = time.perf_counter()
+        return cb
 
-    def timed_draft(*a, **k):
-        t0 = time.perf_counter()
-        r = orig_draft(*a, **k)
-        drafts.append((time.perf_counter() - t0) * 1000.0)
-        return r
+    def timed_wait(cb):
+        orig_wait(cb)
+        now = time.perf_counter()
+        if st["submit"] is not None:
+            cb_ms.append((now - st["submit"]) * 1000.0)
+        if st["last_wait"] is not None:
+            rounds.append((now - st["last_wait"]) * 1000.0)
+        st["last_wait"] = now
 
-    h.forward2, h._mtp_draft = timed_f2, timed_draft
+    h.gpu.commit_async, h.gpu.wait = timed_submit, timed_wait
     prompt = [9707]
     if args.text:
         from qwen4_text import Tokenizer
         prompt = Tokenizer.from_gguf(h.fm.name).encode(args.text)
     t0 = time.perf_counter()
-    ids, st = h.generate_mtp(prompt, args.n)
+    ids, stt = h.generate_mtp(prompt, args.n)
     wall = (time.perf_counter() - t0) * 1000.0
-    rounds = [drafts[i] + (passes[i] if i < len(passes) else 0.0) for i in range(len(drafts))]
-    tpr = 1.0 + st["accepted"] / max(st["rounds"], 1)
-    decode_ms = sum(rounds)          # excludes prompt prefill and reset
+    tpr = 1.0 + stt["accepted"] / max(stt["rounds"], 1)
     emit({"mode": "long", "tokens": len(ids), "wall_ms": round(wall, 1),
-          "decode_ms": round(decode_ms, 1),
-          "ms_per_token": round(decode_ms / max(len(ids), 1), 2), "rounds": st["rounds"],
-          "accept": round(st["accepted"] / max(st["rounds"], 1), 3),
+          "ms_per_token": round(wall / max(len(ids), 1), 2), "rounds": stt["rounds"],
+          "accept": round(stt["accepted"] / max(stt["rounds"], 1), 3),
           "tokens_per_round": round(tpr, 3),
-          "verify_pass_ms": stats(passes), "draft_ms": stats(drafts), "round_ms": stats(rounds),
-          **machine_state()})
-    emit({"mode": "long_per_token", **stats([r / tpr for r in rounds])})
+          "cmd_buffer_ms": stats(cb_ms), "round_ms": stats(rounds), **machine_state()})
+    # Each round is two waits (draft, pass) plus rollback noise, so report the two
+    # interval classes separately instead of pretending each interval is a round.
+    small = [r for r in rounds if r < 15.0]
+    big = [r for r in rounds if r >= 15.0]
+    emit({"mode": "long_split", "ms_per_token": round(wall / max(len(ids), 1), 2),
+          "encode_plus_draft_window_ms": stats(small), "pass_window_ms": stats(big)})
 
 
 def cmd_soak(args):
