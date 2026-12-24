@@ -516,9 +516,9 @@ class Qwen4Metal:
                             [c_uint(rows), c_uint(K), c_uint(dtype), c_uint(row_offset)],
                             [(rows + 3) // 4, 1, 1], threads=(32, 1, 1), offsets=[off, 0, 0])
         elif dtype == 0 and K % 256 == 0:
-            self._ctx_encode("q4_gemv_sg", [Wbuf, xbuf, outbuf],
+            self._ctx_encode("q4_gemv_sg4_f32", [Wbuf, xbuf, outbuf],
                             [c_uint(rows), c_uint(K), c_uint(dtype), c_uint(row_offset)],
-                            [rows, 1, 1], threads=(32, 1, 1), offsets=[off, 0, 0])
+                            [(rows + 3) // 4, 1, 1], threads=(32, 1, 1), offsets=[off, 0, 0])
         elif dtype in (12, 13) and K % 512 == 0 and rows <= 2048:
             self._ctx_encode("q4_gemv_split", [Wbuf, xbuf, outbuf],
                             [c_uint(rows), c_uint(K), c_uint(dtype), c_uint(row_offset)],
@@ -823,9 +823,9 @@ class Qwen4Metal:
                             [c_uint(rows), c_uint(K), c_uint(dtype), c_uint(row_offset)],
                             [(rows + 3) // 4, 1, 1], threads=(32, 1, 1), offsets=[off, 0, 0, 0, 0])
         elif dtype == 0 and K % 256 == 0:
-            self._ctx_encode("q4_gemv2_sg", [Wbuf, x0, x1, o0, o1],
+            self._ctx_encode("q4_gemv2_sg4_f32", [Wbuf, x0, x1, o0, o1],
                             [c_uint(rows), c_uint(K), c_uint(dtype), c_uint(row_offset)],
-                            [rows, 1, 1], threads=(32, 1, 1), offsets=[off, 0, 0, 0, 0])
+                            [(rows + 3) // 4, 1, 1], threads=(32, 1, 1), offsets=[off, 0, 0, 0, 0])
         elif dtype in (12, 13) and K % 512 == 0 and rows <= 2048:
             self._ctx_encode("q4_gemv2_split", [Wbuf, x0, x1, o0, o1],
                             [c_uint(rows), c_uint(K), c_uint(dtype), c_uint(row_offset)],

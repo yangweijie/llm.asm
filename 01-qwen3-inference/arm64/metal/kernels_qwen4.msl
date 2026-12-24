@@ -2963,6 +2963,96 @@ kernel void q4_gemv2_sg4_bf16(device const uchar *W [[buffer(0)]],
     }
 }
 
+// F32 (dtype 0) single- and two-token GEMV: one warp per 4 output rows,
+// reusing each x value across the 4 rows (per-block partials + simd_sum, same
+// order as q4_gemv_sg / q4_gemv2_sg -> bit-identical).
+kernel void q4_gemv_sg4_f32(device const uchar *W [[buffer(0)]], device const float *x [[buffer(1)]],
+                            device float *out [[buffer(2)]], constant uint &rows [[buffer(3)]],
+                            constant uint &K [[buffer(4)]], constant uint &dtype [[buffer(5)]],
+                            constant uint &row_offset [[buffer(6)]],
+                            uint g [[threadgroup_position_in_grid]],
+                            uint lane [[thread_index_in_threadgroup]]) {
+    uint r0 = g * 4u;
+    if (r0 >= rows) return;
+    uint nb = K / 256u;
+    uint r1 = (r0 + 1u < rows) ? r0 + 1u : r0;
+    uint r2 = (r0 + 2u < rows) ? r0 + 2u : r0;
+    uint r3 = (r0 + 3u < rows) ? r0 + 3u : r0;
+    device const float *w0 = reinterpret_cast<device const float *>(W) + (row_offset + r0) * K;
+    device const float *w1 = reinterpret_cast<device const float *>(W) + (row_offset + r1) * K;
+    device const float *w2 = reinterpret_cast<device const float *>(W) + (row_offset + r2) * K;
+    device const float *w3 = reinterpret_cast<device const float *>(W) + (row_offset + r3) * K;
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    for (uint b = 0; b < nb; ++b) {
+        uint j = b * 256u + lane * 8u;
+        device const float *xp = x + j;
+        float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+        for (uint k = 0; k < 8u; ++k) {
+            float xv = xp[k];
+            s0 = fma(w0[j + k], xv, s0);
+            s1 = fma(w1[j + k], xv, s1);
+            s2 = fma(w2[j + k], xv, s2);
+            s3 = fma(w3[j + k], xv, s3);
+        }
+        a0 += s0; a1 += s1; a2 += s2; a3 += s3;
+    }
+    float t0 = simd_sum(a0), t1 = simd_sum(a1), t2 = simd_sum(a2), t3 = simd_sum(a3);
+    if (lane == 0u) {
+        out[r0] = t0;
+        if (r0 + 1u < rows) out[r1] = t1;
+        if (r0 + 2u < rows) out[r2] = t2;
+        if (r0 + 3u < rows) out[r3] = t3;
+    }
+}
+
+kernel void q4_gemv2_sg4_f32(device const uchar *W [[buffer(0)]],
+                             device const float *x0 [[buffer(1)]], device const float *x1 [[buffer(2)]],
+                             device float *out0 [[buffer(3)]], device float *out1 [[buffer(4)]],
+                             constant uint &rows [[buffer(5)]], constant uint &K [[buffer(6)]],
+                             constant uint &dtype [[buffer(7)]], constant uint &row_offset [[buffer(8)]],
+                             uint g [[threadgroup_position_in_grid]],
+                             uint lane [[thread_index_in_threadgroup]]) {
+    uint r0 = g * 4u;
+    if (r0 >= rows) return;
+    uint nb = K / 256u;
+    uint r1 = (r0 + 1u < rows) ? r0 + 1u : r0;
+    uint r2 = (r0 + 2u < rows) ? r0 + 2u : r0;
+    uint r3 = (r0 + 3u < rows) ? r0 + 3u : r0;
+    device const float *w0 = reinterpret_cast<device const float *>(W) + (row_offset + r0) * K;
+    device const float *w1 = reinterpret_cast<device const float *>(W) + (row_offset + r1) * K;
+    device const float *w2 = reinterpret_cast<device const float *>(W) + (row_offset + r2) * K;
+    device const float *w3 = reinterpret_cast<device const float *>(W) + (row_offset + r3) * K;
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    float b0 = 0.0f, b1 = 0.0f, b2 = 0.0f, b3 = 0.0f;
+    for (uint b = 0; b < nb; ++b) {
+        uint j = b * 256u + lane * 8u;
+        device const float *p0 = x0 + j;
+        device const float *p1 = x1 + j;
+        float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+        float t0 = 0.0f, t1 = 0.0f, t2 = 0.0f, t3 = 0.0f;
+        for (uint k = 0; k < 8u; ++k) {
+            float xv0 = p0[k], xv1 = p1[k];
+            float v0 = w0[j + k], v1 = w1[j + k], v2 = w2[j + k], v3 = w3[j + k];
+            s0 = fma(v0, xv0, s0); t0 = fma(v0, xv1, t0);
+            s1 = fma(v1, xv0, s1); t1 = fma(v1, xv1, t1);
+            s2 = fma(v2, xv0, s2); t2 = fma(v2, xv1, t2);
+            s3 = fma(v3, xv0, s3); t3 = fma(v3, xv1, t3);
+        }
+        a0 += s0; b0 += t0; a1 += s1; b1 += t1;
+        a2 += s2; b2 += t2; a3 += s3; b3 += t3;
+    }
+    float u0 = simd_sum(a0), w0s = simd_sum(b0);
+    float u1 = simd_sum(a1), w1s = simd_sum(b1);
+    float u2 = simd_sum(a2), w2s = simd_sum(b2);
+    float u3 = simd_sum(a3), w3s = simd_sum(b3);
+    if (lane == 0u) {
+        out0[r0] = u0; out1[r0] = w0s;
+        if (r0 + 1u < rows) { out0[r1] = u1; out1[r1] = w1s; }
+        if (r0 + 2u < rows) { out0[r2] = u2; out1[r2] = w2s; }
+        if (r0 + 3u < rows) { out0[r3] = u3; out1[r3] = w3s; }
+    }
+}
+
 // Fused hyper-connection down projection + prep for Q8_0 (rows = 260, K =
 // 8192): same 4-rows/warp 2-block-unrolled GEMV as q4_gemv_sg4, then the
 // prep transform in lane 0: for r < 256 -> lo[r] = v*0.25, ls[r] = silu(lo);
