@@ -699,6 +699,62 @@ kernel void q4_gdn_norm_gate2(device const float *x0 [[buffer(0)]], device const
     }
 }
 
+// Fused MoE shared-expert finish: gate logit = dot(wg, x), sigmoid, scale sh,
+// accumulate into o (replaces gemv(11) + q4_vec_sigmoid(2) + q4_scale_buf(2) +
+// q4_saxpy(2)). Bit-identical to the four-kernel sequence.
+kernel void q4_shexp_finish2(device float *o0 [[buffer(0)]], device float *o1 [[buffer(1)]],
+                             device const float *sh0 [[buffer(2)]], device const float *sh1 [[buffer(3)]],
+                             device const float *x0 [[buffer(4)]], device const float *x1 [[buffer(5)]],
+                             device const float *wg [[buffer(6)]],
+                             constant uint &n [[buffer(7)]], constant uint &row_offset [[buffer(8)]],
+                             uint tid [[thread_index_in_threadgroup]]) {
+    // 8 warps: each warp redundantly computes the same gate dot (identical
+    // per-lane order + simd_sum), then all 256 threads update o/sh in stride.
+    uint lane = tid & 31u;
+    device const float *w = wg + row_offset * n;
+    uint nb = n / 256u;
+    float2 part = float2(0.0f, 0.0f);
+    for (uint b = 0; b < nb; ++b) {
+        device const float *wf = w + b * 256u + lane * 8u;
+        device const float *p0 = x0 + b * 256u + lane * 8u;
+        device const float *p1 = x1 + b * 256u + lane * 8u;
+        float2 d = float2(0.0f, 0.0f);
+        for (uint k = 0; k < 8u; ++k) {
+            float v = wf[k];
+            d.x = fma(v, p0[k], d.x);
+            d.y = fma(v, p1[k], d.y);
+        }
+        part.x += d.x;
+        part.y += d.y;
+    }
+    float sg0 = q4_sigmoid(simd_sum(part.x));
+    float sg1 = q4_sigmoid(simd_sum(part.y));
+    for (uint j = tid; j < n; j += 256u) {
+        float p0 = sh0[j] * sg0;
+        float p1 = sh1[j] * sg1;
+        o0[j] = o0[j] + p0;
+        o1[j] = o1[j] + p1;
+    }
+}
+
+kernel void q4_shexp_finish1(device float *o [[buffer(0)]], device const float *sh [[buffer(1)]],
+                             device const float *x [[buffer(2)]], device const float *wg [[buffer(3)]],
+                             constant uint &n [[buffer(4)]], constant uint &row_offset [[buffer(5)]],
+                             uint lane [[thread_index_in_threadgroup]]) {
+    device const float *w = wg + row_offset * n;
+    float sg = 0.0f;
+    if (lane == 0u) {
+        float acc = 0.0f;
+        for (uint k = 0; k < n; ++k) acc = fma(w[k], x[k], acc);
+        sg = q4_sigmoid(acc);
+    }
+    sg = simd_shuffle(sg, ushort(0));
+    for (uint j = lane; j < n; j += 32u) {
+        float p = sh[j] * sg;
+        o[j] = o[j] + p;
+    }
+}
+
 // moe_route: stable softmax + top-8 (one thread, strict >, lowest index wins).
 kernel void q4_moe_route(device const float *logits [[buffer(0)]], device uint *sel [[buffer(1)]],
                          device float *w [[buffer(2)]], constant uint &E [[buffer(3)]],

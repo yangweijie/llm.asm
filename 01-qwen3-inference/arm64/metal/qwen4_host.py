@@ -574,12 +574,9 @@ class Qwen4Metal:
         g.encode("q4_silu_mul", [b["gt"], b["up"], b["gu"]], [c_uint(512)], [512, 1, 1])
         self._gemv(17, l, b["gu"], b["sh"], 2048, 512)
         W11, off11 = self._wbuf(11, l)
-        g.encode("q4_gemv", [W11, b["x"], b["sg"]],
-                 [c_uint(1), c_uint(2048), c_uint(0), c_uint(0)], [1, 1, 1],
-                 offsets=[off11, 0, 0])
-        g.encode("q4_vec_sigmoid", [b["sg"], b["sg"]], [c_uint(1)], [1, 1, 1])
-        g.encode("q4_scale_buf", [b["sh"], b["sg"]], [c_uint(2048)], [2048, 1, 1])
-        g.encode("q4_saxpy", [b["o"], b["sh"]], [c_uint(2048), c_float(1.0)], [2048, 1, 1])
+        g.encode("q4_shexp_finish1", [b["o"], b["sh"], b["x"], W11],
+                 [c_uint(2048), c_uint(0)], [1, 1, 1], threads=(32, 1, 1),
+                 offsets=[0, 0, 0, off11])
 
     # ------------------------------------------------------------------
     # Two-token verify path (MTP speculative decoding). All per-layer weight
@@ -845,13 +842,11 @@ class Qwen4Metal:
         g.encode("q4_silu_mul2", [b["gt"][0], b["up"][0], b["gu"][0],
                                   b["gt"][1], b["up"][1], b["gu"][1]], [c_uint(512)], [512, 1, 1])
         self._gemv2(17, l, b["gu"][0], b["gu"][1], b["sh"][0], b["sh"][1], 2048, 512)
-        self._gemv2(11, l, b["x"][0], b["x"][1], b["sg"][0], b["sg"][1], 1, 2048)
-        g.encode("q4_vec_sigmoid2", [b["sg"][0], b["sg"][1], b["sg"][0], b["sg"][1]],
-                 [c_uint(1)], [1, 1, 1])
-        g.encode("q4_scale_buf2", [b["sh"][0], b["sg"][0], b["sh"][1], b["sg"][1]],
-                 [c_uint(2048)], [2048, 1, 1])
-        g.encode("q4_saxpy2", [b["o"][0], b["sh"][0], b["o"][1], b["sh"][1]],
-                 [c_uint(2048), c_float(1.0)], [2048, 1, 1])
+        W11, off11 = self._wbuf(11, l)
+        g.encode("q4_shexp_finish2",
+                 [b["o"][0], b["o"][1], b["sh"][0], b["sh"][1], b["x"][0], b["x"][1], W11],
+                 [c_uint(2048), c_uint(0)], [1, 1, 1], threads=(256, 1, 1),
+                 offsets=[0, 0, 0, 0, 0, 0, off11])
 
     def _upload_ple_emb_ctx(self, ctx, buf):
         M = (1 << 64) - 1
