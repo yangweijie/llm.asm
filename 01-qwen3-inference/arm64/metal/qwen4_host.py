@@ -410,8 +410,8 @@ class Qwen4Metal:
         self._gemv(pre + 2, l, b["lo_silu"], b["gate"], 8192, 256)
         g.encode("q4_hc_mix", [b["xn"], b["gate"], b["x"]], [c_uint(2048), c_uint(4)], [2048, 1, 1])
 
-    def _hc_write(self, res_key="res"):
-        self.gpu.encode("q4_hc_combine", [self.b[res_key], self.b["o"], self.b["inj"]],
+    def _hc_write(self, res_key="res", src_key="o"):
+        self.gpu.encode("q4_hc_combine", [self.b[res_key], self.b[src_key], self.b["inj"]],
                         [c_uint(2048), c_uint(4)], [8192, 1, 1])
 
     def _ple(self, l):
@@ -469,13 +469,10 @@ class Qwen4Metal:
         g.encode("q4_gdn_rec", [b["ssm"], b["qn"], b["kn"], b["co"], b["o"], b["beta"], b["g"]],
                  [], [4, 32, 1], threads=(32, 1, 1), offsets=[sbase, 0, 0, 16384, 0, 0, 0])
         W34, off34 = self._wbuf(34, l)
-        g.encode("q4_vec_sigmoid", [b["qkvz"], b["zsig"]], [c_uint(4096)], [4096, 1, 1],
-                 offsets=[32768, 0, 0])
-        g.encode("q4_rmsnorm_shared_w", [b["o"], W34, b["o"]],
-                 [c_uint(128), c_float(self.EPS)], [32, 1, 1], offsets=[0, off34, 0], threads=(32, 1, 1))
-        g.encode("q4_vec_mul", [b["o"], b["zsig"], b["o"]], [c_uint(4096)], [4096, 1, 1])
+        g.encode("q4_gdn_norm_gate", [b["o"], W34, b["o"], b["qkvz"]],
+                 [c_uint(128), c_float(self.EPS)], [32, 1, 1], threads=(32, 1, 1),
+                 offsets=[0, off34, 0, 32768])
         self._gemv(36, l, b["o"], b["o2"], 2048, 4096)
-        g.encode("q4_copy", [b["o2"], b["o"]], [c_uint(2048)], [2048, 1, 1])
 
     def _qsa(self, l, ql, pos):
         g, b = self.gpu, self.b
@@ -634,10 +631,10 @@ class Qwen4Metal:
         g.encode("q4_hc_mix2", [n0, gate0, xo0, n1, gate1, xo1],
                  [c_uint(2048), c_uint(4)], [2048, 1, 1])
 
-    def _hc_write2(self, res_key="res"):
+    def _hc_write2(self, res_key="res", src_key="o"):
         g, b = self.gpu, self.b2
         r0, r1 = b[res_key]
-        o0, o1 = b["o"]
+        o0, o1 = b[src_key]
         i0, i1 = b["inj"]
         g.encode("q4_hc_combine2", [r0, o0, i0, r1, o1, i1],
                  [c_uint(2048), c_uint(4)], [8192, 1, 1])
@@ -720,15 +717,11 @@ class Qwen4Metal:
                                        b["o"][t], b["beta"][t], b["g"][t]],
                      [], [4, 32, 1], threads=(32, 1, 1),
                      offsets=[sbase, sbase, 0, 0, 16384, 0, 0, 0])
-        g.encode("q4_vec_sigmoid2", [b["qkvz"][0], b["qkvz"][1], b["zsig"][0], b["zsig"][1]],
-                 [c_uint(4096)], [4096, 1, 1], offsets=[32768, 32768, 0, 0])
-        g.encode("q4_rmsnorm_shared_w2", [b["o"][0], b["o"][1], W34, b["o"][0], b["o"][1]],
-                 [c_uint(128), c_float(self.EPS)], [32, 1, 1], offsets=[0, 0, off34, 0, 0], threads=(32, 1, 1))
-        g.encode("q4_vec_mul2", [b["o"][0], b["zsig"][0], b["o"][0],
-                                 b["o"][1], b["zsig"][1], b["o"][1]], [c_uint(4096)], [4096, 1, 1])
+        g.encode("q4_gdn_norm_gate2",
+                 [b["o"][0], b["o"][1], W34, b["o"][0], b["o"][1], b["qkvz"][0], b["qkvz"][1]],
+                 [c_uint(128), c_float(self.EPS)], [32, 1, 1], threads=(32, 1, 1),
+                 offsets=[0, 0, off34, 0, 0, 32768, 32768])
         self._gemv2(36, l, b["o"][0], b["o"][1], b["o2"][0], b["o2"][1], 2048, 4096)
-        g.encode("q4_copy2", [b["o2"][0], b["o"][0], b["o2"][1], b["o"][1]],
-                 [c_uint(2048)], [2048, 1, 1])
 
     def _qsa2(self, l, ql, pos):
         g, b = self.gpu, self.b2
@@ -908,9 +901,10 @@ class Qwen4Metal:
             if (self.rec_mask >> l) & 1:
                 self._gdn2(l, gdn_idx)
                 gdn_idx += 1
+                self._hc_write2(src_key="o2")
             else:
                 self._qsa2(l, (l >> 2), pos)
-            self._hc_write2()
+                self._hc_write2()
             self._hc_read2(23, l)
             self._moe2(l)
             self._hc_write2()
@@ -967,7 +961,7 @@ class Qwen4Metal:
                 self._qsa(l, (l >> 2), pos)
             if stop_stage_layer == l and stop_stage == 2 :
                 g.commit(); return np.frombuffer(g.read(b["o"], 2048*4), np.float32), g.dispatches
-            self._hc_write()
+            self._hc_write(src_key="o2" if ((self.rec_mask >> l) & 1) else "o")
             if stop_stage_layer == l and stop_stage == 3 :
                 g.commit(); return np.frombuffer(g.read(b["res"], 8192*4), np.float32), g.dispatches
             self._hc_read(23, l)
