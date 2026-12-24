@@ -282,12 +282,25 @@ static inline float q4_dot_block(device const uchar *b, device const float *x, u
                 float db = d * (0.5f + float(a1 >> 28)) * 0.25f;
                 for (uint il = 0; il < 4u; ++il) {
                     uint idx = (a0 >> (8u * il)) & 255u;
+                    uint2 g8 = *reinterpret_cast<constant const uint2 *>(iq2xxs_grid + idx * 8u);
                     uint sb = uint(ksigns_iq2xs[(a1 >> (7u * il)) & 127u]);
-                    for (uint j = 0; j < 8u; ++j) {
-                        float s = ((sb & uint(kmask_iq2xs[j])) != 0u) ? -1.0f : 1.0f;
-                        float w = db * float(iq2xxs_grid[idx * 8u + j]) * s;
-                        acc = fma(w, x[j0 + 32u * ib + 8u * il + j], acc);
-                    }
+                    device const float *xp = x + j0 + 32u * ib + 8u * il;
+                    float w0 = db * float((g8.x >> 0) & 255u) * (((sb & 1u) != 0u) ? -1.0f : 1.0f);
+                    float w1 = db * float((g8.x >> 8) & 255u) * (((sb & 2u) != 0u) ? -1.0f : 1.0f);
+                    float w2 = db * float((g8.x >> 16) & 255u) * (((sb & 4u) != 0u) ? -1.0f : 1.0f);
+                    float w3 = db * float((g8.x >> 24) & 255u) * (((sb & 8u) != 0u) ? -1.0f : 1.0f);
+                    float w4 = db * float((g8.y >> 0) & 255u) * (((sb & 16u) != 0u) ? -1.0f : 1.0f);
+                    float w5 = db * float((g8.y >> 8) & 255u) * (((sb & 32u) != 0u) ? -1.0f : 1.0f);
+                    float w6 = db * float((g8.y >> 16) & 255u) * (((sb & 64u) != 0u) ? -1.0f : 1.0f);
+                    float w7 = db * float((g8.y >> 24) & 255u) * (((sb & 128u) != 0u) ? -1.0f : 1.0f);
+                    acc = fma(w0, xp[0], acc);
+                    acc = fma(w1, xp[1], acc);
+                    acc = fma(w2, xp[2], acc);
+                    acc = fma(w3, xp[3], acc);
+                    acc = fma(w4, xp[4], acc);
+                    acc = fma(w5, xp[5], acc);
+                    acc = fma(w6, xp[6], acc);
+                    acc = fma(w7, xp[7], acc);
                 }
             }
             break;
@@ -1395,13 +1408,34 @@ static inline float2 q4_dot_block2(device const uchar *b, device const float *x,
                 float db = d * (0.5f + float(a1 >> 28)) * 0.25f;
                 for (uint il = 0; il < 4u; ++il) {
                     uint idx = (a0 >> (8u * il)) & 255u;
+                    uint2 g8 = *reinterpret_cast<constant const uint2 *>(iq2xxs_grid + idx * 8u);
                     uint sb = uint(ksigns_iq2xs[(a1 >> (7u * il)) & 127u]);
-                    for (uint j = 0; j < 8u; ++j) {
-                        float s = ((sb & uint(kmask_iq2xs[j])) != 0u) ? -1.0f : 1.0f;
-                        float w = db * float(iq2xxs_grid[idx * 8u + j]) * s;
-                        acc = fma(w, x[j0 + 32u * ib + 8u * il + j], acc);
-                        acc1 = fma(w, x1[j0 + 32u * ib + 8u * il + j], acc1);
-                    }
+                    device const float *xp = x + j0 + 32u * ib + 8u * il;
+                    device const float *xp1 = x1 + j0 + 32u * ib + 8u * il;
+                    float w0 = db * float((g8.x >> 0) & 255u) * (((sb & 1u) != 0u) ? -1.0f : 1.0f);
+                    float w1 = db * float((g8.x >> 8) & 255u) * (((sb & 2u) != 0u) ? -1.0f : 1.0f);
+                    float w2 = db * float((g8.x >> 16) & 255u) * (((sb & 4u) != 0u) ? -1.0f : 1.0f);
+                    float w3 = db * float((g8.x >> 24) & 255u) * (((sb & 8u) != 0u) ? -1.0f : 1.0f);
+                    float w4 = db * float((g8.y >> 0) & 255u) * (((sb & 16u) != 0u) ? -1.0f : 1.0f);
+                    float w5 = db * float((g8.y >> 8) & 255u) * (((sb & 32u) != 0u) ? -1.0f : 1.0f);
+                    float w6 = db * float((g8.y >> 16) & 255u) * (((sb & 64u) != 0u) ? -1.0f : 1.0f);
+                    float w7 = db * float((g8.y >> 24) & 255u) * (((sb & 128u) != 0u) ? -1.0f : 1.0f);
+                    acc = fma(w0, xp[0], acc);
+                    acc = fma(w1, xp[1], acc);
+                    acc = fma(w2, xp[2], acc);
+                    acc = fma(w3, xp[3], acc);
+                    acc = fma(w4, xp[4], acc);
+                    acc = fma(w5, xp[5], acc);
+                    acc = fma(w6, xp[6], acc);
+                    acc = fma(w7, xp[7], acc);
+                    acc1 = fma(w0, xp1[0], acc1);
+                    acc1 = fma(w1, xp1[1], acc1);
+                    acc1 = fma(w2, xp1[2], acc1);
+                    acc1 = fma(w3, xp1[3], acc1);
+                    acc1 = fma(w4, xp1[4], acc1);
+                    acc1 = fma(w5, xp1[5], acc1);
+                    acc1 = fma(w6, xp1[6], acc1);
+                    acc1 = fma(w7, xp1[7], acc1);
                 }
             }
             break;
