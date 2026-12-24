@@ -456,13 +456,11 @@ class Qwen4Metal:
         Wsa, offsa = self._wbuf(30, l)
         g.encode("q4_gdn_beta_g", [b["ba"], Wdt, Wsa, b["beta"], b["g"]],
                  [c_uint(32)], [32, 1, 1], offsets=[0, offdt, offsa, 0, 0])
-        g.encode("q4_shift_rows", [b["gdn_conv"]], [c_uint(8192), c_uint(4)], [8192, 1, 1],
-                 offsets=[cbase, 0, 0])
-        g.encode("q4_copy", [b["qkvz"], b["gdn_conv"]], [c_uint(8192)], [8192, 1, 1],
-                 offsets=[0, cbase + 3 * 32768, 0])
         W32, off32 = self._wbuf(32, l)
-        g.encode("q4_conv1d_silu", [b["gdn_conv"], W32, b["co"]], [c_uint(8192)],
-                 [8192, 1, 1], offsets=[cbase, off32, 0])
+        g.encode("q4_gdn_conv_step",
+                 [b["gdn_conv"], b["qkvz"], W32, b["co"], self.snap_conv],
+                 [c_uint(8192), c_uint(0)], [8192, 1, 1],
+                 offsets=[cbase, 0, off32, 0, cbase])
         g.encode("q4_l2norm_rows", [b["co"], b["co"], b["qn"]],
                  [c_uint(16), c_uint(128), c_float(self.EPS), c_uint(0)], [16, 1, 1], threads=(32, 1, 1))
         g.encode("q4_l2norm_rows", [b["co"], b["co"], b["kn"]],
@@ -704,15 +702,10 @@ class Qwen4Metal:
                                     b["beta"][0], b["beta"][1], b["g"][0], b["g"][1]],
                  [c_uint(32)], [32, 1, 1], offsets=[0, 0, offdt, offsa, 0, 0, 0, 0])
         for t in (0, 1):  # conv history is sequential in position order
-            g.encode("q4_shift_rows", [self.b["gdn_conv"]], [c_uint(8192), c_uint(4)], [8192, 1, 1],
-                     offsets=[cbase, 0, 0])
-            g.encode("q4_copy", [b["qkvz"][t], self.b["gdn_conv"]], [c_uint(8192)], [8192, 1, 1],
-                     offsets=[0, cbase + 3 * 32768, 0])
-            g.encode("q4_conv1d_silu", [self.b["gdn_conv"], W32, b["co"][t]], [c_uint(8192)],
-                     [8192, 1, 1], offsets=[cbase, off32, 0])
-            if t == 0:  # conv state after token 0 (rollback on reject)
-                g.encode("q4_copy", [self.b["gdn_conv"], self.snap_conv], [c_uint(4 * 8192)],
-                         [4 * 8192, 1, 1], offsets=[cbase, cbase, 0])
+            g.encode("q4_gdn_conv_step",
+                     [self.b["gdn_conv"], b["qkvz"][t], W32, b["co"][t], self.snap_conv],
+                     [c_uint(8192), c_uint(1 if t == 0 else 0)], [8192, 1, 1],
+                     offsets=[cbase, 0, off32, 0, cbase])
         g.encode("q4_l2norm_rows2", [b["co"][0], b["co"][1], b["co"][0], b["qn"][0], b["qn"][1]],
                  [c_uint(16), c_uint(128), c_float(self.EPS), c_uint(0)], [16, 1, 1], threads=(32, 1, 1))
         g.encode("q4_l2norm_rows2", [b["co"][0], b["co"][1], b["co"][0], b["kn"][0], b["kn"][1]],

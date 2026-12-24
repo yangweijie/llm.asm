@@ -545,6 +545,41 @@ kernel void q4_conv1d_silu(device const float *seq [[buffer(0)]], device const f
     out[i] = acc * q4_sigmoid(acc);
 }
 
+// Fused GDN conv step: shift the 4-row history down by one row, append the new
+// row, optionally snapshot the updated history, and run the 4-tap conv1d + SiLU
+// (bit-identical to q4_shift_rows + q4_copy + q4_conv1d_silu + snapshot copy).
+// One thread per column; rows are independent per column, so in-place is safe.
+kernel void q4_gdn_conv_step(device float *hist [[buffer(0)]],
+                             device const float *newrow [[buffer(1)]],
+                             device const float *w [[buffer(2)]],
+                             device float *out [[buffer(3)]],
+                             device float *snap [[buffer(4)]],
+                             constant uint &C [[buffer(5)]],
+                             constant uint &snap_enable [[buffer(6)]],
+                             uint i [[thread_position_in_grid]]) {
+    if (i >= C) return;
+    float h0 = hist[1u * C + i];
+    float h1 = hist[2u * C + i];
+    float h2 = hist[3u * C + i];
+    float h3 = newrow[i];
+    hist[0u * C + i] = h0;
+    hist[1u * C + i] = h1;
+    hist[2u * C + i] = h2;
+    hist[3u * C + i] = h3;
+    if (snap_enable != 0u) {
+        snap[0u * C + i] = h0;
+        snap[1u * C + i] = h1;
+        snap[2u * C + i] = h2;
+        snap[3u * C + i] = h3;
+    }
+    float acc = 0.0f;
+    acc = fma(h0, w[i * 4u + 0u], acc);
+    acc = fma(h1, w[i * 4u + 1u], acc);
+    acc = fma(h2, w[i * 4u + 2u], acc);
+    acc = fma(h3, w[i * 4u + 3u], acc);
+    out[i] = acc * q4_sigmoid(acc);
+}
+
 // PLE dilated conv: sum_k seq[(9-3*k)*C+i] * w[i*4+k], SiLU.
 kernel void q4_ple_conv(device const float *seq [[buffer(0)]], device const float *w [[buffer(1)]],
                         device float *out [[buffer(2)]], constant uint &C [[buffer(3)]],
