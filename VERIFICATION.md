@@ -14,18 +14,19 @@ Run everything from `01-qwen3-inference/arm64/metal`.
 
 | # | Criterion | Command | Target | Current | Status |
 |---|---|---|---|---|---|
-| C1 | Median per-token latency over a 128-token decode | `python3 bench_qwen4.py long -n 128` | p50 ≤ 30 ms | **39.97 ms** | not met |
-| C2 | Tail latency over the same decode | same | p95 ≤ 40 ms | **50.02 ms** | not met |
+| C1 | Median per-token latency over a 128-token decode | `python3 bench_qwen4.py long -n 128` | p50 ≤ 30 ms | **32.10 ms** | not met |
+| C2 | Tail latency over the same decode | same | p95 ≤ 40 ms | **36.09 ms** | met |
 | C3 | Independent implementation parity (numpy reference + ARM64 assembly + Metal) | `python3 bench_qwen4.py oracle` | all three agree; `pos ≥ CTX` rejected | PASS: numpy 40-layer parity (top1 gap 1.727, 6 greedy ids), Metal vs **hand-written `q4exp_model.S`** agree for 8/32 tokens | met |
 | C4 | Speculative decoding is exact vs greedy | `python3 bench_qwen4.py oracle` | identical ids for 32 tokens | PASS (32 tokens, 1.38x, 15/17) | met |
 | C5 | Byte reconciliation against the streaming ceiling | `python3 bench_qwen4.py roofline` | ≥ 75 % of the measured 60.9 GB/s ceiling | **59.6 %** (2.005 GB/pass, 36.3 GB/s) | not met |
 | C6 | No thermal drift | `python3 bench_qwen4.py soak -m 30` | drift within ±5 %, no scheduler limit | 3 min pilot −3.6 %; 10 min −7.0 % (load falling 6.7→3.1), `pmset` clean | pilot met |
-| C7 | Measurement noise is stated, not hidden | `python3 bench_qwen4.py noise -n 5` | report spread | median 34.575, spread 3.0 % (best-of-3 statistic) | met |
+| C7 | Measurement noise is stated, not hidden | `python3 bench_qwen4.py noise -n 5` | report spread | median 33.198, spread 6.0 % (best-of-3 statistic) | met |
 
-`C1/C2` are measured on a single 128-token decode (67 verify passes), timing each `forward2` and
-`_mtp_draft` separately, so the number excludes prompt prefill and does not use best-of-N. The frozen
-benchmark's `34.2 ms/token` is a best-of-3 figure for a 16-token window and is optimistic: the same code
-sits at p50 40 / p95 50 ms/token over a longer window.
+`C1/C2` are measured on a single 128-token decode (68 rounds), pairing each draft window with its pass
+window so the number excludes prompt prefill and does not use best-of-N. Conditions matter: the numbers
+above were taken at load1 4.5 (`pmset` clean); the same code measured p50 40.0 / p95 50.0 at load1 ~4.8
+with Finder at 99 % CPU, and the frozen benchmark's best-of-3 figure for a 16-token window reads
+32.2-33.9 depending on the same drift. Always report `load1` with a latency number.
 
 ## What each criterion actually proves
 

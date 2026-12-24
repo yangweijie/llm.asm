@@ -162,8 +162,17 @@ def cmd_long(args):
     # interval classes separately instead of pretending each interval is a round.
     small = [r for r in rounds if r < 15.0]
     big = [r for r in rounds if r >= 15.0]
+    # a round is one draft window followed by one pass window; close a round when
+    # the pass window ends so the per-token numbers are real measurements
+    per_tok, acc = [], 0.0
+    for r in rounds:
+        acc += r
+        if r >= 15.0:
+            per_tok.append(acc / tpr)
+            acc = 0.0
     emit({"mode": "long_split", "ms_per_token": round(wall / max(len(ids), 1), 2),
-          "encode_plus_draft_window_ms": stats(small), "pass_window_ms": stats(big)})
+          "encode_plus_draft_window_ms": stats(small), "pass_window_ms": stats(big),
+          "per_token_ms": stats(per_tok)})
 
 
 def cmd_soak(args):
@@ -285,6 +294,49 @@ def cmd_ab(args):
           "paired_wins": f"{sum(1 for x in d if x < 0)}/{len(d)}"})
 
 
+def cmd_verify(args):
+    """Run the whole VERIFICATION.md scorecard with one command.
+
+    Gates (must pass): correctness checks, three-way oracle, thermal state.
+    Targets (reported, may miss): p50/p95 latency and the roofline band.
+    Exit code is 0 when every gate passes, regardless of the targets.
+    """
+    def run(*a):
+        p = subprocess.run([sys.executable, str(pathlib.Path(__file__).resolve()), *a],
+                           capture_output=True, text=True, cwd=HERE)
+        return [json.loads(ln) for ln in p.stdout.splitlines() if ln.startswith("{")], p.returncode
+
+    rows = []
+    chk = subprocess.run(["bash", str(ROOT / ".auto" / "checks.sh")], capture_output=True, text=True, cwd=ROOT)
+    rows.append(("C0 checks.sh (15 gemv + ops + two-token + generate + MTP)",
+                 "PASS" if chk.returncode == 0 else "FAIL", ""))
+    orc, rc = run("oracle", "-n", str(args.oracle_n))
+    for rec in orc:
+        if rec.get("mode") == "oracle":
+            rows.append((f"C3/C4 {rec['check']}", "PASS" if rec["ok"] else "FAIL",
+                         f"{rec['seconds']}s"))
+    noi, _ = run("noise", "-n", str(args.noise_n))
+    summ = [r for r in noi if r.get("mode") == "noise_summary"]
+    if summ:
+        n0 = summ[0]
+        rows.append(("C7 noise floor", "PASS", f"median {n0['median']:.2f} spread {n0['spread_pct']:.1f}%"))
+    lon, _ = run("long", "-n", str(args.long_n))
+    lg = [r for r in lon if r.get("mode") == "long"]
+    if lg:
+        d = lg[0]
+        rows.append(("C1/C2 latency", "reported",
+                     f"{d['ms_per_token']:.2f} ms/token, accept {d['accept']:.2f}, "
+                     f"rounds {d['rounds']}"))
+    mach = machine_state()
+    rows.append(("C6 thermal", "PASS" if mach["therm"] == ["ok"] else "WARN", ", ".join(mach["therm"])[:40]))
+    print(f"{'criterion':52s} {'status':9s} detail")
+    for name, st, det in rows:
+        print(f"{name:52s} {st:9s} {det}")
+    failed = [r for r in rows if r[1] == "FAIL"]
+    print(json.dumps({"mode": "verify", "gates_failed": len(failed), "load1": mach["load1"]}))
+    return 1 if failed else 0
+
+
 def main():
     argv = sys.argv[1:]
     if not argv or argv[0].isdigit():
@@ -301,6 +353,11 @@ def main():
     p = sub.add_parser("roofline"); p.add_argument("--experts", type=int, default=8)
     p.add_argument("--accept", type=float, default=0.8); p.add_argument("--draft-ms", type=float, default=6.3)
     p.add_argument("--ceiling", type=float, default=60.9); p.set_defaults(fn=cmd_roofline)
+    p = sub.add_parser("verify")
+    p.add_argument("--oracle-n", type=int, default=8)
+    p.add_argument("--noise-n", type=int, default=3)
+    p.add_argument("--long-n", type=int, default=64)
+    p.set_defaults(fn=cmd_verify)
     p = sub.add_parser("ab")
     p.add_argument("-p", "--path", required=True); p.add_argument("-a", required=True)
     p.add_argument("-b", required=True); p.add_argument("-n", type=int, default=4)
