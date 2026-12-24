@@ -651,7 +651,7 @@ class Qwen4Metal:
         self._gemv(17, l, b["gu"], b["sh"], 2048, 512)
         W11, off11 = self._wbuf(11, l)
         self._ctx_encode("q4_shexp_finish1", [b["o"], b["sh"], b["x"], W11],
-                 [c_uint(2048), c_uint(0)], [1, 1, 1], threads=(32, 1, 1),
+                 [c_uint(2048), c_uint(0)], [1, 1, 1], threads=(256, 1, 1),
                  offsets=[0, 0, 0, off11])
 
     # ------------------------------------------------------------------
