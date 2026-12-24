@@ -566,13 +566,28 @@ class Qwen4Metal:
         self.gpu.upload(buf, arr)
         self._cells_state[buf] = p
 
+    def _emb_row_bytes(self, dtype, K):
+        """Bytes per embedding row for the tensor's *real* dtype.
+
+        These rows used to be decoded as IQ4_NL unconditionally (1152 B / 2048 and
+        72 B / 128). Deriving both the dtype and the stride from the index keeps
+        that a no-op for an IQ4_NL model and makes a quantized-embedding fixture
+        (e.g. the Prism/Bonsai formats) decode correctly instead of silently
+        reading the wrong number of bytes.
+        """
+        if dtype not in qq.BLOCK_VALS:
+            raise ValueError(f"unsupported embedding dtype {dtype}")
+        return K // qq.BLOCK_VALS[dtype] * qq.BLOCK_BYTES[dtype]
+
     def _embed_tok(self, tok):
         e = self._emb_cache.get(tok)
         if e is None:
             dtype, dims, fid, off = self._t(1, -1)
             src = self.f1 if fid else self.f0
-            base = (192 if fid else 11006560) + off + tok * 1152
-            e = qq.dequant_row(src[base:base + 1152], 20, 2048).astype(np.float32)
+            K = int(dims[0])
+            rb = self._emb_row_bytes(dtype, K)
+            base = (192 if fid else 11006560) + off + tok * rb
+            e = qq.dequant_row(src[base:base + rb], dtype, K).astype(np.float32)
             if len(self._emb_cache) >= 4096:
                 self._emb_cache.clear()
             self._emb_cache[tok] = e
@@ -583,8 +598,10 @@ class Qwen4Metal:
         if e is None:
             dtype, dims, fid, off = self._t(6, -1)
             src = self.f1 if fid else self.f0
+            K = int(dims[0])
+            rb = self._emb_row_bytes(dtype, K)
             base = (192 if fid else 11006560) + off
-            e = qq.dequant_row(src[base + r * 72: base + (r + 1) * 72], 20, 128).astype(np.float32)
+            e = qq.dequant_row(src[base + r * rb: base + (r + 1) * rb], dtype, K).astype(np.float32)
             if len(self._ple_row_cache) >= 8192:
                 self._ple_row_cache.clear()
             self._ple_row_cache[r] = e
