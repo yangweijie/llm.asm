@@ -196,6 +196,7 @@ def cmd_oracle(args):
     for label, cmd, cwd in (
         ("cpu_reference_parity", [sys.executable, str(CPU_TEST)], ROOT / "01-qwen3-inference/arm64"),
         ("mtp_vs_greedy_exact", [sys.executable, str(SPEC_TEST), str(args.n)], HERE),
+        ("asm_vs_metal", [sys.executable, str(HERE / "oracle_three_way.py"), str(args.n)], HERE),
     ):
         t0 = time.perf_counter()
         p = subprocess.run(cmd, capture_output=True, text=True, cwd=cwd)

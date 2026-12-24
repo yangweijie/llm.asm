@@ -16,7 +16,7 @@ Run everything from `01-qwen3-inference/arm64/metal`.
 |---|---|---|---|---|---|
 | C1 | Median per-token latency over a 128-token decode | `python3 bench_qwen4.py long -n 128` | p50 ≤ 30 ms | **39.97 ms** | not met |
 | C2 | Tail latency over the same decode | same | p95 ≤ 40 ms | **50.02 ms** | not met |
-| C3 | CPU reference parity (independent implementation + independent arithmetic) | `python3 bench_qwen4.py oracle` | 40-layer parity, greedy ids match, `pos ≥ CTX` rejected | PASS (top1 gap 1.727, 6 greedy ids match) | met |
+| C3 | Independent implementation parity (numpy reference + ARM64 assembly + Metal) | `python3 bench_qwen4.py oracle` | all three agree; `pos ≥ CTX` rejected | PASS: numpy 40-layer parity (top1 gap 1.727, 6 greedy ids), Metal vs **hand-written `q4exp_model.S`** agree for 8/32 tokens | met |
 | C4 | Speculative decoding is exact vs greedy | `python3 bench_qwen4.py oracle` | identical ids for 32 tokens | PASS (32 tokens, 1.38x, 15/17) | met |
 | C5 | Byte reconciliation against the streaming ceiling | `python3 bench_qwen4.py roofline` | ≥ 75 % of the measured 60.9 GB/s ceiling | **59.6 %** (2.005 GB/pass, 36.3 GB/s) | not met |
 | C6 | No thermal drift | `python3 bench_qwen4.py soak -m 30` | drift within ±5 %, no scheduler limit | 3 min pilot −3.6 %; 10 min −7.0 % (load falling 6.7→3.1), `pmset` clean | pilot met |
@@ -29,10 +29,12 @@ sits at p50 40 / p95 50 ms/token over a longer window.
 
 ## What each criterion actually proves
 
-* **C3/C4** — the CPU path (`test_q4exp_model.py`) is a separate implementation with different arithmetic
-  (numpy, fp32, different summation order). Agreement on the 40-layer forward, the greedy token ids and
-  the per-op bit-exact dequant/projection checks is the strongest oracle available here; it is not a
-  third-party implementation (see limitations).
+* **C3/C4** — three implementations of the same forward pass are compared: the numpy reference
+  (`test_q4exp_model.py`, fp32, different summation order), the hand-written ARM64 assembly
+  (`q4exp_model.S`, reached through `oracle_three_way.py`) and Metal. Metal and the assembly agree
+  token-for-token on the same `q4idx` weights, which is a genuine cross-implementation check: two
+  unrelated code paths, two memory layouts, same output. It is still not a third-party engine (see
+  limitations).
 * **C5** — the byte ledger is derived from the model index (dtype, shape, row bytes) rather than written
   by hand, and compared against the *measured* streaming ceiling of this GPU. It says the decode pass
   must move ~2.0 GB and currently achieves 60 % of the ceiling; the remaining gap is attributed in
@@ -44,8 +46,9 @@ sits at p50 40 / p95 50 ms/token over a longer window.
 ## Limitations (recorded deliberately)
 
 * **No third-party oracle.** llama.cpp / MLX cannot run this architecture (GDN + QSA are non-standard,
-  and the weights live in a custom `q4idx` sidecar), so the oracle is the repo's own CPU reference.
-  A genuinely independent check would require exporting to a format a second engine supports.
+  and the weights live in a custom `q4idx` sidecar). The strongest check available is three in-repo
+  implementations agreeing (numpy, ARM64 assembly, Metal); a truly external check would need an export
+  format a second engine supports.
 * **No hardware byte counters.** Apple GPUs do not expose DRAM byte counters to applications, `xctrace`
   has no Metal template on this machine, and `powermetrics` needs root. C5 therefore reconciles three
   software-visible quantities (index-derived bytes, wall time, measured ceiling) instead of hardware
