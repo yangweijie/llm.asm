@@ -558,18 +558,15 @@ class Qwen4Metal:
                  [12288 + 64, 1, 1], offsets=[off35, off31, 0, 0, 0])
         Wdt, offdt = self._wbuf(33, l)
         Wsa, offsa = self._wbuf(30, l)
-        self._ctx_encode("q4_gdn_beta_g", [b["ba"], Wdt, Wsa, b["beta"], b["g"]],
-                 [c_uint(32)], [32, 1, 1], offsets=[0, offdt, offsa, 0, 0])
         W32, off32 = self._wbuf(32, l)
         self._ctx_encode("q4_gdn_conv_step",
                  [b["gdn_conv"], b["qkvz"], W32, b["co"], self.snap_conv],
                  [c_uint(8192), c_uint(0)], [8192, 1, 1],
                  offsets=[cbase, 0, off32, 0, cbase])
-        self._ctx_encode("q4_l2norm_rows", [b["co"], b["co"], b["qn"]],
-                 [c_uint(16), c_uint(128), c_float(self.EPS), c_uint(0)], [16, 1, 1], threads=(32, 1, 1))
-        self._ctx_encode("q4_l2norm_rows", [b["co"], b["co"], b["kn"]],
-                 [c_uint(16), c_uint(128), c_float(self.EPS), c_uint(0)], [16, 1, 1],
-                 threads=(32, 1, 1), offsets=[8192, 0, 0, 0, 0])
+        self._ctx_encode("q4_l2norm_qk",
+                 [b["co"], b["qn"], b["kn"], b["ba"], Wdt, Wsa, b["beta"], b["g"]],
+                 [c_float(self.EPS)], [32, 1, 1], threads=(32, 1, 1),
+                 offsets=[0, 0, 0, 0, offdt, offsa, 0, 0])
         self._ctx_encode("q4_gdn_rec", [b["ssm"], b["qn"], b["kn"], b["co"], b["o"], b["beta"], b["g"]],
                  [], [4, 32, 1], threads=(32, 1, 1), offsets=[sbase, 0, 0, 16384, 0, 0, 0])
         W34, off34 = self._wbuf(34, l)
@@ -820,19 +817,17 @@ class Qwen4Metal:
         Wsa, offsa = self._wbuf(30, l)
         W32, off32 = self._wbuf(32, l)
         W34, off34 = self._wbuf(34, l)
-        self._ctx_encode("q4_gdn_beta_g2", [b["ba"][0], b["ba"][1], Wdt, Wsa,
-                                    b["beta"][0], b["beta"][1], b["g"][0], b["g"][1]],
-                 [c_uint(32)], [32, 1, 1], offsets=[0, 0, offdt, offsa, 0, 0, 0, 0])
         for t in (0, 1):  # conv history is sequential in position order
             self._ctx_encode("q4_gdn_conv_step",
                      [self.b["gdn_conv"], b["qkvz"][t], W32, b["co"][t], self.snap_conv],
                      [c_uint(8192), c_uint(1 if t == 0 else 0)], [8192, 1, 1],
                      offsets=[cbase, 0, off32, 0, cbase])
-        self._ctx_encode("q4_l2norm_rows2", [b["co"][0], b["co"][1], b["co"][0], b["qn"][0], b["qn"][1]],
-                 [c_uint(16), c_uint(128), c_float(self.EPS), c_uint(0)], [16, 1, 1], threads=(32, 1, 1))
-        self._ctx_encode("q4_l2norm_rows2", [b["co"][0], b["co"][1], b["co"][0], b["kn"][0], b["kn"][1]],
-                 [c_uint(16), c_uint(128), c_float(self.EPS), c_uint(0)], [16, 1, 1],
-                 threads=(32, 1, 1), offsets=[8192, 8192, 0, 0, 0])
+        self._ctx_encode("q4_l2norm_qk2",
+                 [b["co"][0], b["co"][1], b["qn"][0], b["qn"][1], b["kn"][0], b["kn"][1],
+                  b["ba"][0], b["ba"][1], Wdt, Wsa,
+                  b["beta"][0], b["beta"][1], b["g"][0], b["g"][1]],
+                 [c_float(self.EPS)], [32, 1, 1], threads=(32, 1, 1),
+                 offsets=[0, 0, 0, 0, 0, 0, 0, 0, offdt, offsa, 0, 0, 0, 0])
         # Ping-pong the SSM state: token 0's post-state lands in snap_ssm (the
         # rollback target) and token 1's in ssm, so no 2MB snapshot copy.
         for t in (0, 1):

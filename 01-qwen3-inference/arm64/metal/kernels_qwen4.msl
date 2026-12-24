@@ -806,6 +806,62 @@ kernel void q4_gdn_rec_io(device const float *Sin [[buffer(0)]], device float *S
     out[h * 128u + j] = (acc + delta * qk) * 0.08838834764831845f;
 }
 
+// Fused GDN q/k L2-normalization (rows 0..15 = q at co+0, rows 16..31 = k
+// at co+2048 floats) + beta/g precompute per head (lane 0 of each warp).
+// Bit-identical to q4_l2norm_rows(2) x2 + q4_gdn_beta_g(2).
+kernel void q4_l2norm_qk(device const float *c [[buffer(0)]], device float *q [[buffer(1)]],
+                         device float *k [[buffer(2)]], device const float *ba [[buffer(3)]],
+                         device const float *dt_bias [[buffer(4)]], device const float *ssm_a [[buffer(5)]],
+                         device float *beta [[buffer(6)]], device float *g [[buffer(7)]],
+                         constant float &eps [[buffer(8)]],
+                         uint r [[threadgroup_position_in_grid]],
+                         uint lane [[thread_index_in_threadgroup]]) {
+    bool is_k = r >= 16u;
+    uint row = is_k ? (r - 16u) : r;
+    device const float *a = c + row * 128u + (is_k ? 2048u : 0u);
+    device float *ya = (is_k ? k : q) + row * 128u;
+    float sa = 0.0f;
+    for (uint i = lane; i < 128u; i += 32u) sa = fma(a[i], a[i], sa);
+    float ia = 1.0f / fmax(sqrt(simd_sum(sa)), eps);
+    for (uint i = lane; i < 128u; i += 32u) ya[i] = a[i] * ia;
+    if (lane == 0u) {
+        uint h = r;
+        beta[h] = q4_sigmoid(ba[h]);
+        g[h] = q4_softplus(ba[32u + h] + dt_bias[h]) * ssm_a[h];
+    }
+}
+
+kernel void q4_l2norm_qk2(device const float *c0 [[buffer(0)]], device const float *c1 [[buffer(1)]],
+                          device float *q0 [[buffer(2)]], device float *q1 [[buffer(3)]],
+                          device float *k0 [[buffer(4)]], device float *k1 [[buffer(5)]],
+                          device const float *ba0 [[buffer(6)]], device const float *ba1 [[buffer(7)]],
+                          device const float *dt_bias [[buffer(8)]], device const float *ssm_a [[buffer(9)]],
+                          device float *beta0 [[buffer(10)]], device float *beta1 [[buffer(11)]],
+                          device float *g0 [[buffer(12)]], device float *g1 [[buffer(13)]],
+                          constant float &eps [[buffer(14)]],
+                          uint r [[threadgroup_position_in_grid]],
+                          uint lane [[thread_index_in_threadgroup]]) {
+    bool is_k = r >= 16u;
+    uint row = is_k ? (r - 16u) : r;
+    uint ofs = row * 128u + (is_k ? 2048u : 0u);
+    device const float *a = c0 + ofs;
+    device const float *b = c1 + ofs;
+    device float *ya = (is_k ? k0 : q0) + row * 128u;
+    device float *yb = (is_k ? k1 : q1) + row * 128u;
+    float sa = 0.0f, sb = 0.0f;
+    for (uint i = lane; i < 128u; i += 32u) { sa = fma(a[i], a[i], sa); sb = fma(b[i], b[i], sb); }
+    float ia = 1.0f / fmax(sqrt(simd_sum(sa)), eps);
+    float ib = 1.0f / fmax(sqrt(simd_sum(sb)), eps);
+    for (uint i = lane; i < 128u; i += 32u) { ya[i] = a[i] * ia; yb[i] = b[i] * ib; }
+    if (lane == 0u) {
+        uint h = r;
+        beta0[h] = q4_sigmoid(ba0[h]);
+        beta1[h] = q4_sigmoid(ba1[h]);
+        g0[h] = q4_softplus(ba0[32u + h] + dt_bias[h]) * ssm_a[h];
+        g1[h] = q4_softplus(ba1[32u + h] + dt_bias[h]) * ssm_a[h];
+    }
+}
+
 // Fused GDN output norm + sigmoid gate (replaces q4_vec_sigmoid(2) +
 // q4_rmsnorm_shared_w(2) + q4_vec_mul(2)): per head row, rmsnorm with shared
 // weight, then multiply by sigmoid(z) elementwise. Bit-identical to the
