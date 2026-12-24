@@ -9,12 +9,14 @@ Usage:
     python3 metal/qwen4_host.py [tok] [--compare]
 """
 import ctypes
-from ctypes import (POINTER, byref, c_char_p, c_float, c_uint, c_uint64, c_void_p,
-                    cast, create_string_buffer, sizeof, string_at)
+from ctypes import (POINTER, addressof, byref, c_char_p, c_float, c_uint, c_uint32, c_uint64,
+                    c_void_p, cast, create_string_buffer, sizeof, string_at)
+import hashlib
 import mmap
 import os
 import pathlib
 import struct
+import subprocess
 import sys
 import time
 
@@ -50,6 +52,97 @@ _msg_addr = cast(_objc.objc_msgSend, c_void_p).value
 _metal.MTLCreateSystemDefaultDevice.restype = c_void_p
 _SEL, _PROTO = {}, {}
 
+
+
+# Optional tiny C shim for replaying prepared dispatch specs: one ctypes call
+# per dispatch instead of O(buffers + params) objc_msgSend calls from Python
+# (0.7us vs 4.5-5us per dispatch). Compiled on first use into ~/.cache/q4shim
+# and cached by source hash; falls back to the pure-Python path on failure.
+_SHIM_C = r"""
+#include <stdint.h>
+#include <stdlib.h>
+typedef struct { uint64_t w, h, d; } MSize;
+typedef struct { void *buf; uint64_t off; } BufArg;
+typedef struct { void *ptr; uint32_t size; uint32_t idx; } ValArg;
+typedef struct {
+    void *pso;
+    uint32_t nbuf, nval;
+    BufArg bufs[16];
+    ValArg vals[12];
+    MSize grid, threads;
+} Spec;
+static void *g_msg, *s_pso, *s_buf, *s_bytes, *s_disp;
+void q4_init(uint64_t msg, uint64_t pso, uint64_t buf, uint64_t bytes, uint64_t disp) {
+    g_msg = (void *)msg; s_pso = (void *)pso; s_buf = (void *)buf;
+    s_bytes = (void *)bytes; s_disp = (void *)disp;
+}
+uint64_t q4_spec_new(uint64_t pso, uint32_t nbuf, uint32_t nval,
+                     uint64_t gw, uint64_t gh, uint64_t gd,
+                     uint64_t tw, uint64_t th, uint64_t td) {
+    Spec *s = (Spec *)calloc(1, sizeof(Spec));
+    if (!s) return 0;
+    s->pso = (void *)pso; s->nbuf = nbuf; s->nval = nval;
+    s->grid.w = gw; s->grid.h = gh; s->grid.d = gd;
+    s->threads.w = tw; s->threads.h = th; s->threads.d = td;
+    return (uint64_t)s;
+}
+void q4_spec_buf(uint64_t sp, uint32_t j, uint64_t buf, uint64_t off) {
+    Spec *s = (Spec *)sp;
+    s->bufs[j].buf = (void *)buf; s->bufs[j].off = off;
+}
+void q4_spec_val(uint64_t sp, uint32_t j, uint64_t ptr, uint32_t size, uint32_t idx) {
+    Spec *s = (Spec *)sp;
+    s->vals[j].ptr = (void *)ptr; s->vals[j].size = size; s->vals[j].idx = idx;
+}
+void q4_run(uint64_t enc, uint64_t sp) {
+    Spec *s = (Spec *)sp;
+    void (*setpso)(void *, void *, void *) = (void (*)(void *, void *, void *))g_msg;
+    setpso((void *)enc, s_pso, s->pso);
+    void (*setbuf)(void *, void *, void *, uint64_t, uint64_t) =
+        (void (*)(void *, void *, void *, uint64_t, uint64_t))g_msg;
+    for (uint32_t j = 0; j < s->nbuf; ++j)
+        setbuf((void *)enc, s_buf, s->bufs[j].buf, s->bufs[j].off, j);
+    void (*setbytes)(void *, void *, void *, uint64_t, uint64_t) =
+        (void (*)(void *, void *, void *, uint64_t, uint64_t))g_msg;
+    for (uint32_t j = 0; j < s->nval; ++j)
+        setbytes((void *)enc, s_bytes, s->vals[j].ptr, s->vals[j].size, s->vals[j].idx);
+    void (*disp)(void *, void *, MSize, MSize) = (void (*)(void *, void *, MSize, MSize))g_msg;
+    disp((void *)enc, s_disp, s->grid, s->threads);
+}
+"""
+_SHIM = None
+_SHIM_TRIED = False
+
+
+def _load_shim():
+    global _SHIM, _SHIM_TRIED
+    if _SHIM_TRIED:
+        return _SHIM
+    _SHIM_TRIED = True
+    try:
+        tag = hashlib.sha1(_SHIM_C.encode()).hexdigest()[:12]
+        cache = os.path.join(os.path.expanduser("~"), ".cache", "q4shim")
+        os.makedirs(cache, exist_ok=True)
+        cpath = os.path.join(cache, f"shim_{tag}.c")
+        dpath = os.path.join(cache, f"shim_{tag}.dylib")
+        if not os.path.exists(dpath):
+            with open(cpath, "w") as f:
+                f.write(_SHIM_C)
+            tmp = f"{dpath}.tmp{os.getpid()}"
+            subprocess.run(["clang", "-O2", "-dynamiclib", "-o", tmp, cpath],
+                           check=True, capture_output=True)
+            os.replace(tmp, dpath)
+        lib = ctypes.CDLL(dpath)
+        lib.q4_init.argtypes = [c_uint64] * 5
+        lib.q4_spec_new.argtypes = [c_uint64, c_uint32, c_uint32] + [c_uint64] * 6
+        lib.q4_spec_new.restype = c_uint64
+        lib.q4_spec_buf.argtypes = [c_uint64, c_uint32, c_uint64, c_uint64]
+        lib.q4_spec_val.argtypes = [c_uint64, c_uint32, c_uint64, c_uint32, c_uint32]
+        lib.q4_run.argtypes = [c_uint64, c_uint64]
+        _SHIM = lib
+    except Exception:
+        _SHIM = None
+    return _SHIM
 
 class MTLSize(ctypes.Structure):
     _fields_ = [("width", c_uint64), ("height", c_uint64), ("depth", c_uint64)]
@@ -101,6 +194,13 @@ class M4Metal:
         self._b_bytes = _bind("setBytes:length:atIndex:", None, [c_void_p, c_uint64, c_uint64])
         self._b_disp = _bind("dispatchThreadgroups:threadsPerThreadgroup:", None, [MTLSize, MTLSize])
         self._msize = {}
+        self._shim = _load_shim()
+        if self._shim is not None:
+            try:
+                self._shim.q4_init(_msg_addr, int(self._b_pso[1]), int(self._b_buf[1]),
+                                   int(self._b_bytes[1]), int(self._b_disp[1]))
+            except Exception:
+                self._shim = None
 
     def _pipeline(self, name):
         pso = self._pso.get(name)
@@ -196,11 +296,26 @@ class M4Metal:
             buf_args = tuple((buf, offsets[j], j) for j, buf in enumerate(buffers))
         base = len(buffers)
         val_args = tuple((byref(v), sizeof(v), base + j) for j, v in enumerate(params))
-        return (pso, buf_args, val_args, sz[0], sz[1], tuple(params))
+        keep = tuple(params)
+        cs = 0
+        shim = self._shim
+        if shim is not None and len(buffers) <= 16 and len(params) <= 12:
+            cs = shim.q4_spec_new(pso, len(buffers), len(params),
+                                  sz[0].width, sz[0].height, sz[0].depth,
+                                  sz[1].width, sz[1].height, sz[1].depth)
+            for j, buf in enumerate(buffers):
+                shim.q4_spec_buf(cs, j, int(buf), offsets[j] if offsets is not None else 0)
+            for j, v in enumerate(params):
+                shim.q4_spec_val(cs, j, addressof(v), sizeof(v), base + j)
+        return (pso, buf_args, val_args, sz[0], sz[1], keep, cs)
 
     def encode_prepared(self, spec):
-        pso, buf_args, val_args, gs, ts, _keep = spec
+        pso, buf_args, val_args, gs, ts, _keep, cs = spec
         enc = self._enc
+        if cs and self._shim is not None:
+            self._shim.q4_run(enc, cs)
+            self.dispatches += 1
+            return
         fn, sel = self._b_pso
         fn(enc, sel, pso)
         fn, sel = self._b_buf
