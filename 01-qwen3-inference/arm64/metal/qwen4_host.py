@@ -148,7 +148,7 @@ class M4Metal:
         self._enc = _send(self._cmd, "computeCommandEncoder", c_void_p, [])
         self.dispatches = 0
 
-    def encode(self, name, buffers, params=(), grid=(1, 1, 1), threads=None, offsets=None):
+    def _norm_dispatch(self, grid, threads):
         if threads is None:
             # 1D grids of >=64 threads: pack 64 per threadgroup (lower dispatch
             # overhead; every 1D kernel guards i >= n so rounding up is safe).
@@ -157,6 +157,14 @@ class M4Metal:
                 grid, threads = ((n + 63) // 64, 1, 1), (64, 1, 1)
             else:
                 threads = (1, 1, 1)
+        key = (tuple(grid), threads)
+        sz = self._msize.get(key)
+        if sz is None:
+            sz = (MTLSize(*grid), MTLSize(*threads))
+            self._msize[key] = sz
+        return sz
+
+    def encode(self, name, buffers, params=(), grid=(1, 1, 1), threads=None, offsets=None):
         enc = self._enc
         fn, sel = self._b_pso
         fn(enc, sel, self._pipeline(name))
@@ -172,12 +180,37 @@ class M4Metal:
         for j, value in enumerate(params):
             fn(enc, sel, byref(value), sizeof(value), base + j)
         fn, sel = self._b_disp
-        key = (tuple(grid), threads)
-        sz = self._msize.get(key)
-        if sz is None:
-            sz = (MTLSize(*grid), MTLSize(*threads))
-            self._msize[key] = sz
+        sz = self._norm_dispatch(grid, threads)
         fn(enc, sel, sz[0], sz[1])
+        self.dispatches += 1
+
+    def prepare(self, name, buffers, params=(), grid=(1, 1, 1), threads=None, offsets=None):
+        """Resolve a dispatch into a reusable argument tuple for encode_prepared."""
+        pso = self._pso.get(name)
+        if pso is None:
+            pso = self._pipeline(name)
+        sz = self._norm_dispatch(grid, threads)
+        if offsets is None:
+            buf_args = tuple((buf, 0, j) for j, buf in enumerate(buffers))
+        else:
+            buf_args = tuple((buf, offsets[j], j) for j, buf in enumerate(buffers))
+        base = len(buffers)
+        val_args = tuple((byref(v), sizeof(v), base + j) for j, v in enumerate(params))
+        return (pso, buf_args, val_args, sz[0], sz[1], tuple(params))
+
+    def encode_prepared(self, spec):
+        pso, buf_args, val_args, gs, ts, _keep = spec
+        enc = self._enc
+        fn, sel = self._b_pso
+        fn(enc, sel, pso)
+        fn, sel = self._b_buf
+        for buf, off, idx in buf_args:
+            fn(enc, sel, buf, off, idx)
+        fn, sel = self._b_bytes
+        for ptr, size, idx in val_args:
+            fn(enc, sel, ptr, size, idx)
+        fn, sel = self._b_disp
+        fn(enc, sel, gs, ts)
         self.dispatches += 1
 
     def commit(self):
@@ -190,6 +223,16 @@ class M4Metal:
 def load_source():
     return ((HERE / "q4exp_tables.msl").read_text() + "\n" +
             (HERE / "kernels_qwen4.msl").read_text())
+
+
+class _SpecBuilder:
+    """Records encode() calls as reusable prepared dispatch specs."""
+    def __init__(self, gpu):
+        self.gpu = gpu
+        self.items = []
+
+    def encode(self, name, buffers, params=(), grid=(1, 1, 1), threads=None, offsets=None):
+        self.items.append(self.gpu.prepare(name, buffers, params, grid, threads, offsets))
 
 
 def _mmap(path):
@@ -237,6 +280,8 @@ class Qwen4Metal:
                                   for i in range(self.RDIM // 2)], dtype=np.float64)
         self.toks = [-1, -1, -1]
         self.extra_bufs = {}
+        self._enc_ctx = None
+        self._spec_cache = {}
         self._wbuf_cache = {}
         self._emb_cache = {}
         self._ple_row_cache = {}
@@ -284,6 +329,28 @@ class Qwen4Metal:
     def _t(self, role, layer):
         return self.tensors[(role, layer)]
 
+    def _ctx_encode(self, *args, **kwargs):
+        ctx = self._enc_ctx
+        if ctx is not None:
+            return ctx.encode(*args, **kwargs)
+        return self.gpu.encode(*args, **kwargs)
+
+    def _run_cached(self, key, emit, *args):
+        specs = self._spec_cache.get(key)
+        if specs is None:
+            rb = _SpecBuilder(self.gpu)
+            prev = self._enc_ctx
+            self._enc_ctx = rb
+            try:
+                emit(*args)
+            finally:
+                self._enc_ctx = prev
+            specs = rb.items
+            self._spec_cache[key] = specs
+        enc = self.gpu.encode_prepared
+        for sp in specs:
+            enc(sp)
+
     def _tensor_bytes(self, role, layer):
         dtype, dims, _, _ = self._t(role, layer)
         K = int(dims[0])
@@ -321,23 +388,23 @@ class Qwen4Metal:
         dtype = self._t(role, layer)[0]
         Wbuf, off = self._wbuf(role, layer)
         if dtype == 8 and K % 256 == 0:
-            self.gpu.encode("q4_gemv_sg4", [Wbuf, xbuf, outbuf],
+            self._ctx_encode("q4_gemv_sg4", [Wbuf, xbuf, outbuf],
                             [c_uint(rows), c_uint(K), c_uint(dtype), c_uint(row_offset)],
                             [(rows + 3) // 4, 1, 1], threads=(32, 1, 1), offsets=[off, 0, 0])
         elif dtype == 30 and K % 256 == 0:
-            self.gpu.encode("q4_gemv_sg4_bf16", [Wbuf, xbuf, outbuf],
+            self._ctx_encode("q4_gemv_sg4_bf16", [Wbuf, xbuf, outbuf],
                             [c_uint(rows), c_uint(K), c_uint(dtype), c_uint(row_offset)],
                             [(rows + 3) // 4, 1, 1], threads=(32, 1, 1), offsets=[off, 0, 0])
         elif dtype == 0 and K % 256 == 0:
-            self.gpu.encode("q4_gemv_sg", [Wbuf, xbuf, outbuf],
+            self._ctx_encode("q4_gemv_sg", [Wbuf, xbuf, outbuf],
                             [c_uint(rows), c_uint(K), c_uint(dtype), c_uint(row_offset)],
                             [rows, 1, 1], threads=(32, 1, 1), offsets=[off, 0, 0])
         elif dtype in (12, 13) and K % 512 == 0 and rows <= 2048:
-            self.gpu.encode("q4_gemv_split", [Wbuf, xbuf, outbuf],
+            self._ctx_encode("q4_gemv_split", [Wbuf, xbuf, outbuf],
                             [c_uint(rows), c_uint(K), c_uint(dtype), c_uint(row_offset)],
                             [2 * rows, 1, 1], offsets=[off, 0, 0])
         else:
-            self.gpu.encode("q4_gemv", [Wbuf, xbuf, outbuf],
+            self._ctx_encode("q4_gemv", [Wbuf, xbuf, outbuf],
                             [c_uint(rows), c_uint(K), c_uint(dtype), c_uint(row_offset)],
                             [rows, 1, 1], offsets=[off, 0, 0])
 
@@ -392,27 +459,33 @@ class Qwen4Metal:
             emb[i * 128:(i + 1) * 128] = self._ple_emb_row(r)
         self.gpu.upload(self.b["ple_emb"], emb)
 
-    def _hc_read(self, pre, l, res_key="res", inject=True):
+    def _hc_read_emit(self, pre, l, res_key="res", inject=True):
         g, b = self.gpu, self.b
         W, off = self._wbuf(pre, l)
-        g.encode("q4_hc_norm4_w", [b[res_key], W, b["xn"]],
+        self._ctx_encode("q4_hc_norm4_w", [b[res_key], W, b["xn"]],
                  [c_uint(2048), c_float(self.EPS)], [4, 1, 1], threads=(32, 1, 1),
                  offsets=[0, off, 0])
         if inject:
             self._gemv(pre + 1, l, b["xn"], b["li"], 260, 8192)
-            g.encode("q4_hc_prep", [b["li"], b["lo"], b["inj"], b["lo_silu"]],
+            self._ctx_encode("q4_hc_prep", [b["li"], b["lo"], b["inj"], b["lo_silu"]],
                      [c_uint(256)], [260, 1, 1])
         else:
             # draft head: down is [8192, 256] with no inject tail
             self._gemv(pre + 1, l, b["xn"], b["li"], 256, 8192)
-            g.encode("q4_hc_prep", [b["li"], b["lo"], b["inj"], b["lo_silu"]],
+            self._ctx_encode("q4_hc_prep", [b["li"], b["lo"], b["inj"], b["lo_silu"]],
                      [c_uint(256)], [256, 1, 1])
         self._gemv(pre + 2, l, b["lo_silu"], b["gate"], 8192, 256)
-        g.encode("q4_hc_mix", [b["xn"], b["gate"], b["x"]], [c_uint(2048), c_uint(4)], [2048, 1, 1])
+        self._ctx_encode("q4_hc_mix", [b["xn"], b["gate"], b["x"]], [c_uint(2048), c_uint(4)], [2048, 1, 1])
+
+    def _hc_read(self, pre, l, res_key="res", inject=True):
+        self._run_cached(("hc_read", pre, l, res_key, inject), self._hc_read_emit, pre, l, res_key, inject)
+
+    def _hc_write_emit(self, res_key="res", src_key="o"):
+        self._ctx_encode("q4_hc_combine", [self.b[res_key], self.b[src_key], self.b["inj"]],
+                        [c_uint(2048), c_uint(4)], [8192, 1, 1])
 
     def _hc_write(self, res_key="res", src_key="o"):
-        self.gpu.encode("q4_hc_combine", [self.b[res_key], self.b[src_key], self.b["inj"]],
-                        [c_uint(2048), c_uint(4)], [8192, 1, 1])
+        self._run_cached(("hc_write", res_key, src_key), self._hc_write_emit, res_key, src_key)
 
     def _ple(self, l):
         g, b = self.gpu, self.b
@@ -443,36 +516,39 @@ class Qwen4Metal:
         g.encode("q4_vec_add3", [b["res"], b["ple_gated"], b["ple_out"]],
                  [c_uint(8192)], [8192, 1, 1])
 
-    def _gdn(self, l, idx):
+    def _gdn_emit(self, l, idx):
         g, b = self.gpu, self.b
         cbase, sbase = idx * 4 * 8192 * 4, idx * 32 * 128 * 128 * 4
         W35, off35 = self._wbuf(35, l)
         W31, off31 = self._wbuf(31, l)
-        g.encode("q4_gemv2wr", [W35, W31, b["x"], b["qkvz"], b["ba"]],
+        self._ctx_encode("q4_gemv2wr", [W35, W31, b["x"], b["qkvz"], b["ba"]],
                  [c_uint(12288), c_uint(64), c_uint(2048),
                   c_uint(self._t(35, l)[0]), c_uint(self._t(31, l)[0])],
                  [12288 + 64, 1, 1], offsets=[off35, off31, 0, 0, 0])
         Wdt, offdt = self._wbuf(33, l)
         Wsa, offsa = self._wbuf(30, l)
-        g.encode("q4_gdn_beta_g", [b["ba"], Wdt, Wsa, b["beta"], b["g"]],
+        self._ctx_encode("q4_gdn_beta_g", [b["ba"], Wdt, Wsa, b["beta"], b["g"]],
                  [c_uint(32)], [32, 1, 1], offsets=[0, offdt, offsa, 0, 0])
         W32, off32 = self._wbuf(32, l)
-        g.encode("q4_gdn_conv_step",
+        self._ctx_encode("q4_gdn_conv_step",
                  [b["gdn_conv"], b["qkvz"], W32, b["co"], self.snap_conv],
                  [c_uint(8192), c_uint(0)], [8192, 1, 1],
                  offsets=[cbase, 0, off32, 0, cbase])
-        g.encode("q4_l2norm_rows", [b["co"], b["co"], b["qn"]],
+        self._ctx_encode("q4_l2norm_rows", [b["co"], b["co"], b["qn"]],
                  [c_uint(16), c_uint(128), c_float(self.EPS), c_uint(0)], [16, 1, 1], threads=(32, 1, 1))
-        g.encode("q4_l2norm_rows", [b["co"], b["co"], b["kn"]],
+        self._ctx_encode("q4_l2norm_rows", [b["co"], b["co"], b["kn"]],
                  [c_uint(16), c_uint(128), c_float(self.EPS), c_uint(0)], [16, 1, 1],
                  threads=(32, 1, 1), offsets=[8192, 0, 0, 0, 0])
-        g.encode("q4_gdn_rec", [b["ssm"], b["qn"], b["kn"], b["co"], b["o"], b["beta"], b["g"]],
+        self._ctx_encode("q4_gdn_rec", [b["ssm"], b["qn"], b["kn"], b["co"], b["o"], b["beta"], b["g"]],
                  [], [4, 32, 1], threads=(32, 1, 1), offsets=[sbase, 0, 0, 16384, 0, 0, 0])
         W34, off34 = self._wbuf(34, l)
-        g.encode("q4_gdn_norm_gate", [b["o"], W34, b["o"], b["qkvz"]],
+        self._ctx_encode("q4_gdn_norm_gate", [b["o"], W34, b["o"], b["qkvz"]],
                  [c_uint(128), c_float(self.EPS)], [32, 1, 1], threads=(32, 1, 1),
                  offsets=[0, off34, 0, 32768])
         self._gemv(36, l, b["o"], b["o2"], 2048, 4096)
+
+    def _gdn(self, l, idx):
+        self._run_cached(("gdn", l, idx), self._gdn_emit, l, idx)
 
     def _qsa(self, l, ql, pos):
         g, b = self.gpu, self.b
@@ -546,10 +622,10 @@ class Qwen4Metal:
                  offsets=[0, 0, ql * CTX * 2048, ql * CTX * 2048, 0, 0])
         self._gemv(45, l, b["attn_o"], b["o"], 2048, 4096)
 
-    def _moe(self, l):
+    def _moe_emit(self, l):
         g, b = self.gpu, self.b
         self._gemv(10, l, b["x"], b["logits_e"], 256, 2048)
-        g.encode("q4_moe_route", [b["logits_e"], b["sel"], b["w"]],
+        self._ctx_encode("q4_moe_route", [b["logits_e"], b["sel"], b["w"]],
                  [c_uint(256), c_uint(8)], [1, 1, 1], threads=(32, 1, 1))
         W12, off12 = self._wbuf(12, l)
         W13, off13 = self._wbuf(13, l)
@@ -557,24 +633,24 @@ class Qwen4Metal:
         dt12 = self._t(12, l)[0]
         dt13 = self._t(13, l)[0]
         dt14 = self._t(14, l)[0]
-        g.encode("q4_moe_gu8s", [W12, W13, b["x"], b["gt8"], b["up8"], b["sel"]],
+        self._ctx_encode("q4_moe_gu8s", [W12, W13, b["x"], b["gt8"], b["up8"], b["sel"]],
                  [c_uint(512), c_uint(2048), c_uint(dt12), c_uint(dt13), c_uint(8), c_uint(512)],
                  [2 * 8 * 2 * 512, 1, 1], offsets=[off12, off13, 0, 0, 0, 0])
-        g.encode("q4_silu_mul", [b["gt8"], b["up8"], b["gu8"]], [c_uint(8 * 512)], [8 * 512, 1, 1])
-        g.encode("q4_moe_down8", [W14, b["gu8"], b["down8"], b["sel"]],
+        self._ctx_encode("q4_silu_mul", [b["gt8"], b["up8"], b["gu8"]], [c_uint(8 * 512)], [8 * 512, 1, 1])
+        self._ctx_encode("q4_moe_down8", [W14, b["gu8"], b["down8"], b["sel"]],
                  [c_uint(2048), c_uint(512), c_uint(dt14), c_uint(8), c_uint(2048)],
                  [8 * 2048, 1, 1], offsets=[off14, 0, 0, 0, 0])
-        g.encode("q4_moe_combine8", [b["o"], b["down8"], b["w"]],
+        self._ctx_encode("q4_moe_combine8", [b["o"], b["down8"], b["w"]],
                  [c_uint(2048), c_uint(8)], [2048, 1, 1])
         W15, off15 = self._wbuf(15, l)
         W16, off16 = self._wbuf(16, l)
-        g.encode("q4_gemv2w_s", [W15, W16, b["x"], b["gt"], b["up"]],
+        self._ctx_encode("q4_gemv2w_s", [W15, W16, b["x"], b["gt"], b["up"]],
                  [c_uint(512), c_uint(2048), c_uint(self._t(15, l)[0]), c_uint(self._t(16, l)[0])],
                  [2 * 2 * 512, 1, 1], offsets=[off15, off16, 0, 0, 0])
-        g.encode("q4_silu_mul", [b["gt"], b["up"], b["gu"]], [c_uint(512)], [512, 1, 1])
+        self._ctx_encode("q4_silu_mul", [b["gt"], b["up"], b["gu"]], [c_uint(512)], [512, 1, 1])
         self._gemv(17, l, b["gu"], b["sh"], 2048, 512)
         W11, off11 = self._wbuf(11, l)
-        g.encode("q4_shexp_finish1", [b["o"], b["sh"], b["x"], W11],
+        self._ctx_encode("q4_shexp_finish1", [b["o"], b["sh"], b["x"], W11],
                  [c_uint(2048), c_uint(0)], [1, 1, 1], threads=(32, 1, 1),
                  offsets=[0, 0, 0, off11])
 
@@ -583,36 +659,39 @@ class Qwen4Metal:
     # matrices are read once for both tokens; recurrent state is updated
     # token 0 then token 1 in position order.
     # ------------------------------------------------------------------
+    def _moe(self, l):
+        self._run_cached(("moe", l), self._moe_emit, l)
+
     def _gemv2(self, role, layer, x0, x1, o0, o1, rows, K, row_offset=0):
         dtype = self._t(role, layer)[0]
         Wbuf, off = self._wbuf(role, layer)
         if dtype == 8 and K % 256 == 0:
-            self.gpu.encode("q4_gemv2_sg4", [Wbuf, x0, x1, o0, o1],
+            self._ctx_encode("q4_gemv2_sg4", [Wbuf, x0, x1, o0, o1],
                             [c_uint(rows), c_uint(K), c_uint(dtype), c_uint(row_offset)],
                             [(rows + 3) // 4, 1, 1], threads=(32, 1, 1), offsets=[off, 0, 0, 0, 0])
         elif dtype == 30 and K % 256 == 0:
-            self.gpu.encode("q4_gemv2_sg4_bf16", [Wbuf, x0, x1, o0, o1],
+            self._ctx_encode("q4_gemv2_sg4_bf16", [Wbuf, x0, x1, o0, o1],
                             [c_uint(rows), c_uint(K), c_uint(dtype), c_uint(row_offset)],
                             [(rows + 3) // 4, 1, 1], threads=(32, 1, 1), offsets=[off, 0, 0, 0, 0])
         elif dtype == 0 and K % 256 == 0:
-            self.gpu.encode("q4_gemv2_sg", [Wbuf, x0, x1, o0, o1],
+            self._ctx_encode("q4_gemv2_sg", [Wbuf, x0, x1, o0, o1],
                             [c_uint(rows), c_uint(K), c_uint(dtype), c_uint(row_offset)],
                             [rows, 1, 1], threads=(32, 1, 1), offsets=[off, 0, 0, 0, 0])
         elif dtype in (12, 13) and K % 512 == 0 and rows <= 2048:
-            self.gpu.encode("q4_gemv2_split", [Wbuf, x0, x1, o0, o1],
+            self._ctx_encode("q4_gemv2_split", [Wbuf, x0, x1, o0, o1],
                             [c_uint(rows), c_uint(K), c_uint(dtype), c_uint(row_offset)],
                             [2 * rows, 1, 1], offsets=[off, 0, 0, 0, 0])
         else:
-            self.gpu.encode("q4_gemv2", [Wbuf, x0, x1, o0, o1],
+            self._ctx_encode("q4_gemv2", [Wbuf, x0, x1, o0, o1],
                             [c_uint(rows), c_uint(K), c_uint(dtype), c_uint(row_offset)],
                             [rows, 1, 1], offsets=[off, 0, 0, 0, 0])
 
-    def _hc_read2(self, pre, l, res_key="res"):
+    def _hc_read2_emit(self, pre, l, res_key="res"):
         g, b = self.gpu, self.b2
         W, off = self._wbuf(pre, l)
         x0, x1 = b[res_key]
         n0, n1 = b["xn"]
-        g.encode("q4_hc_norm4_w2", [x0, x1, W, n0, n1],
+        self._ctx_encode("q4_hc_norm4_w2", [x0, x1, W, n0, n1],
                  [c_uint(2048), c_float(self.EPS)], [8, 1, 1], threads=(32, 1, 1),
                  offsets=[0, 0, off, 0, 0])
         li0, li1 = b["li"]
@@ -620,21 +699,27 @@ class Qwen4Metal:
         lo0, lo1 = b["lo"]
         inj0, inj1 = b["inj"]
         ls0, ls1 = b["lo_silu"]
-        g.encode("q4_hc_prep2", [li0, lo0, inj0, ls0, li1, lo1, inj1, ls1],
+        self._ctx_encode("q4_hc_prep2", [li0, lo0, inj0, ls0, li1, lo1, inj1, ls1],
                  [c_uint(256)], [260, 1, 1])
         gate0, gate1 = b["gate"]
         self._gemv2(pre + 2, l, ls0, ls1, gate0, gate1, 8192, 256)
         xo0, xo1 = b["x"]
-        g.encode("q4_hc_mix2", [n0, gate0, xo0, n1, gate1, xo1],
+        self._ctx_encode("q4_hc_mix2", [n0, gate0, xo0, n1, gate1, xo1],
                  [c_uint(2048), c_uint(4)], [2048, 1, 1])
 
-    def _hc_write2(self, res_key="res", src_key="o"):
+    def _hc_read2(self, pre, l, res_key="res"):
+        self._run_cached(("hc_read2", pre, l, res_key), self._hc_read2_emit, pre, l, res_key)
+
+    def _hc_write2_emit(self, res_key="res", src_key="o"):
         g, b = self.gpu, self.b2
         r0, r1 = b[res_key]
         o0, o1 = b[src_key]
         i0, i1 = b["inj"]
-        g.encode("q4_hc_combine2", [r0, o0, i0, r1, o1, i1],
+        self._ctx_encode("q4_hc_combine2", [r0, o0, i0, r1, o1, i1],
                  [c_uint(2048), c_uint(4)], [8192, 1, 1])
+
+    def _hc_write2(self, res_key="res", src_key="o"):
+        self._run_cached(("hc_write2", res_key, src_key), self._hc_write2_emit, res_key, src_key)
 
     def _ple2(self, l, ctx0, ctx1):
         g, b = self.gpu, self.b2
@@ -677,13 +762,13 @@ class Qwen4Metal:
                                    b["res"][1], b["ple_gated"][1], b["ple_out"][1]],
                  [c_uint(8192)], [8192, 1, 1])
 
-    def _gdn2(self, l, idx):
+    def _gdn2_emit(self, l, idx):
         g, b = self.gpu, self.b2
         cbase, sbase = idx * 4 * 8192 * 4, idx * 32 * 128 * 128 * 4
         x0, x1 = b["x"]
         W35, off35 = self._wbuf(35, l)
         W31, off31 = self._wbuf(31, l)
-        g.encode("q4_gemv2wr_2", [W35, W31, x0, x1,
+        self._ctx_encode("q4_gemv2wr_2", [W35, W31, x0, x1,
                                   b["qkvz"][0], b["ba"][0], b["qkvz"][1], b["ba"][1]],
                  [c_uint(12288), c_uint(64), c_uint(2048),
                   c_uint(self._t(35, l)[0]), c_uint(self._t(31, l)[0])],
@@ -692,17 +777,17 @@ class Qwen4Metal:
         Wsa, offsa = self._wbuf(30, l)
         W32, off32 = self._wbuf(32, l)
         W34, off34 = self._wbuf(34, l)
-        g.encode("q4_gdn_beta_g2", [b["ba"][0], b["ba"][1], Wdt, Wsa,
+        self._ctx_encode("q4_gdn_beta_g2", [b["ba"][0], b["ba"][1], Wdt, Wsa,
                                     b["beta"][0], b["beta"][1], b["g"][0], b["g"][1]],
                  [c_uint(32)], [32, 1, 1], offsets=[0, 0, offdt, offsa, 0, 0, 0, 0])
         for t in (0, 1):  # conv history is sequential in position order
-            g.encode("q4_gdn_conv_step",
+            self._ctx_encode("q4_gdn_conv_step",
                      [self.b["gdn_conv"], b["qkvz"][t], W32, b["co"][t], self.snap_conv],
                      [c_uint(8192), c_uint(1 if t == 0 else 0)], [8192, 1, 1],
                      offsets=[cbase, 0, off32, 0, cbase])
-        g.encode("q4_l2norm_rows2", [b["co"][0], b["co"][1], b["co"][0], b["qn"][0], b["qn"][1]],
+        self._ctx_encode("q4_l2norm_rows2", [b["co"][0], b["co"][1], b["co"][0], b["qn"][0], b["qn"][1]],
                  [c_uint(16), c_uint(128), c_float(self.EPS), c_uint(0)], [16, 1, 1], threads=(32, 1, 1))
-        g.encode("q4_l2norm_rows2", [b["co"][0], b["co"][1], b["co"][0], b["kn"][0], b["kn"][1]],
+        self._ctx_encode("q4_l2norm_rows2", [b["co"][0], b["co"][1], b["co"][0], b["kn"][0], b["kn"][1]],
                  [c_uint(16), c_uint(128), c_float(self.EPS), c_uint(0)], [16, 1, 1],
                  threads=(32, 1, 1), offsets=[8192, 8192, 0, 0, 0])
         # Ping-pong the SSM state: token 0's post-state lands in snap_ssm (the
@@ -710,15 +795,18 @@ class Qwen4Metal:
         for t in (0, 1):
             sin_buf = self.b["ssm"] if t == 0 else self.snap_ssm
             sout_buf = self.snap_ssm if t == 0 else self.b["ssm"]
-            g.encode("q4_gdn_rec_io", [sin_buf, sout_buf, b["qn"][t], b["kn"][t], b["co"][t],
+            self._ctx_encode("q4_gdn_rec_io", [sin_buf, sout_buf, b["qn"][t], b["kn"][t], b["co"][t],
                                        b["o"][t], b["beta"][t], b["g"][t]],
                      [], [4, 32, 1], threads=(32, 1, 1),
                      offsets=[sbase, sbase, 0, 0, 16384, 0, 0, 0])
-        g.encode("q4_gdn_norm_gate2",
+        self._ctx_encode("q4_gdn_norm_gate2",
                  [b["o"][0], b["o"][1], W34, b["o"][0], b["o"][1], b["qkvz"][0], b["qkvz"][1]],
                  [c_uint(128), c_float(self.EPS)], [32, 1, 1], threads=(32, 1, 1),
                  offsets=[0, 0, off34, 0, 0, 32768, 32768])
         self._gemv2(36, l, b["o"][0], b["o"][1], b["o2"][0], b["o2"][1], 2048, 4096)
+
+    def _gdn2(self, l, idx):
+        self._run_cached(("gdn2", l, idx), self._gdn2_emit, l, idx)
 
     def _qsa2(self, l, ql, pos):
         g, b = self.gpu, self.b2
@@ -805,10 +893,10 @@ class Qwen4Metal:
                      offsets=[0, 0, ql * CTX * 2048, ql * CTX * 2048, 0, 0])
         self._gemv2(45, l, b["attn_o"][0], b["attn_o"][1], b["o"][0], b["o"][1], 2048, 4096)
 
-    def _moe2(self, l):
+    def _moe2_emit(self, l):
         g, b = self.gpu, self.b2
         self._gemv2(10, l, b["x"][0], b["x"][1], b["logits_e"][0], b["logits_e"][1], 256, 2048)
-        g.encode("q4_moe_route2", [b["logits_e"][0], b["logits_e"][1],
+        self._ctx_encode("q4_moe_route2", [b["logits_e"][0], b["logits_e"][1],
                                    b["sel"][0], b["sel"][1], b["w"][0], b["w"][1]],
                  [c_uint(256), c_uint(8)], [2, 1, 1], threads=(32, 1, 1))
         W12, off12 = self._wbuf(12, l)
@@ -817,36 +905,39 @@ class Qwen4Metal:
         dt12 = self._t(12, l)[0]
         dt13 = self._t(13, l)[0]
         dt14 = self._t(14, l)[0]
-        g.encode("q4_moe_gu8_2", [W12, W13, b["x"][0], b["x"][1],
+        self._ctx_encode("q4_moe_gu8_2", [W12, W13, b["x"][0], b["x"][1],
                                   b["gt8"][0], b["up8"][0], b["gt8"][1], b["up8"][1],
                                   b["sel"][0], b["sel"][1]],
                  [c_uint(512), c_uint(2048), c_uint(dt12), c_uint(dt13), c_uint(8), c_uint(512)],
                  [2 * 2 * 8 * 2 * 512, 1, 1],
                  offsets=[off12, off13, 0, 0, 0, 0, 0, 0, 0, 0])
-        g.encode("q4_silu_mul2", [b["gt8"][0], b["up8"][0], b["gu8"][0],
+        self._ctx_encode("q4_silu_mul2", [b["gt8"][0], b["up8"][0], b["gu8"][0],
                                   b["gt8"][1], b["up8"][1], b["gu8"][1]],
                  [c_uint(8 * 512)], [8 * 512, 1, 1])
-        g.encode("q4_moe_down8_2", [W14, b["gu8"][0], b["gu8"][1],
+        self._ctx_encode("q4_moe_down8_2", [W14, b["gu8"][0], b["gu8"][1],
                                     b["down8"][0], b["down8"][1], b["sel"][0], b["sel"][1]],
                  [c_uint(2048), c_uint(512), c_uint(dt14), c_uint(8), c_uint(2048)],
                  [2 * 8 * 2048, 1, 1], offsets=[off14, 0, 0, 0, 0, 0, 0])
-        g.encode("q4_moe_combine8_2", [b["o"][0], b["down8"][0], b["w"][0],
+        self._ctx_encode("q4_moe_combine8_2", [b["o"][0], b["down8"][0], b["w"][0],
                                        b["o"][1], b["down8"][1], b["w"][1]],
                  [c_uint(2048), c_uint(8)], [2048, 1, 1])
         W15, off15 = self._wbuf(15, l)
         W16, off16 = self._wbuf(16, l)
-        g.encode("q4_gemv2w_2s", [W15, W16, b["x"][0], b["x"][1],
+        self._ctx_encode("q4_gemv2w_2s", [W15, W16, b["x"][0], b["x"][1],
                                   b["gt"][0], b["up"][0], b["gt"][1], b["up"][1]],
                  [c_uint(512), c_uint(2048), c_uint(self._t(15, l)[0]), c_uint(self._t(16, l)[0])],
                  [2 * 2 * 512, 1, 1], offsets=[off15, off16, 0, 0, 0, 0, 0, 0])
-        g.encode("q4_silu_mul2", [b["gt"][0], b["up"][0], b["gu"][0],
+        self._ctx_encode("q4_silu_mul2", [b["gt"][0], b["up"][0], b["gu"][0],
                                   b["gt"][1], b["up"][1], b["gu"][1]], [c_uint(512)], [512, 1, 1])
         self._gemv2(17, l, b["gu"][0], b["gu"][1], b["sh"][0], b["sh"][1], 2048, 512)
         W11, off11 = self._wbuf(11, l)
-        g.encode("q4_shexp_finish2",
+        self._ctx_encode("q4_shexp_finish2",
                  [b["o"][0], b["o"][1], b["sh"][0], b["sh"][1], b["x"][0], b["x"][1], W11],
                  [c_uint(2048), c_uint(0)], [1, 1, 1], threads=(256, 1, 1),
                  offsets=[0, 0, 0, 0, 0, 0, off11])
+
+    def _moe2(self, l):
+        self._run_cached(("moe2", l), self._moe2_emit, l)
 
     def _upload_ple_emb_ctx(self, ctx, buf):
         M = (1 << 64) - 1
