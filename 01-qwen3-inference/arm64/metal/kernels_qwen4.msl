@@ -2826,6 +2826,158 @@ kernel void q4_gemv2_sg4_bf16(device const uchar *W [[buffer(0)]],
     }
 }
 
+// Fused hyper-connection down projection + prep for Q8_0 (rows = 260, K =
+// 8192): same 4-rows/warp 2-block-unrolled GEMV as q4_gemv_sg4, then the
+// prep transform in lane 0: for r < 256 -> lo[r] = v*0.25, ls[r] = silu(lo);
+// for r in [256,260) -> inj[r-256] = v*0.25. Bit-identical to
+// q4_gemv_sg4/q4_gemv2_sg4 + q4_hc_prep(2).
+kernel void q4_hc_down1(device const uchar *W [[buffer(0)]], device const float *x [[buffer(1)]],
+                        device float *lo [[buffer(2)]], device float *inj [[buffer(3)]],
+                        device float *ls [[buffer(4)]], constant uint &rows [[buffer(5)]],
+                        constant uint &K [[buffer(6)]], constant uint &row_offset [[buffer(7)]],
+                        uint g [[threadgroup_position_in_grid]],
+                        uint lane [[thread_index_in_threadgroup]]) {
+    uint r0 = g * 4u;
+    if (r0 >= rows) return;
+    uint nb = K / 32u;
+    uint rb = nb * 34u;
+    uint r1 = (r0 + 1u < rows) ? r0 + 1u : r0;
+    uint r2 = (r0 + 2u < rows) ? r0 + 2u : r0;
+    uint r3 = (r0 + 3u < rows) ? r0 + 3u : r0;
+    device const uchar *w0 = W + (row_offset + r0) * rb;
+    device const uchar *w1 = W + (row_offset + r1) * rb;
+    device const uchar *w2 = W + (row_offset + r2) * rb;
+    device const uchar *w3 = W + (row_offset + r3) * rb;
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    uint b = 0u;
+    for (; b + 1u < nb; b += 2u) {
+        uint o0 = b * 34u, o1 = o0 + 34u;
+        uint j0 = b * 32u + lane, j1 = j0 + 32u;
+        float xa = x[j0], xb = x[j1];
+        float p0 = q4_f16(q4_u16(w0 + o0)), q0 = q4_f16(q4_u16(w0 + o1));
+        float p1 = q4_f16(q4_u16(w1 + o0)), q1 = q4_f16(q4_u16(w1 + o1));
+        float p2 = q4_f16(q4_u16(w2 + o0)), q2 = q4_f16(q4_u16(w2 + o1));
+        float p3 = q4_f16(q4_u16(w3 + o0)), q3 = q4_f16(q4_u16(w3 + o1));
+        float v0a = float(int((signed char)w0[o0 + 2u + lane])) * p0;
+        float v1a = float(int((signed char)w1[o0 + 2u + lane])) * p1;
+        float v2a = float(int((signed char)w2[o0 + 2u + lane])) * p2;
+        float v3a = float(int((signed char)w3[o0 + 2u + lane])) * p3;
+        float v0b = float(int((signed char)w0[o1 + 2u + lane])) * q0;
+        float v1b = float(int((signed char)w1[o1 + 2u + lane])) * q1;
+        float v2b = float(int((signed char)w2[o1 + 2u + lane])) * q2;
+        float v3b = float(int((signed char)w3[o1 + 2u + lane])) * q3;
+        a0 = fma(v0a, xa, a0); a1 = fma(v1a, xa, a1);
+        a2 = fma(v2a, xa, a2); a3 = fma(v3a, xa, a3);
+        a0 = fma(v0b, xb, a0); a1 = fma(v1b, xb, a1);
+        a2 = fma(v2b, xb, a2); a3 = fma(v3b, xb, a3);
+    }
+    for (; b < nb; ++b) {
+        uint o = b * 34u;
+        float xv = x[b * 32u + lane];
+        a0 = fma(float(int((signed char)w0[o + 2u + lane])) * q4_f16(q4_u16(w0 + o)), xv, a0);
+        a1 = fma(float(int((signed char)w1[o + 2u + lane])) * q4_f16(q4_u16(w1 + o)), xv, a1);
+        a2 = fma(float(int((signed char)w2[o + 2u + lane])) * q4_f16(q4_u16(w2 + o)), xv, a2);
+        a3 = fma(float(int((signed char)w3[o + 2u + lane])) * q4_f16(q4_u16(w3 + o)), xv, a3);
+    }
+    float s0 = simd_sum(a0), s1 = simd_sum(a1), s2 = simd_sum(a2), s3 = simd_sum(a3);
+    if (lane == 0u) {
+        float vals[4] = {s0, s1, s2, s3};
+        for (uint k = 0; k < 4u; ++k) {
+            uint r = r0 + k;
+            if (r >= rows) break;
+            float q = vals[k] * 0.25f;
+            if (r < 256u) {
+                lo[r] = q;
+                ls[r] = q * q4_sigmoid(q);
+            } else {
+                inj[r - 256u] = q;
+            }
+        }
+    }
+}
+
+kernel void q4_hc_down2(device const uchar *W [[buffer(0)]],
+                        device const float *x0 [[buffer(1)]], device const float *x1 [[buffer(2)]],
+                        device float *lo0 [[buffer(3)]], device float *lo1 [[buffer(4)]],
+                        device float *inj0 [[buffer(5)]], device float *inj1 [[buffer(6)]],
+                        device float *ls0 [[buffer(7)]], device float *ls1 [[buffer(8)]],
+                        constant uint &rows [[buffer(9)]], constant uint &K [[buffer(10)]],
+                        constant uint &row_offset [[buffer(11)]],
+                        uint g [[threadgroup_position_in_grid]],
+                        uint lane [[thread_index_in_threadgroup]]) {
+    uint r0 = g * 4u;
+    if (r0 >= rows) return;
+    uint nb = K / 32u;
+    uint rb = nb * 34u;
+    uint r1 = (r0 + 1u < rows) ? r0 + 1u : r0;
+    uint r2 = (r0 + 2u < rows) ? r0 + 2u : r0;
+    uint r3 = (r0 + 3u < rows) ? r0 + 3u : r0;
+    device const uchar *w0 = W + (row_offset + r0) * rb;
+    device const uchar *w1 = W + (row_offset + r1) * rb;
+    device const uchar *w2 = W + (row_offset + r2) * rb;
+    device const uchar *w3 = W + (row_offset + r3) * rb;
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    float b0 = 0.0f, b1 = 0.0f, b2 = 0.0f, b3 = 0.0f;
+    uint b = 0u;
+    for (; b + 1u < nb; b += 2u) {
+        uint o0 = b * 34u, o1 = o0 + 34u;
+        uint j0 = b * 32u + lane, j1 = j0 + 32u;
+        float xa0 = x0[j0], xb0 = x0[j1], xa1 = x1[j0], xb1 = x1[j1];
+        float p0 = q4_f16(q4_u16(w0 + o0)), q0 = q4_f16(q4_u16(w0 + o1));
+        float p1 = q4_f16(q4_u16(w1 + o0)), q1 = q4_f16(q4_u16(w1 + o1));
+        float p2 = q4_f16(q4_u16(w2 + o0)), q2 = q4_f16(q4_u16(w2 + o1));
+        float p3 = q4_f16(q4_u16(w3 + o0)), q3 = q4_f16(q4_u16(w3 + o1));
+        float v0a = float(int((signed char)w0[o0 + 2u + lane])) * p0;
+        float v1a = float(int((signed char)w1[o0 + 2u + lane])) * p1;
+        float v2a = float(int((signed char)w2[o0 + 2u + lane])) * p2;
+        float v3a = float(int((signed char)w3[o0 + 2u + lane])) * p3;
+        float v0b = float(int((signed char)w0[o1 + 2u + lane])) * q0;
+        float v1b = float(int((signed char)w1[o1 + 2u + lane])) * q1;
+        float v2b = float(int((signed char)w2[o1 + 2u + lane])) * q2;
+        float v3b = float(int((signed char)w3[o1 + 2u + lane])) * q3;
+        a0 = fma(v0a, xa0, a0); b0 = fma(v0a, xa1, b0);
+        a1 = fma(v1a, xa0, a1); b1 = fma(v1a, xa1, b1);
+        a2 = fma(v2a, xa0, a2); b2 = fma(v2a, xa1, b2);
+        a3 = fma(v3a, xa0, a3); b3 = fma(v3a, xa1, b3);
+        a0 = fma(v0b, xb0, a0); b0 = fma(v0b, xb1, b0);
+        a1 = fma(v1b, xb0, a1); b1 = fma(v1b, xb1, b1);
+        a2 = fma(v2b, xb0, a2); b2 = fma(v2b, xb1, b2);
+        a3 = fma(v3b, xb0, a3); b3 = fma(v3b, xb1, b3);
+    }
+    for (; b < nb; ++b) {
+        uint o = b * 34u;
+        uint j = b * 32u + lane;
+        float xv0 = x0[j], xv1 = x1[j];
+        float v0 = float(int((signed char)w0[o + 2u + lane])) * q4_f16(q4_u16(w0 + o));
+        float v1 = float(int((signed char)w1[o + 2u + lane])) * q4_f16(q4_u16(w1 + o));
+        float v2 = float(int((signed char)w2[o + 2u + lane])) * q4_f16(q4_u16(w2 + o));
+        float v3 = float(int((signed char)w3[o + 2u + lane])) * q4_f16(q4_u16(w3 + o));
+        a0 = fma(v0, xv0, a0); b0 = fma(v0, xv1, b0);
+        a1 = fma(v1, xv0, a1); b1 = fma(v1, xv1, b1);
+        a2 = fma(v2, xv0, a2); b2 = fma(v2, xv1, b2);
+        a3 = fma(v3, xv0, a3); b3 = fma(v3, xv1, b3);
+    }
+    float s0 = simd_sum(a0), t0 = simd_sum(b0);
+    float s1 = simd_sum(a1), t1 = simd_sum(b1);
+    float s2 = simd_sum(a2), t2 = simd_sum(b2);
+    float s3 = simd_sum(a3), t3 = simd_sum(b3);
+    if (lane == 0u) {
+        float va[4] = {s0, s1, s2, s3};
+        float vb[4] = {t0, t1, t2, t3};
+        for (uint k = 0; k < 4u; ++k) {
+            uint r = r0 + k;
+            if (r >= rows) break;
+            float qa = va[k] * 0.25f, qb = vb[k] * 0.25f;
+            if (r < 256u) {
+                lo0[r] = qa; ls0[r] = qa * q4_sigmoid(qa);
+                lo1[r] = qb; ls1[r] = qb * q4_sigmoid(qb);
+            } else {
+                inj0[r - 256u] = qa; inj1[r - 256u] = qb;
+            }
+        }
+    }
+}
+
 // Q8_0 two-token GEMV: one warp per 4 output rows, reusing each x0/x1 value
 // across the 4 rows (cuts activation traffic 4x; bit-identical to
 // q4_gemv2_sg: same per-lane block order and simd_sum tree).

@@ -486,25 +486,30 @@ class Qwen4Metal:
         self.gpu.upload(self.b["ple_emb"], emb)
 
     def _hc_read_emit(self, pre, l, res_key="res", inject=True):
-        g, b = self.gpu, self.b
+        b = self.b
         W, off = self._wbuf(pre, l)
         self._ctx_encode("q4_hc_norm4_w", [b[res_key], W, b["xn"]],
-                 [c_uint(2048), c_float(self.EPS)], [4, 1, 1], threads=(32, 1, 1),
-                 offsets=[0, off, 0])
-        if inject:
-            self._gemv(pre + 1, l, b["xn"], b["li"], 260, 8192)
+                         [c_uint(2048), c_float(self.EPS)], [4, 1, 1], threads=(32, 1, 1),
+                         offsets=[0, off, 0])
+        Wd, offd = self._wbuf(pre + 1, l)
+        rows = 260 if inject else 256
+        if self._t(pre + 1, l)[0] == 8:
+            self._ctx_encode("q4_hc_down1",
+                             [Wd, b["xn"], b["lo"], b["inj"], b["lo_silu"]],
+                             [c_uint(rows), c_uint(8192), c_uint(0)],
+                             [(rows + 3) // 4, 1, 1], threads=(32, 1, 1),
+                             offsets=[offd, 0, 0, 0, 0])
+        else:  # draft head hc_down is Q4_K (role 74)
+            self._gemv(pre + 1, l, b["xn"], b["li"], rows, 8192)
             self._ctx_encode("q4_hc_prep", [b["li"], b["lo"], b["inj"], b["lo_silu"]],
-                     [c_uint(256)], [260, 1, 1])
-        else:
-            # draft head: down is [8192, 256] with no inject tail
-            self._gemv(pre + 1, l, b["xn"], b["li"], 256, 8192)
-            self._ctx_encode("q4_hc_prep", [b["li"], b["lo"], b["inj"], b["lo_silu"]],
-                     [c_uint(256)], [256, 1, 1])
+                             [c_uint(256)], [rows, 1, 1])
         self._gemv(pre + 2, l, b["lo_silu"], b["gate"], 8192, 256)
-        self._ctx_encode("q4_hc_mix", [b["xn"], b["gate"], b["x"]], [c_uint(2048), c_uint(4)], [2048, 1, 1])
+        self._ctx_encode("q4_hc_mix", [b["xn"], b["gate"], b["x"]],
+                         [c_uint(2048), c_uint(4)], [2048, 1, 1])
 
     def _hc_read(self, pre, l, res_key="res", inject=True):
-        self._run_cached(("hc_read", pre, l, res_key, inject), self._hc_read_emit, pre, l, res_key, inject)
+        self._run_cached(("hc_read", pre, l, res_key, inject), self._hc_read_emit,
+                         pre, l, res_key, inject)
 
     def _hc_write_emit(self, res_key="res", src_key="o"):
         self._ctx_encode("q4_hc_combine", [self.b[res_key], self.b[src_key], self.b["inj"]],
@@ -718,25 +723,32 @@ class Qwen4Metal:
                             [rows, 1, 1], offsets=[off, 0, 0, 0, 0])
 
     def _hc_read2_emit(self, pre, l, res_key="res"):
-        g, b = self.gpu, self.b2
+        b = self.b2
         W, off = self._wbuf(pre, l)
         x0, x1 = b[res_key]
         n0, n1 = b["xn"]
         self._ctx_encode("q4_hc_norm4_w2", [x0, x1, W, n0, n1],
-                 [c_uint(2048), c_float(self.EPS)], [8, 1, 1], threads=(32, 1, 1),
-                 offsets=[0, 0, off, 0, 0])
-        li0, li1 = b["li"]
-        self._gemv2(pre + 1, l, n0, n1, li0, li1, 260, 8192)
+                         [c_uint(2048), c_float(self.EPS)], [8, 1, 1], threads=(32, 1, 1),
+                         offsets=[0, 0, off, 0, 0])
+        Wd, offd = self._wbuf(pre + 1, l)
         lo0, lo1 = b["lo"]
         inj0, inj1 = b["inj"]
         ls0, ls1 = b["lo_silu"]
-        self._ctx_encode("q4_hc_prep2", [li0, lo0, inj0, ls0, li1, lo1, inj1, ls1],
-                 [c_uint(256)], [260, 1, 1])
+        if self._t(pre + 1, l)[0] == 8:
+            self._ctx_encode("q4_hc_down2",
+                             [Wd, n0, n1, lo0, lo1, inj0, inj1, ls0, ls1],
+                             [c_uint(260), c_uint(8192), c_uint(0)], [65, 1, 1], threads=(32, 1, 1),
+                             offsets=[offd, 0, 0, 0, 0, 0, 0, 0, 0])
+        else:
+            li0, li1 = b["li"]
+            self._gemv2(pre + 1, l, n0, n1, li0, li1, 260, 8192)
+            self._ctx_encode("q4_hc_prep2", [li0, lo0, inj0, ls0, li1, lo1, inj1, ls1],
+                             [c_uint(256)], [260, 1, 1])
         gate0, gate1 = b["gate"]
         self._gemv2(pre + 2, l, ls0, ls1, gate0, gate1, 8192, 256)
         xo0, xo1 = b["x"]
         self._ctx_encode("q4_hc_mix2", [n0, gate0, xo0, n1, gate1, xo1],
-                 [c_uint(2048), c_uint(4)], [2048, 1, 1])
+                         [c_uint(2048), c_uint(4)], [2048, 1, 1])
 
     def _hc_read2(self, pre, l, res_key="res"):
         self._run_cached(("hc_read2", pre, l, res_key), self._hc_read2_emit, pre, l, res_key)
