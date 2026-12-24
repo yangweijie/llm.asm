@@ -1657,7 +1657,29 @@ kernel void q4_gemv_sg4(device const uchar *W [[buffer(0)]], device const float 
     device const uchar *w2 = W + (row_offset + r2) * rb;
     device const uchar *w3 = W + (row_offset + r3) * rb;
     float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
-    for (uint b = 0; b < nb; ++b) {
+    uint b = 0u;
+    for (; b + 1u < nb; b += 2u) {  // 2 blocks per iteration: load both, then FMA
+        uint o0 = b * 34u, o1 = o0 + 34u;
+        uint j0 = b * 32u + lane, j1 = j0 + 32u;
+        float xa = x[j0], xb = x[j1];
+        float p0 = q4_f16(q4_u16(w0 + o0)), q0 = q4_f16(q4_u16(w0 + o1));
+        float p1 = q4_f16(q4_u16(w1 + o0)), q1 = q4_f16(q4_u16(w1 + o1));
+        float p2 = q4_f16(q4_u16(w2 + o0)), q2 = q4_f16(q4_u16(w2 + o1));
+        float p3 = q4_f16(q4_u16(w3 + o0)), q3 = q4_f16(q4_u16(w3 + o1));
+        float v0a = float(int((signed char)w0[o0 + 2u + lane])) * p0;
+        float v1a = float(int((signed char)w1[o0 + 2u + lane])) * p1;
+        float v2a = float(int((signed char)w2[o0 + 2u + lane])) * p2;
+        float v3a = float(int((signed char)w3[o0 + 2u + lane])) * p3;
+        float v0b = float(int((signed char)w0[o1 + 2u + lane])) * q0;
+        float v1b = float(int((signed char)w1[o1 + 2u + lane])) * q1;
+        float v2b = float(int((signed char)w2[o1 + 2u + lane])) * q2;
+        float v3b = float(int((signed char)w3[o1 + 2u + lane])) * q3;
+        a0 = fma(v0a, xa, a0); a1 = fma(v1a, xa, a1);
+        a2 = fma(v2a, xa, a2); a3 = fma(v3a, xa, a3);
+        a0 = fma(v0b, xb, a0); a1 = fma(v1b, xb, a1);
+        a2 = fma(v2b, xb, a2); a3 = fma(v3b, xb, a3);
+    }
+    for (; b < nb; ++b) {
         uint o = b * 34u;
         float xv = x[b * 32u + lane];
         float d0 = q4_f16(q4_u16(w0 + o));
@@ -2827,7 +2849,33 @@ kernel void q4_gemv2_sg4(device const uchar *W [[buffer(0)]],
     device const uchar *w3 = W + (row_offset + r3) * rb;
     float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
     float b0 = 0.0f, b1 = 0.0f, b2 = 0.0f, b3 = 0.0f;
-    for (uint b = 0; b < nb; ++b) {
+    uint b = 0u;
+    for (; b + 1u < nb; b += 2u) {  // 2 blocks per iteration: load both, then FMA
+        uint o0 = b * 34u, o1 = o0 + 34u;
+        uint j0 = b * 32u + lane, j1 = j0 + 32u;
+        float xa0 = x0[j0], xb0 = x0[j1], xa1 = x1[j0], xb1 = x1[j1];
+        float p0 = q4_f16(q4_u16(w0 + o0)), q0 = q4_f16(q4_u16(w0 + o1));
+        float p1 = q4_f16(q4_u16(w1 + o0)), q1 = q4_f16(q4_u16(w1 + o1));
+        float p2 = q4_f16(q4_u16(w2 + o0)), q2 = q4_f16(q4_u16(w2 + o1));
+        float p3 = q4_f16(q4_u16(w3 + o0)), q3 = q4_f16(q4_u16(w3 + o1));
+        float v0a = float(int((signed char)w0[o0 + 2u + lane])) * p0;
+        float v1a = float(int((signed char)w1[o0 + 2u + lane])) * p1;
+        float v2a = float(int((signed char)w2[o0 + 2u + lane])) * p2;
+        float v3a = float(int((signed char)w3[o0 + 2u + lane])) * p3;
+        float v0b = float(int((signed char)w0[o1 + 2u + lane])) * q0;
+        float v1b = float(int((signed char)w1[o1 + 2u + lane])) * q1;
+        float v2b = float(int((signed char)w2[o1 + 2u + lane])) * q2;
+        float v3b = float(int((signed char)w3[o1 + 2u + lane])) * q3;
+        a0 = fma(v0a, xa0, a0); b0 = fma(v0a, xa1, b0);
+        a1 = fma(v1a, xa0, a1); b1 = fma(v1a, xa1, b1);
+        a2 = fma(v2a, xa0, a2); b2 = fma(v2a, xa1, b2);
+        a3 = fma(v3a, xa0, a3); b3 = fma(v3a, xa1, b3);
+        a0 = fma(v0b, xb0, a0); b0 = fma(v0b, xb1, b0);
+        a1 = fma(v1b, xb0, a1); b1 = fma(v1b, xb1, b1);
+        a2 = fma(v2b, xb0, a2); b2 = fma(v2b, xb1, b2);
+        a3 = fma(v3b, xb0, a3); b3 = fma(v3b, xb1, b3);
+    }
+    for (; b < nb; ++b) {
         uint o = b * 34u;
         uint j = b * 32u + lane;
         float xv0 = x0[j];
