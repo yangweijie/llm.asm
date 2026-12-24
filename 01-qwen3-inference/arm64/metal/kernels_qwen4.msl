@@ -1316,6 +1316,33 @@ kernel void q4_expand_cells(device const uint *top [[buffer(0)]], device uint *c
 }
 
 // gemv with row_offset fetched from row_idx[k] * rows_per_idx (MoE experts).
+kernel void q4_argmax(device const float *x [[buffer(0)]], device uint *out [[buffer(1)]],
+                      constant uint &n [[buffer(2)]],
+                      uint t [[thread_position_in_threadgroup]]) {
+    // Single-threadgroup argmax over the full vocab (248320), so the host reads
+    // 4 bytes instead of 1 MB per token. Tie rule matches numpy: lowest index
+    // wins on equal values.
+    threadgroup float tv[1024];
+    threadgroup uint ti[1024];
+    float best = -INFINITY;
+    uint bi = 0xFFFFFFFFu;
+    for (uint i = t; i < n; i += 1024u) {
+        float v = x[i];
+        if (v > best || (v == best && i < bi)) { best = v; bi = i; }
+    }
+    tv[t] = best;
+    ti[t] = bi;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (t == 0u) {
+        float bv = -INFINITY;
+        uint bj = 0xFFFFFFFFu;
+        for (uint k = 0u; k < 1024u; ++k) {
+            if (tv[k] > bv || (tv[k] == bv && ti[k] < bj)) { bv = tv[k]; bj = ti[k]; }
+        }
+        out[0] = bj;
+    }
+}
+
 kernel void q4_gemv_idx(device const uchar *W [[buffer(0)]], device const float *x [[buffer(1)]],
                         device float *out [[buffer(2)]], device const uint *row_idx [[buffer(3)]],
                         constant uint &rows [[buffer(4)]], constant uint &K [[buffer(5)]],

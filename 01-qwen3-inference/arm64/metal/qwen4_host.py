@@ -446,6 +446,7 @@ class Qwen4Metal:
             # MTP (nextn) draft head scratch
             "e": (f32, 2048), "e2": (f32, 2048), "h2": (f32, 8192),
             "mtp_eh": (f32, 4 * 4096), "mtp_R": (f32, 8192), "mtp_logits": (f32, 248320),
+            "am_idx": (u32, 4),
         }
         self._spec = spec
         self.b = {k: mk(n) for k, (mk, n) in spec.items()}
@@ -1138,19 +1139,20 @@ class Qwen4Metal:
             ctx.append(self.ple_eos if cut else tok)
         return ctx
 
-    def forward2(self, tok0, tok1, pos, ctx_prev=(-1, -1), stop_layer=None):
+    def forward2(self, tok0, tok1, pos, ctx_prev=(-1, -1), stop_layer=None, argmax_only=False):
         """Verify pass: run tokens [tok0, tok1] at positions [pos, pos+1] in ONE
         command buffer with shared weight reads.
 
         Returns (logits0, logits1, res0, res1, dispatches). State is left after
         both tokens; call `rollback_to_tok0()` to restore the post-tok0 state.
         """
-        ctx0, ctx1, _ = self.forward2_encode(tok0, tok1, pos, ctx_prev, stop_layer)
+        ctx0, ctx1, _ = self.forward2_encode(tok0, tok1, pos, ctx_prev, stop_layer, argmax_only)
         if stop_layer is not None:
             return self._f2_early
-        return self.forward2_commit(tok0, tok1, ctx0, ctx1)
+        return self.forward2_commit(tok0, tok1, ctx0, ctx1, ctx_prev, argmax_only)
 
-    def forward2_encode(self, tok0, tok1, pos, ctx_prev=(-1, -1), stop_layer=None):
+    def forward2_encode(self, tok0, tok1, pos, ctx_prev=(-1, -1), stop_layer=None,
+                        argmax_only=False):
         """Encode the whole verify pass WITHOUT committing it.
 
         The dispatches only reference buffers, so encoding does not depend on
@@ -1190,9 +1192,13 @@ class Qwen4Metal:
         # output head for both tokens
         self._hc_read2(3, -1)
         self._gemv2(2, -1, b["x"][0], b["x"][1], b["logits"][0], b["logits"][1], 248320, 2048)
+        if argmax_only:
+            for t in (0, 1):
+                self._ctx_encode("q4_argmax", [b["logits"][t], b["am_idx"][t]],
+                                 [c_uint(248320)], [1, 1, 1], threads=(1024, 1, 1))
         return ctx0, ctx1, g.dispatches
 
-    def forward2_commit(self, tok0, tok1, ctx0, ctx1, ctx_prev=(-1, -1)):
+    def forward2_commit(self, tok0, tok1, ctx0, ctx1, ctx_prev=(-1, -1), argmax_only=False):
         """Upload the tok1-dependent values, then submit and read the pass.
 
         Split from forward2_encode so the encode (and tok0's upload) can overlap
@@ -1209,6 +1215,12 @@ class Qwen4Metal:
         self._upload_ple_emb_ctx(ctx1, b["ple_emb"][1])
         n = g.dispatches
         g.commit()
+        if argmax_only:
+            i0 = int(np.frombuffer(g.read(b["am_idx"][0], 4), np.uint32)[0])
+            i1 = int(np.frombuffer(g.read(b["am_idx"][1], 4), np.uint32)[0])
+            r0 = np.frombuffer(g.read(b["res"][0], 8192 * 4), np.float32).copy()
+            r1 = np.frombuffer(g.read(b["res"][1], 8192 * 4), np.float32).copy()
+            return i0, i1, r0, r1, n
         lg0 = np.frombuffer(g.read(b["logits"][0], 248320 * 4), np.float32).copy()
         lg1 = np.frombuffer(g.read(b["logits"][1], 248320 * 4), np.float32).copy()
         r0 = np.frombuffer(g.read(b["res"][0], 8192 * 4), np.float32).copy()
@@ -1291,7 +1303,7 @@ class Qwen4Metal:
         logits = np.frombuffer(self.gpu.read(self.b["mtp_logits"], 248320 * 4), np.float32)
         return (logits, n) if want_logits else (int(logits.argmax()), n)
 
-    def _mtp_draft_encode(self, res_buf, tok, pos):
+    def _mtp_draft_encode(self, res_buf, tok, pos, argmax_only=False):
         """Encode the draft head without committing (see forward2_encode)."""
         g, b = self.gpu, self.b
         g.upload(b["e"], self._embed_tok(tok))
@@ -1320,6 +1332,9 @@ class Qwen4Metal:
         self._hc_write("mtp_R")
         self._hc_read(73, 40, "mtp_R", inject=False)
         self._gemv(2, -1, b["x"], b["mtp_logits"], 248320, 2048)
+        if argmax_only:
+            self._ctx_encode("q4_argmax", [b["mtp_logits"], b["am_idx"]],
+                             [c_uint(248320)], [1, 1, 1], threads=(1024, 1, 1))
         return g.dispatches
 
     def reset(self):
@@ -1371,16 +1386,17 @@ class Qwen4Metal:
             # GPU (its dispatches only reference buffers, so tok1 is a placeholder
             # until forward2_commit re-uploads the tok1-dependent values).
             self.gpu.upload(res_buf, res_prev)
-            self._mtp_draft_encode(res_buf, pending, pos)
+            self._mtp_draft_encode(res_buf, pending, pos, argmax_only=True)
             cb_draft = self.gpu.commit_async()
             stats["drafts"] += 1
             stats["rounds"] += 1
-            ctx0, ctx1, _ = self.forward2_encode(pending, pending, pos, ctx_prev=ctx_prev)
+            ctx0, ctx1, _ = self.forward2_encode(pending, pending, pos, ctx_prev=ctx_prev,
+                                                 argmax_only=True)
             self.gpu.wait(cb_draft)
-            d = int(np.frombuffer(self.gpu.read(self.b["mtp_logits"], 248320 * 4),
-                                  np.float32).argmax())
-            lg0, lg1, r0, r1, _ = self.forward2_commit(pending, d, ctx0, ctx1, ctx_prev)
-            t1 = int(lg0.argmax())
+            d = int(np.frombuffer(self.gpu.read(self.b["am_idx"], 4), np.uint32)[0])
+            lg0, lg1, r0, r1, _ = self.forward2_commit(pending, d, ctx0, ctx1, ctx_prev,
+                                                       argmax_only=True)
+            t1 = int(lg0)
             if t1 == d:
                 stats["accepted"] += 1
                 hist += [pending, d]
@@ -1392,7 +1408,7 @@ class Qwen4Metal:
                 out.append(t1)
                 if len(out) >= n_tokens:
                     break
-                pending = int(lg1.argmax())
+                pending = int(lg1)
             else:
                 self.rollback_to_tok0()
                 hist.append(pending)
