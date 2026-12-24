@@ -557,10 +557,9 @@ class Qwen4Metal:
         g.encode("q4_qsa_deint", [b["qg"], b["q16"], b["g16"]],
                  [c_uint(16), c_uint(256)], [4096, 1, 1])
         W43, off43 = self._wbuf(43, l)
-        g.encode("q4_rmsnorm_shared_w", [b["q16"], W43, b["q16"]],
-                 [c_uint(256), c_float(self.EPS)], [16, 1, 1], offsets=[0, off43, 0], threads=(32, 1, 1))
-        g.encode("q4_rope_partial", [b["q16"], b["cos"], b["sin"]],
-                 [c_uint(16), c_uint(256), c_uint(64)], [16 * 32, 1, 1])
+        g.encode("q4_rmsnorm_rope", [b["q16"], W43, b["cos"], b["sin"]],
+                 [c_uint(256), c_float(self.EPS)], [16, 1, 1], threads=(32, 1, 1),
+                 offsets=[0, off43, 0, 0])
         W41, off41 = self._wbuf(41, l)
         W42, off42 = self._wbuf(42, l)
         g.encode("q4_gemv2wr_s", [W41, W42, b["x"], b["k"], b["v"]],
@@ -568,23 +567,18 @@ class Qwen4Metal:
                   c_uint(self._t(41, l)[0]), c_uint(self._t(42, l)[0])],
                  [2 * 1024, 1, 1], offsets=[off41, off42, 0, 0, 0])
         W44, off44 = self._wbuf(44, l)
-        g.encode("q4_copy", [b["k"], b["kn2"]], [c_uint(512)], [512, 1, 1])
-        g.encode("q4_rmsnorm_shared_w", [b["kn2"], W44, b["kn2"]],
-                 [c_uint(256), c_float(self.EPS)], [2, 1, 1], offsets=[0, off44, 0], threads=(32, 1, 1))
-        g.encode("q4_rope_partial", [b["kn2"], b["cos"], b["sin"]],
-                 [c_uint(2), c_uint(256), c_uint(64)], [2 * 32, 1, 1])
-        coff = ql * CTX * 2048 + pos * 2048
-        g.encode("q4_copy", [b["kn2"], b["kcache"]], [c_uint(512)], [512, 1, 1],
-                 offsets=[0, coff, 0])
-        g.encode("q4_copy", [b["v"], b["vcache"]], [c_uint(512)], [512, 1, 1],
-                 offsets=[0, coff, 0])
+        g.encode("q4_rmsnorm_rope", [b["k"], W44, b["cos"], b["sin"]],
+                 [c_uint(256), c_float(self.EPS)], [2, 1, 1], threads=(32, 1, 1),
+                 offsets=[0, off44, 0, 0])
+        g.encode("q4_cache_kv", [b["k"], b["v"], b["kcache"], b["vcache"]],
+                 [c_uint(512), c_uint(pos * 512)], [512, 1, 1],
+                 offsets=[0, 0, ql * CTX * 2048, ql * CTX * 2048])
         self._gemv(50, l, b["x"], b["iq"], 512, 2048)
         self._gemv(51, l, b["x"], b["R"], 128, 2048)
         W52, off52 = self._wbuf(52, l)
-        g.encode("q4_rmsnorm_shared_w", [b["iq"], W52, b["iq"]],
-                 [c_uint(128), c_float(self.EPS)], [4, 1, 1], offsets=[0, off52, 0], threads=(32, 1, 1))
-        g.encode("q4_rope_partial", [b["iq"], b["cos"], b["sin"]],
-                 [c_uint(4), c_uint(128), c_uint(64)], [4 * 32, 1, 1])
+        g.encode("q4_rmsnorm_rope", [b["iq"], W52, b["cos"], b["sin"]],
+                 [c_uint(128), c_float(self.EPS)], [4, 1, 1], threads=(32, 1, 1),
+                 offsets=[0, off52, 0, 0])
         roff = ql * CTX * 512 + pos * 512      # bytes: [layer][pos][128 floats]
         g.encode("q4_copy", [b["R"], b["ikr_hist"]], [c_uint(128)], [128, 1, 1],
                  offsets=[0, roff, 0])
@@ -594,10 +588,9 @@ class Qwen4Metal:
             self._rope_cs(pos - 3, b["cos2"], b["sin2"])
             g.encode("q4_pool_pk", [b["ikr_hist"], W53, b["cos2"], b["sin2"], b["pk"]],
                      [c_uint(ql), c_uint(pos)], [128, 1, 1], offsets=[0, off53, 0, 0, 0])
-            g.encode("q4_rmsnorm_shared_w", [b["pk"], W53, b["pk"]],
-                     [c_uint(128), c_float(self.EPS)], [1, 1, 1], threads=(32, 1, 1))
-            g.encode("q4_rope_partial", [b["pk"], b["cos2"], b["sin2"]],
-                     [c_uint(1), c_uint(128), c_uint(64)], [32, 1, 1])
+            g.encode("q4_rmsnorm_rope", [b["pk"], W53, b["cos2"], b["sin2"]],
+                     [c_uint(128), c_float(self.EPS)], [1, 1, 1], threads=(32, 1, 1),
+                     offsets=[0, off53, 0, 0])
             g.encode("q4_copy", [b["pk"], b["ip"]], [c_uint(128)], [128, 1, 1],
                      offsets=[0, ql * CTX * 512 + (nv - 1) * 2048, 0])
         if nv <= NTOP:
@@ -818,11 +811,10 @@ class Qwen4Metal:
                                    b["qg"][1], b["q16"][1], b["g16"][1]],
                  [c_uint(16), c_uint(256)], [4096, 1, 1])
         W43, off43 = self._wbuf(43, l)
-        g.encode("q4_rmsnorm_shared_w2", [b["q16"][0], b["q16"][1], W43, b["q16"][0], b["q16"][1]],
-                 [c_uint(256), c_float(self.EPS)], [16, 1, 1], offsets=[0, 0, off43, 0, 0], threads=(32, 1, 1))
-        g.encode("q4_rope_partial2", [b["q16"][0], b["cos"][0], b["sin"][0],
-                                      b["q16"][1], b["cos"][1], b["sin"][1]],
-                 [c_uint(16), c_uint(256), c_uint(64)], [16 * 32, 1, 1])
+        g.encode("q4_rmsnorm_rope2", [b["q16"][0], b["q16"][1], W43,
+                                      b["cos"][0], b["sin"][0], b["cos"][1], b["sin"][1]],
+                 [c_uint(256), c_float(self.EPS)], [16, 1, 1], threads=(32, 1, 1),
+                 offsets=[0, 0, off43, 0, 0, 0, 0])
         W41, off41 = self._wbuf(41, l)
         W42, off42 = self._wbuf(42, l)
         g.encode("q4_gemv2wr_2s", [W41, W42, x0, x1,
@@ -831,27 +823,21 @@ class Qwen4Metal:
                   c_uint(self._t(41, l)[0]), c_uint(self._t(42, l)[0])],
                  [2 * 1024, 1, 1], offsets=[off41, off42, 0, 0, 0, 0, 0, 0])
         W44, off44 = self._wbuf(44, l)
-        g.encode("q4_copy2", [b["k"][0], b["kn2"][0], b["k"][1], b["kn2"][1]],
-                 [c_uint(512)], [512, 1, 1])
-        g.encode("q4_rmsnorm_shared_w2", [b["kn2"][0], b["kn2"][1], W44, b["kn2"][0], b["kn2"][1]],
-                 [c_uint(256), c_float(self.EPS)], [2, 1, 1], offsets=[0, 0, off44, 0, 0], threads=(32, 1, 1))
-        g.encode("q4_rope_partial2", [b["kn2"][0], b["cos"][0], b["sin"][0],
-                                      b["kn2"][1], b["cos"][1], b["sin"][1]],
-                 [c_uint(2), c_uint(256), c_uint(64)], [2 * 32, 1, 1])
-        coff0 = ql * CTX * 2048 + pos * 2048
-        coff1 = ql * CTX * 2048 + (pos + 1) * 2048
-        g.encode("q4_copy2", [b["kn2"][0], self.b["kcache"], b["kn2"][1], self.b["kcache"]],
-                 [c_uint(512)], [512, 1, 1], offsets=[0, coff0, 0, coff1])
-        g.encode("q4_copy2", [b["v"][0], self.b["vcache"], b["v"][1], self.b["vcache"]],
-                 [c_uint(512)], [512, 1, 1], offsets=[0, coff0, 0, coff1])
+        g.encode("q4_rmsnorm_rope2", [b["k"][0], b["k"][1], W44,
+                                      b["cos"][0], b["sin"][0], b["cos"][1], b["sin"][1]],
+                 [c_uint(256), c_float(self.EPS)], [2, 1, 1], threads=(32, 1, 1),
+                 offsets=[0, 0, off44, 0, 0, 0, 0])
+        g.encode("q4_cache_kv2", [b["k"][0], b["v"][0], b["k"][1], b["v"][1],
+                                  self.b["kcache"], self.b["vcache"]],
+                 [c_uint(512), c_uint(pos * 512), c_uint((pos + 1) * 512)], [512, 1, 1],
+                 offsets=[0, 0, 0, 0, ql * CTX * 2048, ql * CTX * 2048])
         self._gemv2(50, l, x0, x1, b["iq"][0], b["iq"][1], 512, 2048)
         self._gemv2(51, l, x0, x1, b["R"][0], b["R"][1], 128, 2048)
         W52, off52 = self._wbuf(52, l)
-        g.encode("q4_rmsnorm_shared_w2", [b["iq"][0], b["iq"][1], W52, b["iq"][0], b["iq"][1]],
-                 [c_uint(128), c_float(self.EPS)], [4, 1, 1], offsets=[0, 0, off52, 0, 0], threads=(32, 1, 1))
-        g.encode("q4_rope_partial2", [b["iq"][0], b["cos"][0], b["sin"][0],
-                                      b["iq"][1], b["cos"][1], b["sin"][1]],
-                 [c_uint(4), c_uint(128), c_uint(64)], [4 * 32, 1, 1])
+        g.encode("q4_rmsnorm_rope2", [b["iq"][0], b["iq"][1], W52,
+                                      b["cos"][0], b["sin"][0], b["cos"][1], b["sin"][1]],
+                 [c_uint(128), c_float(self.EPS)], [4, 1, 1], threads=(32, 1, 1),
+                 offsets=[0, 0, off52, 0, 0, 0, 0])
         roff0 = ql * CTX * 512 + pos * 512
         roff1 = ql * CTX * 512 + (pos + 1) * 512
         g.encode("q4_copy2", [b["R"][0], self.b["ikr_hist"], b["R"][1], self.b["ikr_hist"]],
@@ -863,10 +849,9 @@ class Qwen4Metal:
                 self._rope_cs(p - 3, b["cos2"][t], b["sin2"][t])
                 g.encode("q4_pool_pk", [self.b["ikr_hist"], W53, b["cos2"][t], b["sin2"][t], b["pk"][t]],
                          [c_uint(ql), c_uint(p)], [128, 1, 1], offsets=[0, off53, 0, 0, 0])
-                g.encode("q4_rmsnorm_shared_w", [b["pk"][t], W53, b["pk"][t]],
-                         [c_uint(128), c_float(self.EPS)], [1, 1, 1], threads=(32, 1, 1))
-                g.encode("q4_rope_partial", [b["pk"][t], b["cos2"][t], b["sin2"][t]],
-                         [c_uint(1), c_uint(128), c_uint(64)], [32, 1, 1])
+                g.encode("q4_rmsnorm_rope", [b["pk"][t], W53, b["cos2"][t], b["sin2"][t]],
+                         [c_uint(128), c_float(self.EPS)], [1, 1, 1], threads=(32, 1, 1),
+                         offsets=[0, off53, 0, 0])
                 g.encode("q4_copy", [b["pk"][t], self.b["ip"]], [c_uint(128)], [128, 1, 1],
                          offsets=[0, ql * CTX * 512 + (nv - 1) * 2048, 0])
         for t, p in ((0, pos), (1, pos + 1)):

@@ -761,6 +761,88 @@ kernel void q4_shexp_finish1(device float *o [[buffer(0)]], device const float *
     }
 }
 
+// Fused RMSNorm (shared weight w, row length n) + partial RoPE (rdim=64,
+// half=32) in-place on each of nh rows (n = 128 or 256). Bit-identical to
+// q4_rmsnorm_shared_w(2) + q4_rope_partial(2): lane j holds row[j] and
+// row[32+j] as v[0], v[1].
+kernel void q4_rmsnorm_rope(device float *q [[buffer(0)]], device const float *w [[buffer(1)]],
+                            device const float *cs [[buffer(2)]], device const float *sn [[buffer(3)]],
+                            constant uint &n [[buffer(4)]], constant float &eps [[buffer(5)]],
+                            uint r [[threadgroup_position_in_grid]],
+                            uint lane [[thread_index_in_threadgroup]]) {
+    device float *row = q + r * n;
+    float s = 0.0f;
+    for (uint i = lane; i < n; i += 32u) s = fma(row[i], row[i], s);
+    float inv = 1.0f / sqrt(simd_sum(s) / float(n) + eps);
+    float v[8];
+    for (uint k = 0; k < 8u; ++k) {
+        uint i = lane + 32u * k;
+        v[k] = (i < n) ? (row[i] * inv) * w[i] : 0.0f;
+    }
+    float a = v[0], b = v[1];
+    float c = cs[lane], snv = sn[lane];
+    v[0] = a * c - b * snv;
+    v[1] = a * snv + b * c;
+    for (uint k = 0; k < 8u; ++k) {
+        uint i = lane + 32u * k;
+        if (i < n) row[i] = v[k];
+    }
+}
+
+kernel void q4_rmsnorm_rope2(device float *q0 [[buffer(0)]], device float *q1 [[buffer(1)]],
+                             device const float *w [[buffer(2)]],
+                             device const float *cs0 [[buffer(3)]], device const float *sn0 [[buffer(4)]],
+                             device const float *cs1 [[buffer(5)]], device const float *sn1 [[buffer(6)]],
+                             constant uint &n [[buffer(7)]], constant float &eps [[buffer(8)]],
+                             uint r [[threadgroup_position_in_grid]],
+                             uint lane [[thread_index_in_threadgroup]]) {
+    for (uint t = 0; t < 2u; ++t) {
+        device float *row = ((t == 0u) ? q0 : q1) + r * n;
+        device const float *cs = (t == 0u) ? cs0 : cs1;
+        device const float *sn = (t == 0u) ? sn0 : sn1;
+        float s = 0.0f;
+        for (uint i = lane; i < n; i += 32u) s = fma(row[i], row[i], s);
+        float inv = 1.0f / sqrt(simd_sum(s) / float(n) + eps);
+        float v[8];
+        for (uint k = 0; k < 8u; ++k) {
+            uint i = lane + 32u * k;
+            v[k] = (i < n) ? (row[i] * inv) * w[i] : 0.0f;
+        }
+        float a = v[0], b = v[1];
+        float c = cs[lane], snv = sn[lane];
+        v[0] = a * c - b * snv;
+        v[1] = a * snv + b * c;
+        for (uint k = 0; k < 8u; ++k) {
+            uint i = lane + 32u * k;
+            if (i < n) row[i] = v[k];
+        }
+    }
+}
+
+// Copy k/v vectors into the paged k/v caches for one or two tokens
+// (replaces 2 or 4 q4_copy(2) dispatches). kc/vc are bound at the layer base.
+kernel void q4_cache_kv(device const float *k [[buffer(0)]], device const float *v [[buffer(1)]],
+                        device float *kc [[buffer(2)]], device float *vc [[buffer(3)]],
+                        constant uint &n [[buffer(4)]], constant uint &o0 [[buffer(5)]],
+                        uint i [[thread_position_in_grid]]) {
+    if (i >= n) return;
+    kc[o0 + i] = k[i];
+    vc[o0 + i] = v[i];
+}
+
+kernel void q4_cache_kv2(device const float *k0 [[buffer(0)]], device const float *v0 [[buffer(1)]],
+                         device const float *k1 [[buffer(2)]], device const float *v1 [[buffer(3)]],
+                         device float *kc [[buffer(4)]], device float *vc [[buffer(5)]],
+                         constant uint &n [[buffer(6)]], constant uint &o0 [[buffer(7)]],
+                         constant uint &o1 [[buffer(8)]],
+                         uint i [[thread_position_in_grid]]) {
+    if (i >= n) return;
+    kc[o0 + i] = k0[i];
+    vc[o0 + i] = v0[i];
+    kc[o1 + i] = k1[i];
+    vc[o1 + i] = v1[i];
+}
+
 // moe_route: stable softmax + top-8 (one thread, strict >, lowest index wins).
 kernel void q4_moe_route(device const float *logits [[buffer(0)]], device uint *sel [[buffer(1)]],
                          device float *w [[buffer(2)]], constant uint &E [[buffer(3)]],

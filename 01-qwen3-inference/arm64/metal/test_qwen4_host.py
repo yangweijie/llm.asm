@@ -35,7 +35,7 @@ def main():
         tok = int(logits.argmax())
         ids.append(tok)
     assert ids == REF_IDS, f"greedy ids {ids} != ref {REF_IDS}"
-    assert dispatches and dispatches > 1300, f"unexpected dispatch count: {dispatches}"
+    assert dispatches and dispatches > 1150, f"unexpected dispatch count: {dispatches}"
     print(f"PASS q4_forward Metal single-command-buffer: dispatches={dispatches} "
           f"ids={' '.join(map(str, ids))}")
 
