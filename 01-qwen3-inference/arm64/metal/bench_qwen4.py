@@ -1,19 +1,49 @@
 #!/usr/bin/env python3
-"""Streaming-mmap Metal benchmark and multi-token greedy parity for qwen4exp."""
+"""Qwen4 Metal benchmark: legacy streaming bench + M11 verification modes.
+
+Legacy (unchanged): `bench_qwen4.py [N]` walks N greedy steps with `forward()`,
+printing per-position latency, dispatches and the token ids.
+
+M11 verification modes (each prints one JSON line per measurement, then a summary):
+
+  noise -n 5      run the FROZEN .auto/measure.sh N times -> median/p50/p95/min/max + spread
+  long -n 128     one MTP decode with per-round timings -> per-token p50/p95, draft vs verify split
+  soak -m 30      repeat the decode for M minutes -> ms/token drift + thermal scheduler state
+  oracle          CPU reference parity (numpy, different arithmetic) + MTP-vs-greedy exactness
+  roofline        predicted bytes per verify pass from the model index vs measured time -> GB/s
+  ab -p PATH -a A -b B
+                  interleaved A/B of two copies of one file -> paired median delta and win count
+
+Why: the frozen benchmark reports best-of-3 ms/token, which cannot separate a 1% kernel win
+from machine noise (same-session spread 1.8-3%, cross-session 13%). These modes make the
+uncertainty explicit and add the oracle/thermal evidence that "usable" requires.
+
+`measure.sh` and `checks.sh` are never modified. `powermetrics` needs root, so GPU power is
+only available when the bench itself runs under sudo; thermal state otherwise comes from
+`pmset -g therm` (empty output == no scheduler limit recorded).
+"""
+import argparse
+import json
+import os
 import pathlib
 import statistics
+import subprocess
 import sys
 import time
 
-import numpy as np
-
 HERE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
-from qwen4_host import Qwen4Metal  # noqa: E402
+
+ROOT = HERE.parents[2]
+MEASURE = ROOT / ".auto" / "measure.sh"
+SPEC_TEST = HERE / "test_qwen4_spec.py"
+CPU_TEST = ROOT / "01-qwen3-inference/arm64/test_q4exp_model.py"
 
 
-def main():
-    n = int(sys.argv[1]) if len(sys.argv) > 1 else 4
+def legacy(n):
+    import numpy as np
+    from qwen4_host import Qwen4Metal
+
     host = Qwen4Metal()
     print(f"zero-copy mmap chunks={len(host.Wbufs)} staged tensors={len(host.extra_bufs)}", flush=True)
     tok = 9707
@@ -33,5 +63,239 @@ def main():
           f"({1.0 / statistics.median(times):.2f} tok/s) min={min(times) * 1000:.1f} ms", flush=True)
 
 
+def machine_state():
+    st = {"load1": round(os.getloadavg()[0], 2)}
+    try:
+        out = subprocess.run(["pmset", "-g", "therm"], capture_output=True, text=True, timeout=5).stdout
+        st["therm"] = [ln.strip() for ln in out.splitlines() if "Note:" not in ln][:4] or ["ok"]
+    except Exception:
+        st["therm"] = ["unavailable"]
+    return st
+
+
+def emit(rec):
+    print(json.dumps(rec), flush=True)
+
+
+def stats(vals):
+    v = sorted(vals)
+    if not v:
+        return {}
+    pick = lambda q: v[min(len(v) - 1, max(0, int(round(q * (len(v) - 1)))))]
+    return {"n": len(v), "min": v[0], "p50": pick(0.5), "p95": pick(0.95), "max": v[-1],
+            "median": statistics.median(v), "mean": statistics.fmean(v)}
+
+
+def run_measure():
+    """One run of the frozen benchmark; returns (ms_per_token, accept)."""
+    p = subprocess.run(["bash", str(MEASURE)], capture_output=True, text=True, cwd=ROOT)
+    ms = acc = None
+    for ln in p.stdout.splitlines():
+        if ln.startswith("METRIC ms_per_token="):
+            ms = float(ln.split("=", 1)[1])
+        elif ln.startswith("METRIC accept="):
+            acc = float(ln.split("=", 1)[1])
+    if ms is None:
+        raise RuntimeError(f"measure.sh produced no metric:\n{p.stdout}\n{p.stderr}")
+    return ms, acc
+
+
+def cmd_noise(args):
+    vals, accs = [], []
+    for i in range(args.n):
+        ms, acc = run_measure()
+        vals.append(ms)
+        accs.append(acc)
+        emit({"mode": "noise", "run": i + 1, "ms_per_token": ms, "accept": acc, **machine_state()})
+    s = stats(vals)
+    s.update(mode="noise_summary", accept=statistics.median(accs),
+             spread_pct=(s["max"] - s["min"]) / s["median"] * 100.0)
+    emit(s)
+
+
+def cmd_long(args):
+    from qwen4_host import Qwen4Metal
+
+    h = Qwen4Metal()
+    h.forward(9707, 0)
+    h.reset()
+    passes, drafts = [], []
+    orig_f2, orig_draft = h.forward2, h._mtp_draft
+
+    def timed_f2(*a, **k):
+        t0 = time.perf_counter()
+        r = orig_f2(*a, **k)
+        passes.append((time.perf_counter() - t0) * 1000.0)
+        return r
+
+    def timed_draft(*a, **k):
+        t0 = time.perf_counter()
+        r = orig_draft(*a, **k)
+        drafts.append((time.perf_counter() - t0) * 1000.0)
+        return r
+
+    h.forward2, h._mtp_draft = timed_f2, timed_draft
+    prompt = [9707]
+    if args.text:
+        from qwen4_text import Tokenizer
+        prompt = Tokenizer.from_gguf(h.fm.name).encode(args.text)
+    t0 = time.perf_counter()
+    ids, st = h.generate_mtp(prompt, args.n)
+    wall = (time.perf_counter() - t0) * 1000.0
+    rounds = [drafts[i] + (passes[i] if i < len(passes) else 0.0) for i in range(len(drafts))]
+    tpr = 1.0 + st["accepted"] / max(st["rounds"], 1)
+    decode_ms = sum(rounds)          # excludes prompt prefill and reset
+    emit({"mode": "long", "tokens": len(ids), "wall_ms": round(wall, 1),
+          "decode_ms": round(decode_ms, 1),
+          "ms_per_token": round(decode_ms / max(len(ids), 1), 2), "rounds": st["rounds"],
+          "accept": round(st["accepted"] / max(st["rounds"], 1), 3),
+          "tokens_per_round": round(tpr, 3),
+          "verify_pass_ms": stats(passes), "draft_ms": stats(drafts), "round_ms": stats(rounds),
+          **machine_state()})
+    emit({"mode": "long_per_token", **stats([r / tpr for r in rounds])})
+
+
+def cmd_soak(args):
+    from qwen4_host import Qwen4Metal
+
+    h = Qwen4Metal()
+    h.forward(9707, 0)
+    start = time.perf_counter()
+    end = start + args.m * 60.0
+    series = []
+    it = 0
+    while time.perf_counter() < end:
+        h.reset()
+        t0 = time.perf_counter()
+        ids, st = h.generate_mtp([9707], args.n)
+        ms = (time.perf_counter() - t0) * 1000.0 / len(ids)
+        it += 1
+        series.append(ms)
+        emit({"mode": "soak", "iter": it, "ms_per_token": round(ms, 2),
+              "accept": round(st["accepted"] / max(st["rounds"], 1), 3),
+              "elapsed_s": round(time.perf_counter() - start, 1), **machine_state()})
+    q = max(1, len(series) // 4)
+    first, last = statistics.median(series[:q]), statistics.median(series[-q:])
+    emit({"mode": "soak_summary", **stats(series), "first_quarter_p50": first,
+          "last_quarter_p50": last, "drift_pct": (last - first) / first * 100.0})
+
+
+def cmd_oracle(args):
+    """Independent checks: CPU reference parity (numpy, different arithmetic) + MTP exactness."""
+    for label, cmd, cwd in (
+        ("cpu_reference_parity", [sys.executable, str(CPU_TEST)], ROOT / "01-qwen3-inference/arm64"),
+        ("mtp_vs_greedy_exact", [sys.executable, str(SPEC_TEST), str(args.n)], HERE),
+    ):
+        t0 = time.perf_counter()
+        p = subprocess.run(cmd, capture_output=True, text=True, cwd=cwd)
+        lines = [ln for ln in p.stdout.splitlines() if ln.startswith(("PASS", "FAIL"))]
+        emit({"mode": "oracle", "check": label, "ok": p.returncode == 0,
+              "seconds": round(time.perf_counter() - t0, 1), "lines": lines[-6:]})
+        if p.returncode != 0:
+            emit({"mode": "oracle_fail", "check": label, "stderr": p.stderr[-1200:]})
+            return 1
+    return 0
+
+
+def _row_bytes(dtype, K):
+    return {0: K * 4, 1: K * 2, 30: K * 2, 8: (K // 32) * 34, 12: (K // 256) * 144,
+            13: (K // 256) * 176, 14: (K // 256) * 210, 16: (K // 256) * 66,
+            17: (K // 256) * 74, 19: (K // 256) * 50, 20: (K // 32) * 18,
+            23: (K // 256) * 136, 29: (K // 256) * 56}.get(dtype, 0)
+
+
+def _tensor_bytes(host, role, layer, experts=None):
+    """Bytes a decode pass reads from one tensor (only `experts` slices of a 4-D expert tensor)."""
+    t = host._t(role, layer)
+    if t is None:
+        return 0
+    dtype, shape = t[0], t[1]
+    K, rows = shape[0], shape[1]
+    if rows <= 1:
+        return K * (4 if dtype == 0 else 2)
+    n = rows
+    if len(shape) > 2 and shape[2] > 1 and experts:
+        n = min(shape[2], experts) * rows
+    return _row_bytes(dtype, K) * n
+
+
+def cmd_roofline(args):
+    from qwen4_host import Qwen4Metal
+
+    h = Qwen4Metal()
+    gdn_roles = (35, 31, 32, 30, 33, 34, 36)
+    qsa_roles = (40, 41, 42, 43, 44, 50, 51, 52, 53, 45)
+    moe_roles = (10, 12, 13, 14, 15, 16, 17)   # 12/13/14 are 4-D: only top-k slices are read
+    hc_roles = (21, 24, 22, 25, 20, 23)        # two hyper-connection reads per layer
+    per_layer = {"gdn": 0, "qsa": 0, "hc": 0, "moe": 0}
+    for l in range(40):
+        is_gdn = (h.rec_mask >> l) & 1
+        for r in (gdn_roles if is_gdn else qsa_roles):
+            per_layer["gdn" if is_gdn else "qsa"] += _tensor_bytes(h, r, l)
+        for r in hc_roles:
+            per_layer["hc"] += _tensor_bytes(h, r, l)
+        for r in moe_roles:
+            per_layer["moe"] += _tensor_bytes(h, r, l, experts=args.experts)
+    lm = _tensor_bytes(h, 2, -1)
+    state = 30 * 2 * 4 * 1024 * 1024           # SSM state read+write for 2 tokens
+    total = sum(per_layer.values()) + lm + state
+    ms, _ = run_measure()
+    # a round = one verify pass + one draft head; the draft measured ~6.3 ms
+    pass_ms = max(ms * (1.0 + args.accept) - args.draft_ms, 1.0)
+    emit({"mode": "roofline", "bytes_mb": {k: round(v / 1e6, 1) for k, v in per_layer.items()},
+          "lm_head_mb": round(lm / 1e6, 1), "state_mb": round(state / 1e6, 1),
+          "total_gb": round(total / 1e9, 3), "assumed_experts": args.experts,
+          "ms_per_token": ms, "est_pass_ms": round(pass_ms, 2),
+          "effective_gbs": round(total / 1e9 / (pass_ms / 1000.0), 1),
+          "streaming_ceiling_gbs": args.ceiling,
+          "pct_of_ceiling": round(total / 1e9 / (pass_ms / 1000.0) / args.ceiling * 100.0, 1),
+          "note": "upper bound on bytes the pass must read; routing varies per token"})
+
+
+def cmd_ab(args):
+    path = pathlib.Path(args.path)
+    a_txt, b_txt = pathlib.Path(args.a).read_text(), pathlib.Path(args.b).read_text()
+    pairs = []
+    try:
+        for i in range(args.n):
+            path.write_text(a_txt)
+            a, _ = run_measure()
+            path.write_text(b_txt)
+            b, _ = run_measure()
+            pairs.append((a, b))
+            emit({"mode": "ab", "cycle": i + 1, "a": a, "b": b, "delta": round(b - a, 3)})
+    finally:
+        path.write_text(b_txt)
+    d = [p[1] - p[0] for p in pairs]
+    sa, sb = stats([p[0] for p in pairs]), stats([p[1] for p in pairs])
+    emit({"mode": "ab_summary", "a": sa, "b": sb, "delta_median": round(statistics.median(d), 3),
+          "delta_pct": round(statistics.median(d) / sa["median"] * 100.0, 2),
+          "paired_wins": f"{sum(1 for x in d if x < 0)}/{len(d)}"})
+
+
+def main():
+    argv = sys.argv[1:]
+    if not argv or argv[0].isdigit():
+        return legacy(int(argv[0]) if argv else 4)
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    p = sub.add_parser("noise"); p.add_argument("-n", type=int, default=5); p.set_defaults(fn=cmd_noise)
+    p = sub.add_parser("long"); p.add_argument("-n", type=int, default=128)
+    p.add_argument("--text", default="", help="prompt text (default: the single benchmark token)")
+    p.set_defaults(fn=cmd_long)
+    p = sub.add_parser("soak"); p.add_argument("-m", type=float, default=30)
+    p.add_argument("-n", type=int, default=64); p.set_defaults(fn=cmd_soak)
+    p = sub.add_parser("oracle"); p.add_argument("-n", type=int, default=32); p.set_defaults(fn=cmd_oracle)
+    p = sub.add_parser("roofline"); p.add_argument("--experts", type=int, default=8)
+    p.add_argument("--accept", type=float, default=0.8); p.add_argument("--draft-ms", type=float, default=6.3)
+    p.add_argument("--ceiling", type=float, default=60.9); p.set_defaults(fn=cmd_roofline)
+    p = sub.add_parser("ab")
+    p.add_argument("-p", "--path", required=True); p.add_argument("-a", required=True)
+    p.add_argument("-b", required=True); p.add_argument("-n", type=int, default=4)
+    p.set_defaults(fn=cmd_ab)
+    args = ap.parse_args(argv)
+    return args.fn(args) or 0
+
+
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

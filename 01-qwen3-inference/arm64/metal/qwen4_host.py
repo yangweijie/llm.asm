@@ -329,10 +329,20 @@ class M4Metal:
         self.dispatches += 1
 
     def commit(self):
+        cb = self.commit_async()
+        self.wait(cb)
+
+    def commit_async(self):
+        """Submit without waiting, so the CPU can keep encoding the next pass
+        while this one runs. Pair with wait(cb)."""
         _send(self._enc, "endEncoding", None, [])
-        _send(self._cmd, "commit", None, [])
-        _send(self._cmd, "waitUntilCompleted", None, [])
+        cb = self._cmd
+        _send(cb, "commit", None, [])
         self._cmd = self._enc = None
+        return cb
+
+    def wait(self, cb):
+        _send(cb, "waitUntilCompleted", None, [])
 
 
 def load_source():
@@ -877,7 +887,7 @@ class Qwen4Metal:
     def _hc_write2(self, res_key="res", src_key="o"):
         self._run_cached(("hc_write2", res_key, src_key), self._hc_write2_emit, res_key, src_key)
 
-    def _ple2(self, l, ctx0, ctx1):
+    def _ple2(self, l, ctx0, ctx1, defer_ple=False):
         g, b = self.gpu, self.b2
         W60, o60 = self._wbuf(60, l)
         W61, o61 = self._wbuf(61, l)
@@ -885,8 +895,9 @@ class Qwen4Metal:
         W63, o63 = self._wbuf(63, l)
         W64, o64 = self._wbuf(64, l)
         W65, o65 = self._wbuf(65, l)
-        self._upload_ple_emb_ctx(ctx0, b["ple_emb"][0])
-        self._upload_ple_emb_ctx(ctx1, b["ple_emb"][1])
+        if not defer_ple:  # forward2_encode defers these until tok1 is known
+            self._upload_ple_emb_ctx(ctx0, b["ple_emb"][0])
+            self._upload_ple_emb_ctx(ctx1, b["ple_emb"][1])
         self._gemv2(60, l, b["ple_emb"][0], b["ple_emb"][1], b["ple_key"][0], b["ple_key"][1], 8192, 2048)
         self._gemv2(61, l, b["ple_emb"][0], b["ple_emb"][1], b["ple_val"][0], b["ple_val"][1], 2048, 2048)
         for t in (0, 1):
@@ -1134,18 +1145,30 @@ class Qwen4Metal:
         Returns (logits0, logits1, res0, res1, dispatches). State is left after
         both tokens; call `rollback_to_tok0()` to restore the post-tok0 state.
         """
+        ctx0, ctx1, _ = self.forward2_encode(tok0, tok1, pos, ctx_prev, stop_layer)
+        if stop_layer is not None:
+            return self._f2_early
+        return self.forward2_commit(tok0, tok1, ctx0, ctx1)
+
+    def forward2_encode(self, tok0, tok1, pos, ctx_prev=(-1, -1), stop_layer=None):
+        """Encode the whole verify pass WITHOUT committing it.
+
+        The dispatches only reference buffers, so encoding does not depend on
+        tok1's value: the caller may pass a placeholder for tok1, encode while
+        some other command buffer runs on the GPU, then call forward2_commit
+        with the real tok1 (which re-uploads the tok1-dependent values).
+        """
         if not 0 <= pos < CTX - 1:
             raise ValueError(f"pos {pos} out of range [0, {CTX - 1})")
         g, b = self.gpu, self.b2
-        for t, tok in ((0, tok0), (1, tok1)):
-            g.upload(b["res"][t], np.tile(self._embed_tok(tok), 4))
+        g.upload(b["res"][0], np.tile(self._embed_tok(tok0), 4))
         ctx0 = self._ple_ctx([tok0, ctx_prev[0], ctx_prev[1]])
         ctx1 = self._ple_ctx([tok1, tok0, ctx_prev[0]])
         g.begin()
         gdn_idx = 0
         for l in range(40):
             if l == self.ple_layer:
-                self._ple2(l, ctx0, ctx1)
+                self._ple2(l, ctx0, ctx1, defer_ple=True)
             self._hc_read2(20, l)
             if (self.rec_mask >> l) & 1:
                 self._gdn2(l, gdn_idx)
@@ -1162,10 +1185,28 @@ class Qwen4Metal:
                 g.commit()
                 r0 = np.frombuffer(g.read(b["res"][0], 8192 * 4), np.float32).copy()
                 r1 = np.frombuffer(g.read(b["res"][1], 8192 * 4), np.float32).copy()
-                return None, None, r0, r1, n
+                self._f2_early = (None, None, r0, r1, n)
+                return ctx0, ctx1, n
         # output head for both tokens
         self._hc_read2(3, -1)
         self._gemv2(2, -1, b["x"][0], b["x"][1], b["logits"][0], b["logits"][1], 248320, 2048)
+        return ctx0, ctx1, g.dispatches
+
+    def forward2_commit(self, tok0, tok1, ctx0, ctx1, ctx_prev=(-1, -1)):
+        """Upload the tok1-dependent values, then submit and read the pass.
+
+        Split from forward2_encode so the encode (and tok0's upload) can overlap
+        another command buffer -- in decode that is the MTP draft, ~6.4 ms of GPU
+        time against ~1 ms of encoding.
+        """
+        g, b = self.gpu, self.b2
+        # ctx1 was built from the placeholder tok1 during the encode; rebuild both
+        # contexts now that the real tok1 (the accepted draft) is known.
+        ctx0 = self._ple_ctx([tok0, ctx_prev[0], ctx_prev[1]])
+        ctx1 = self._ple_ctx([tok1, tok0, ctx_prev[0]])
+        g.upload(b["res"][1], np.tile(self._embed_tok(tok1), 4))
+        self._upload_ple_emb_ctx(ctx0, b["ple_emb"][0])
+        self._upload_ple_emb_ctx(ctx1, b["ple_emb"][1])
         n = g.dispatches
         g.commit()
         lg0 = np.frombuffer(g.read(b["logits"][0], 248320 * 4), np.float32).copy()
@@ -1245,6 +1286,13 @@ class Qwen4Metal:
         floats) for the token at pos-1; `tok` is the token at `pos`. Returns
         (draft_id, dispatches), or (logits, dispatches) when want_logits=True.
         """
+        n = self._mtp_draft_encode(res_buf, tok, pos)
+        self.gpu.commit()
+        logits = np.frombuffer(self.gpu.read(self.b["mtp_logits"], 248320 * 4), np.float32)
+        return (logits, n) if want_logits else (int(logits.argmax()), n)
+
+    def _mtp_draft_encode(self, res_buf, tok, pos):
+        """Encode the draft head without committing (see forward2_encode)."""
         g, b = self.gpu, self.b
         g.upload(b["e"], self._embed_tok(tok))
         g.begin()
@@ -1272,10 +1320,7 @@ class Qwen4Metal:
         self._hc_write("mtp_R")
         self._hc_read(73, 40, "mtp_R", inject=False)
         self._gemv(2, -1, b["x"], b["mtp_logits"], 248320, 2048)
-        n = g.dispatches
-        g.commit()
-        logits = np.frombuffer(g.read(b["mtp_logits"], 248320 * 4), np.float32)
-        return (logits, n) if want_logits else (int(logits.argmax()), n)
+        return g.dispatches
 
     def reset(self):
         """Zero the recurrent state (GDN, QSA caches, PLE conv) so a fresh
@@ -1320,13 +1365,21 @@ class Qwen4Metal:
             out.append(pending)
             if len(out) >= n_tokens:
                 break
-            # draft the token at pos+1 from (res_prev, pending @ pos)
+            ctx_prev = (hist[-1] if hist else -1, hist[-2] if len(hist) > 1 else -1)
+            # Draft the token at pos+1 from (res_prev, pending @ pos) and submit it
+            # without waiting: the verify pass is encoded while the draft runs on the
+            # GPU (its dispatches only reference buffers, so tok1 is a placeholder
+            # until forward2_commit re-uploads the tok1-dependent values).
             self.gpu.upload(res_buf, res_prev)
-            d, _ = self._mtp_draft(res_buf, pending, pos)
+            self._mtp_draft_encode(res_buf, pending, pos)
+            cb_draft = self.gpu.commit_async()
             stats["drafts"] += 1
             stats["rounds"] += 1
-            ctx_prev = (hist[-1] if hist else -1, hist[-2] if len(hist) > 1 else -1)
-            lg0, lg1, r0, r1, _ = self.forward2(pending, d, pos, ctx_prev=ctx_prev)
+            ctx0, ctx1, _ = self.forward2_encode(pending, pending, pos, ctx_prev=ctx_prev)
+            self.gpu.wait(cb_draft)
+            d = int(np.frombuffer(self.gpu.read(self.b["mtp_logits"], 248320 * 4),
+                                  np.float32).argmax())
+            lg0, lg1, r0, r1, _ = self.forward2_commit(pending, d, ctx0, ctx1, ctx_prev)
             t1 = int(lg0.argmax())
             if t1 == d:
                 stats["accepted"] += 1
