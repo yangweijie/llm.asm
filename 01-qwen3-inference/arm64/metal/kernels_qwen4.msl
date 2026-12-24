@@ -1783,8 +1783,16 @@ kernel void q4_gemv_split(device const uchar *W [[buffer(0)]], device const floa
         uint nb = K / 256u;
         uint hn = nb >> 1u;
         uint b0 = part * hn;
-        for (uint b = b0; b < b0 + hn; ++b)
-            acc += q4_dot_block(w + b * q4_row_bytes(dtype, 256u), x, dtype, b * 256u);
+        uint rbb = q4_row_bytes(dtype, 256u);
+        uint bb = 0u;
+        for (; bb + 1u < hn; bb += 2u) {
+            float d0 = q4_dot_block(w + (b0 + bb) * rbb, x, dtype, (b0 + bb) * 256u);
+            float d1 = q4_dot_block(w + (b0 + bb + 1u) * rbb, x, dtype, (b0 + bb + 1u) * 256u);
+            acc += d0;
+            acc += d1;
+        }
+        for (; bb < hn; ++bb)
+            acc += q4_dot_block(w + (b0 + bb) * rbb, x, dtype, (b0 + bb) * 256u);
     }
     acc += simd_shuffle_xor(acc, ushort(1));
     if (r < rows && part == 0u) out[r] = acc;
@@ -1858,8 +1866,18 @@ kernel void q4_gemv2_split(device const uchar *W [[buffer(0)]],
         uint nb = K / 256u;
         uint hn = nb >> 1u;
         uint b0 = part * hn;
-        for (uint b = b0; b < b0 + hn; ++b) {
-            float2 d = q4_dot_block2(w + b * q4_row_bytes(dtype, 256u), x0, x1, dtype, b * 256u);
+        uint rbb = q4_row_bytes(dtype, 256u);
+        uint bb = 0u;
+        for (; bb + 1u < hn; bb += 2u) {
+            float2 d0 = q4_dot_block2(w + (b0 + bb) * rbb, x0, x1, dtype, (b0 + bb) * 256u);
+            float2 d1 = q4_dot_block2(w + (b0 + bb + 1u) * rbb, x0, x1, dtype, (b0 + bb + 1u) * 256u);
+            acc0 += d0.x;
+            acc1 += d0.y;
+            acc0 += d1.x;
+            acc1 += d1.y;
+        }
+        for (; bb < hn; ++bb) {
+            float2 d = q4_dot_block2(w + (b0 + bb) * rbb, x0, x1, dtype, (b0 + bb) * 256u);
             acc0 += d.x;
             acc1 += d.y;
         }
@@ -2378,8 +2396,16 @@ kernel void q4_moe_gu8_2(device const uchar *Wg [[buffer(0)]], device const ucha
         uint nb = K / 256u;
         uint hn = nb >> 1u;
         uint b0 = part * hn;
-        for (uint b = b0; b < b0 + hn; ++b)
-            acc += q4_dot_block(w + b * q4_row_bytes(dtype, 256u), x, dtype, b * 256u);
+        uint rbb = q4_row_bytes(dtype, 256u);
+        uint bb = 0u;
+        for (; bb + 1u < hn; bb += 2u) {
+            float d0 = q4_dot_block(w + (b0 + bb) * rbb, x, dtype, (b0 + bb) * 256u);
+            float d1 = q4_dot_block(w + (b0 + bb + 1u) * rbb, x, dtype, (b0 + bb + 1u) * 256u);
+            acc += d0;
+            acc += d1;
+        }
+        for (; bb < hn; ++bb)
+            acc += q4_dot_block(w + (b0 + bb) * rbb, x, dtype, (b0 + bb) * 256u);
     }
     acc += simd_shuffle_xor(acc, ushort(1));
     if (part == 0u && valid) {
@@ -2612,8 +2638,16 @@ kernel void q4_moe_gu8s(device const uchar *Wg [[buffer(0)]], device const uchar
         uint nb = K / 256u;
         uint hn = nb >> 1u;
         uint b0 = part * hn;
-        for (uint b = b0; b < b0 + hn; ++b)
-            acc += q4_dot_block(w + b * q4_row_bytes(dtype, 256u), x, dtype, b * 256u);
+        uint rbb = q4_row_bytes(dtype, 256u);
+        uint bb = 0u;
+        for (; bb + 1u < hn; bb += 2u) {
+            float d0 = q4_dot_block(w + (b0 + bb) * rbb, x, dtype, (b0 + bb) * 256u);
+            float d1 = q4_dot_block(w + (b0 + bb + 1u) * rbb, x, dtype, (b0 + bb + 1u) * 256u);
+            acc += d0;
+            acc += d1;
+        }
+        for (; bb < hn; ++bb)
+            acc += q4_dot_block(w + (b0 + bb) * rbb, x, dtype, (b0 + bb) * 256u);
     }
     acc += simd_shuffle_xor(acc, ushort(1));
     if (part == 0u && valid) {
@@ -2640,8 +2674,16 @@ kernel void q4_gemv2w_s(device const uchar *Wg [[buffer(0)]], device const uchar
         uint nb = K / 256u;
         uint hn = nb >> 1u;
         uint b0 = part * hn;
-        for (uint b = b0; b < b0 + hn; ++b)
-            acc += q4_dot_block(w + b * q4_row_bytes(dtype, 256u), x, dtype, b * 256u);
+        uint rbb = q4_row_bytes(dtype, 256u);
+        uint bb = 0u;
+        for (; bb + 1u < hn; bb += 2u) {
+            float d0 = q4_dot_block(w + (b0 + bb) * rbb, x, dtype, (b0 + bb) * 256u);
+            float d1 = q4_dot_block(w + (b0 + bb + 1u) * rbb, x, dtype, (b0 + bb + 1u) * 256u);
+            acc += d0;
+            acc += d1;
+        }
+        for (; bb < hn; ++bb)
+            acc += q4_dot_block(w + (b0 + bb) * rbb, x, dtype, (b0 + bb) * 256u);
     }
     acc += simd_shuffle_xor(acc, ushort(1));
     if (part == 0u && mat < 2u) {
@@ -2670,8 +2712,16 @@ kernel void q4_gemv2wr_s(device const uchar *Wg [[buffer(0)]], device const ucha
         uint nb = K / 256u;
         uint hn = nb >> 1u;
         uint b0 = part * hn;
-        for (uint b = b0; b < b0 + hn; ++b)
-            acc += q4_dot_block(w + b * q4_row_bytes(dtype, 256u), x, dtype, b * 256u);
+        uint rbb = q4_row_bytes(dtype, 256u);
+        uint bb = 0u;
+        for (; bb + 1u < hn; bb += 2u) {
+            float d0 = q4_dot_block(w + (b0 + bb) * rbb, x, dtype, (b0 + bb) * 256u);
+            float d1 = q4_dot_block(w + (b0 + bb + 1u) * rbb, x, dtype, (b0 + bb + 1u) * 256u);
+            acc += d0;
+            acc += d1;
+        }
+        for (; bb < hn; ++bb)
+            acc += q4_dot_block(w + (b0 + bb) * rbb, x, dtype, (b0 + bb) * 256u);
     }
     acc += simd_shuffle_xor(acc, ushort(1));
     if (part == 0u && valid) {
