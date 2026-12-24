@@ -3108,6 +3108,41 @@ kernel void q4_gemv2_sg4_f32(device const uchar *W [[buffer(0)]],
 // prep transform in lane 0: for r < 256 -> lo[r] = v*0.25, ls[r] = silu(lo);
 // for r in [256,260) -> inj[r-256] = v*0.25. Bit-identical to
 // q4_gemv_sg4/q4_gemv2_sg4 + q4_hc_prep(2).
+// One Q8_0 block (34B: f16 scale + 32 int8) of 4 rows, accumulated into 4 (x2
+// tokens) partial sums. Callers preload 8 blocks of x and issue 8 calls so the
+// loads for all 8 blocks are in flight before the FMAs -- the hc down kernel
+// only runs 65 warps, so memory-level parallelism, not occupancy, is the limit.
+static inline void q4_hc_blk4x2(device const uchar *w0, device const uchar *w1,
+                                device const uchar *w2, device const uchar *w3,
+                                uint o, uint lane, float xv0, float xv1,
+                                thread float &a0, thread float &a1,
+                                thread float &a2, thread float &a3,
+                                thread float &b0, thread float &b1,
+                                thread float &b2, thread float &b3) {
+    float v0 = float(int((signed char)w0[o + 2u + lane])) * q4_f16(q4_u16(w0 + o));
+    float v1 = float(int((signed char)w1[o + 2u + lane])) * q4_f16(q4_u16(w1 + o));
+    float v2 = float(int((signed char)w2[o + 2u + lane])) * q4_f16(q4_u16(w2 + o));
+    float v3 = float(int((signed char)w3[o + 2u + lane])) * q4_f16(q4_u16(w3 + o));
+    a0 = fma(v0, xv0, a0); b0 = fma(v0, xv1, b0);
+    a1 = fma(v1, xv0, a1); b1 = fma(v1, xv1, b1);
+    a2 = fma(v2, xv0, a2); b2 = fma(v2, xv1, b2);
+    a3 = fma(v3, xv0, a3); b3 = fma(v3, xv1, b3);
+}
+static inline void q4_hc_blk4x1(device const uchar *w0, device const uchar *w1,
+                                device const uchar *w2, device const uchar *w3,
+                                uint o, uint lane, float xv,
+                                thread float &a0, thread float &a1,
+                                thread float &a2, thread float &a3) {
+    float v0 = float(int((signed char)w0[o + 2u + lane])) * q4_f16(q4_u16(w0 + o));
+    float v1 = float(int((signed char)w1[o + 2u + lane])) * q4_f16(q4_u16(w1 + o));
+    float v2 = float(int((signed char)w2[o + 2u + lane])) * q4_f16(q4_u16(w2 + o));
+    float v3 = float(int((signed char)w3[o + 2u + lane])) * q4_f16(q4_u16(w3 + o));
+    a0 = fma(v0, xv, a0);
+    a1 = fma(v1, xv, a1);
+    a2 = fma(v2, xv, a2);
+    a3 = fma(v3, xv, a3);
+}
+
 kernel void q4_hc_down1(device const uchar *W [[buffer(0)]], device const float *x [[buffer(1)]],
                         device float *lo [[buffer(2)]], device float *inj [[buffer(3)]],
                         device float *ls [[buffer(4)]], constant uint &rows [[buffer(5)]],
@@ -3127,20 +3162,19 @@ kernel void q4_hc_down1(device const uchar *W [[buffer(0)]], device const float 
     device const uchar *w3 = W + (row_offset + r3) * rb;
     float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
     uint b = 0u;
-    for (; b + 3u < nb; b += 4u) {
+    for (; b + 7u < nb; b += 8u) {
         uint o0 = b * 34u;
         uint j0 = b * 32u + lane;
-        float xa = x[j0], xb = x[j0 + 32u], xc = x[j0 + 64u], xd = x[j0 + 96u];
-        for (uint k = 0; k < 4u; ++k) {
-            uint o = o0 + k * 34u;
-            float xv = (k == 0u) ? xa : (k == 1u) ? xb : (k == 2u) ? xc : xd;
-            float v0 = float(int((signed char)w0[o + 2u + lane])) * q4_f16(q4_u16(w0 + o));
-            float v1 = float(int((signed char)w1[o + 2u + lane])) * q4_f16(q4_u16(w1 + o));
-            float v2 = float(int((signed char)w2[o + 2u + lane])) * q4_f16(q4_u16(w2 + o));
-            float v3 = float(int((signed char)w3[o + 2u + lane])) * q4_f16(q4_u16(w3 + o));
-            a0 = fma(v0, xv, a0); a1 = fma(v1, xv, a1);
-            a2 = fma(v2, xv, a2); a3 = fma(v3, xv, a3);
-        }
+        float x0v = x[j0], x1v = x[j0 + 32u], x2v = x[j0 + 64u], x3v = x[j0 + 96u];
+        float x4v = x[j0 + 128u], x5v = x[j0 + 160u], x6v = x[j0 + 192u], x7v = x[j0 + 224u];
+        q4_hc_blk4x1(w0, w1, w2, w3, o0, lane, x0v, a0, a1, a2, a3);
+        q4_hc_blk4x1(w0, w1, w2, w3, o0 + 34u, lane, x1v, a0, a1, a2, a3);
+        q4_hc_blk4x1(w0, w1, w2, w3, o0 + 68u, lane, x2v, a0, a1, a2, a3);
+        q4_hc_blk4x1(w0, w1, w2, w3, o0 + 102u, lane, x3v, a0, a1, a2, a3);
+        q4_hc_blk4x1(w0, w1, w2, w3, o0 + 136u, lane, x4v, a0, a1, a2, a3);
+        q4_hc_blk4x1(w0, w1, w2, w3, o0 + 170u, lane, x5v, a0, a1, a2, a3);
+        q4_hc_blk4x1(w0, w1, w2, w3, o0 + 204u, lane, x6v, a0, a1, a2, a3);
+        q4_hc_blk4x1(w0, w1, w2, w3, o0 + 238u, lane, x7v, a0, a1, a2, a3);
     }
     for (; b < nb; ++b) {
         uint o = b * 34u;
@@ -3190,24 +3224,21 @@ kernel void q4_hc_down2(device const uchar *W [[buffer(0)]],
     float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
     float b0 = 0.0f, b1 = 0.0f, b2 = 0.0f, b3 = 0.0f;
     uint b = 0u;
-    for (; b + 3u < nb; b += 4u) {
+    for (; b + 7u < nb; b += 8u) {
         uint o0 = b * 34u;
         uint j0 = b * 32u + lane;
-        float xa0 = x0[j0], xb0 = x0[j0 + 32u], xc0 = x0[j0 + 64u], xd0 = x0[j0 + 96u];
-        float xa1 = x1[j0], xb1 = x1[j0 + 32u], xc1 = x1[j0 + 64u], xd1 = x1[j0 + 96u];
-        for (uint k = 0; k < 4u; ++k) {
-            uint o = o0 + k * 34u;
-            float xv0 = (k == 0u) ? xa0 : (k == 1u) ? xb0 : (k == 2u) ? xc0 : xd0;
-            float xv1 = (k == 0u) ? xa1 : (k == 1u) ? xb1 : (k == 2u) ? xc1 : xd1;
-            float v0 = float(int((signed char)w0[o + 2u + lane])) * q4_f16(q4_u16(w0 + o));
-            float v1 = float(int((signed char)w1[o + 2u + lane])) * q4_f16(q4_u16(w1 + o));
-            float v2 = float(int((signed char)w2[o + 2u + lane])) * q4_f16(q4_u16(w2 + o));
-            float v3 = float(int((signed char)w3[o + 2u + lane])) * q4_f16(q4_u16(w3 + o));
-            a0 = fma(v0, xv0, a0); b0 = fma(v0, xv1, b0);
-            a1 = fma(v1, xv0, a1); b1 = fma(v1, xv1, b1);
-            a2 = fma(v2, xv0, a2); b2 = fma(v2, xv1, b2);
-            a3 = fma(v3, xv0, a3); b3 = fma(v3, xv1, b3);
-        }
+        float x0v0 = x0[j0], x1v0 = x0[j0 + 32u], x2v0 = x0[j0 + 64u], x3v0 = x0[j0 + 96u];
+        float x4v0 = x0[j0 + 128u], x5v0 = x0[j0 + 160u], x6v0 = x0[j0 + 192u], x7v0 = x0[j0 + 224u];
+        float x0v1 = x1[j0], x1v1 = x1[j0 + 32u], x2v1 = x1[j0 + 64u], x3v1 = x1[j0 + 96u];
+        float x4v1 = x1[j0 + 128u], x5v1 = x1[j0 + 160u], x6v1 = x1[j0 + 192u], x7v1 = x1[j0 + 224u];
+        q4_hc_blk4x2(w0, w1, w2, w3, o0, lane, x0v0, x0v1, a0, a1, a2, a3, b0, b1, b2, b3);
+        q4_hc_blk4x2(w0, w1, w2, w3, o0 + 34u, lane, x1v0, x1v1, a0, a1, a2, a3, b0, b1, b2, b3);
+        q4_hc_blk4x2(w0, w1, w2, w3, o0 + 68u, lane, x2v0, x2v1, a0, a1, a2, a3, b0, b1, b2, b3);
+        q4_hc_blk4x2(w0, w1, w2, w3, o0 + 102u, lane, x3v0, x3v1, a0, a1, a2, a3, b0, b1, b2, b3);
+        q4_hc_blk4x2(w0, w1, w2, w3, o0 + 136u, lane, x4v0, x4v1, a0, a1, a2, a3, b0, b1, b2, b3);
+        q4_hc_blk4x2(w0, w1, w2, w3, o0 + 170u, lane, x5v0, x5v1, a0, a1, a2, a3, b0, b1, b2, b3);
+        q4_hc_blk4x2(w0, w1, w2, w3, o0 + 204u, lane, x6v0, x6v1, a0, a1, a2, a3, b0, b1, b2, b3);
+        q4_hc_blk4x2(w0, w1, w2, w3, o0 + 238u, lane, x7v0, x7v1, a0, a1, a2, a3, b0, b1, b2, b3);
     }
     for (; b < nb; ++b) {
         uint o = b * 34u;
