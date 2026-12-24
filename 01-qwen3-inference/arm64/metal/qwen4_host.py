@@ -492,10 +492,10 @@ class Qwen4Metal:
                  [c_uint(16), c_uint(256), c_uint(64)], [16 * 32, 1, 1])
         W41, off41 = self._wbuf(41, l)
         W42, off42 = self._wbuf(42, l)
-        g.encode("q4_gemv2wr", [W41, W42, b["x"], b["k"], b["v"]],
+        g.encode("q4_gemv2wr_s", [W41, W42, b["x"], b["k"], b["v"]],
                  [c_uint(512), c_uint(512), c_uint(2048),
                   c_uint(self._t(41, l)[0]), c_uint(self._t(42, l)[0])],
-                 [1024, 1, 1], offsets=[off41, off42, 0, 0, 0])
+                 [2 * 1024, 1, 1], offsets=[off41, off42, 0, 0, 0])
         W44, off44 = self._wbuf(44, l)
         g.encode("q4_copy", [b["k"], b["kn2"]], [c_uint(512)], [512, 1, 1])
         g.encode("q4_rmsnorm_shared_w", [b["kn2"], W44, b["kn2"]],
@@ -562,9 +562,9 @@ class Qwen4Metal:
         dt12 = self._t(12, l)[0]
         dt13 = self._t(13, l)[0]
         dt14 = self._t(14, l)[0]
-        g.encode("q4_moe_gu8", [W12, W13, b["x"], b["gt8"], b["up8"], b["sel"]],
+        g.encode("q4_moe_gu8s", [W12, W13, b["x"], b["gt8"], b["up8"], b["sel"]],
                  [c_uint(512), c_uint(2048), c_uint(dt12), c_uint(dt13), c_uint(8), c_uint(512)],
-                 [8 * 2 * 512, 1, 1], offsets=[off12, off13, 0, 0, 0, 0])
+                 [2 * 8 * 2 * 512, 1, 1], offsets=[off12, off13, 0, 0, 0, 0])
         g.encode("q4_silu_mul", [b["gt8"], b["up8"], b["gu8"]], [c_uint(8 * 512)], [8 * 512, 1, 1])
         g.encode("q4_moe_down8", [W14, b["gu8"], b["down8"], b["sel"]],
                  [c_uint(2048), c_uint(512), c_uint(dt14), c_uint(8), c_uint(2048)],
@@ -573,9 +573,9 @@ class Qwen4Metal:
                  [c_uint(2048), c_uint(8)], [2048, 1, 1])
         W15, off15 = self._wbuf(15, l)
         W16, off16 = self._wbuf(16, l)
-        g.encode("q4_gemv2w", [W15, W16, b["x"], b["gt"], b["up"]],
+        g.encode("q4_gemv2w_s", [W15, W16, b["x"], b["gt"], b["up"]],
                  [c_uint(512), c_uint(2048), c_uint(self._t(15, l)[0]), c_uint(self._t(16, l)[0])],
-                 [2 * 512, 1, 1], offsets=[off15, off16, 0, 0, 0])
+                 [2 * 2 * 512, 1, 1], offsets=[off15, off16, 0, 0, 0])
         g.encode("q4_silu_mul", [b["gt"], b["up"], b["gu"]], [c_uint(512)], [512, 1, 1])
         self._gemv(17, l, b["gu"], b["sh"], 2048, 512)
         W11, off11 = self._wbuf(11, l)

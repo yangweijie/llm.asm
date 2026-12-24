@@ -2038,6 +2038,101 @@ kernel void q4_hc_prep2(device float *li0 [[buffer(0)]], device float *lo0 [[buf
     }
 }
 
+// Single-token split-K (2 threads per row) variants for the prompt-prefill
+// and MTP-draft paths: MoE gate/up and the small dual-weight projections.
+kernel void q4_moe_gu8s(device const uchar *Wg [[buffer(0)]], device const uchar *Wu [[buffer(1)]],
+                        device const float *x [[buffer(2)]], device float *gt [[buffer(3)]],
+                        device float *up [[buffer(4)]], device const uint *sel [[buffer(5)]],
+                        constant uint &rows [[buffer(6)]], constant uint &K [[buffer(7)]],
+                        constant uint &dtype_g [[buffer(8)]], constant uint &dtype_u [[buffer(9)]],
+                        constant uint &topk [[buffer(10)]], constant uint &rows_per_idx [[buffer(11)]],
+                        uint gid [[thread_position_in_grid]]) {
+    uint idx = gid >> 1u;
+    uint part = gid & 1u;
+    uint per = 2u * rows;
+    uint span = per * topk;
+    bool valid = idx < span;
+    uint k = 0u, is_up = 0u, r = 0u;
+    float acc = 0.0f;
+    if (valid) {
+        k = idx / per;
+        uint rem = idx - k * per;
+        is_up = (rem >= rows) ? 1u : 0u;
+        r = is_up ? (rem - rows) : rem;
+        device const uchar *W = is_up ? Wu : Wg;
+        uint dtype = is_up ? dtype_u : dtype_g;
+        device const uchar *w = W + (sel[k] * rows_per_idx + r) * q4_row_bytes(dtype, K);
+        uint nb = K / 256u;
+        uint hn = nb >> 1u;
+        uint b0 = part * hn;
+        for (uint b = b0; b < b0 + hn; ++b)
+            acc += q4_dot_block(w + b * q4_row_bytes(dtype, 256u), x, dtype, b * 256u);
+    }
+    acc += simd_shuffle_xor(acc, ushort(1));
+    if (part == 0u && valid) {
+        if (is_up) up[k * rows + r] = acc;
+        else gt[k * rows + r] = acc;
+    }
+}
+
+kernel void q4_gemv2w_s(device const uchar *Wg [[buffer(0)]], device const uchar *Wu [[buffer(1)]],
+                        device const float *x [[buffer(2)]], device float *out_g [[buffer(3)]],
+                        device float *out_u [[buffer(4)]], constant uint &rows [[buffer(5)]],
+                        constant uint &K [[buffer(6)]], constant uint &dtype_g [[buffer(7)]],
+                        constant uint &dtype_u [[buffer(8)]], uint gid [[thread_position_in_grid]]) {
+    uint idx = gid >> 1u;
+    uint part = gid & 1u;
+    uint mat = idx / rows;
+    uint r = idx - mat * rows;
+    float acc = 0.0f;
+    if (mat < 2u) {
+        device const uchar *w = (mat == 0u)
+            ? (Wg + r * q4_row_bytes(dtype_g, K))
+            : (Wu + r * q4_row_bytes(dtype_u, K));
+        uint dtype = (mat == 0u) ? dtype_g : dtype_u;
+        uint nb = K / 256u;
+        uint hn = nb >> 1u;
+        uint b0 = part * hn;
+        for (uint b = b0; b < b0 + hn; ++b)
+            acc += q4_dot_block(w + b * q4_row_bytes(dtype, 256u), x, dtype, b * 256u);
+    }
+    acc += simd_shuffle_xor(acc, ushort(1));
+    if (part == 0u && mat < 2u) {
+        if (mat == 0u) out_g[r] = acc;
+        else out_u[r] = acc;
+    }
+}
+
+kernel void q4_gemv2wr_s(device const uchar *Wg [[buffer(0)]], device const uchar *Wu [[buffer(1)]],
+                         device const float *x [[buffer(2)]], device float *og [[buffer(3)]],
+                         device float *ou [[buffer(4)]], constant uint &rows_g [[buffer(5)]],
+                         constant uint &rows_u [[buffer(6)]], constant uint &K [[buffer(7)]],
+                         constant uint &dtype_g [[buffer(8)]], constant uint &dtype_u [[buffer(9)]],
+                         uint gid [[thread_position_in_grid]]) {
+    uint idx = gid >> 1u;
+    uint part = gid & 1u;
+    bool is_g = idx < rows_g;
+    bool valid = is_g || idx < rows_g + rows_u;
+    uint r = is_g ? idx : idx - rows_g;
+    float acc = 0.0f;
+    if (valid) {
+        device const uchar *w = is_g
+            ? (Wg + r * q4_row_bytes(dtype_g, K))
+            : (Wu + r * q4_row_bytes(dtype_u, K));
+        uint dtype = is_g ? dtype_g : dtype_u;
+        uint nb = K / 256u;
+        uint hn = nb >> 1u;
+        uint b0 = part * hn;
+        for (uint b = b0; b < b0 + hn; ++b)
+            acc += q4_dot_block(w + b * q4_row_bytes(dtype, 256u), x, dtype, b * 256u);
+    }
+    acc += simd_shuffle_xor(acc, ushort(1));
+    if (part == 0u && valid) {
+        if (is_g) og[r] = acc;
+        else ou[r] = acc;
+    }
+}
+
 // Generalized dual-weight GEMV with independent row counts: out_g = Wg @ x
 // (rows_g rows), out_u = Wu @ x (rows_u rows) in one dispatch.
 kernel void q4_gemv2wr(device const uchar *Wg [[buffer(0)]], device const uchar *Wu [[buffer(1)]],
