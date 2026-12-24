@@ -1229,6 +1229,71 @@ kernel void q4_gemv2(device const uchar *W [[buffer(0)]],
     out1[r] = acc1;
 }
 
+// Single-token counterparts of q4_gemv2_split / q4_gemv2_sg4.
+kernel void q4_gemv_split(device const uchar *W [[buffer(0)]], device const float *x [[buffer(1)]],
+                          device float *out [[buffer(2)]], constant uint &rows [[buffer(3)]],
+                          constant uint &K [[buffer(4)]], constant uint &dtype [[buffer(5)]],
+                          constant uint &row_offset [[buffer(6)]],
+                          uint gid [[thread_position_in_grid]]) {
+    uint r = gid >> 1u;
+    uint part = gid & 1u;
+    float acc = 0.0f;
+    if (r < rows) {
+        uint rb = q4_row_bytes(dtype, K);
+        device const uchar *w = W + (row_offset + r) * rb;
+        uint nb = K / 256u;
+        uint hn = nb >> 1u;
+        uint b0 = part * hn;
+        for (uint b = b0; b < b0 + hn; ++b)
+            acc += q4_dot_block(w + b * q4_row_bytes(dtype, 256u), x, dtype, b * 256u);
+    }
+    acc += simd_shuffle_xor(acc, ushort(1));
+    if (r < rows && part == 0u) out[r] = acc;
+}
+
+kernel void q4_gemv_sg4(device const uchar *W [[buffer(0)]], device const float *x [[buffer(1)]],
+                        device float *out [[buffer(2)]], constant uint &rows [[buffer(3)]],
+                        constant uint &K [[buffer(4)]], constant uint &dtype [[buffer(5)]],
+                        constant uint &row_offset [[buffer(6)]],
+                        uint g [[threadgroup_position_in_grid]],
+                        uint lane [[thread_index_in_threadgroup]]) {
+    uint r0 = g * 4u;
+    if (r0 >= rows) return;
+    uint nb = K / 32u;
+    uint rb = nb * 34u;
+    uint r1 = (r0 + 1u < rows) ? r0 + 1u : r0;
+    uint r2 = (r0 + 2u < rows) ? r0 + 2u : r0;
+    uint r3 = (r0 + 3u < rows) ? r0 + 3u : r0;
+    device const uchar *w0 = W + (row_offset + r0) * rb;
+    device const uchar *w1 = W + (row_offset + r1) * rb;
+    device const uchar *w2 = W + (row_offset + r2) * rb;
+    device const uchar *w3 = W + (row_offset + r3) * rb;
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    for (uint b = 0; b < nb; ++b) {
+        uint o = b * 34u;
+        float xv = x[b * 32u + lane];
+        float d0 = q4_f16(q4_u16(w0 + o));
+        float v0 = float(int((signed char)w0[o + 2u + lane])) * d0;
+        a0 = fma(v0, xv, a0);
+        float d1 = q4_f16(q4_u16(w1 + o));
+        float v1 = float(int((signed char)w1[o + 2u + lane])) * d1;
+        a1 = fma(v1, xv, a1);
+        float d2 = q4_f16(q4_u16(w2 + o));
+        float v2 = float(int((signed char)w2[o + 2u + lane])) * d2;
+        a2 = fma(v2, xv, a2);
+        float d3 = q4_f16(q4_u16(w3 + o));
+        float v3 = float(int((signed char)w3[o + 2u + lane])) * d3;
+        a3 = fma(v3, xv, a3);
+    }
+    float s0 = simd_sum(a0), s1 = simd_sum(a1), s2 = simd_sum(a2), s3 = simd_sum(a3);
+    if (lane == 0u) {
+        out[r0] = s0;
+        if (r0 + 1u < rows) out[r1] = s1;
+        if (r0 + 2u < rows) out[r2] = s2;
+        if (r0 + 3u < rows) out[r3] = s3;
+    }
+}
+
 // Two threads per row (K split on 256-element blocks, pair sum via
 // simd_shuffle_xor(1)): doubles active threads for small-row projections.
 kernel void q4_gemv2_split(device const uchar *W [[buffer(0)]],
