@@ -324,9 +324,11 @@ class Qwen4Metal:
             self.gpu.encode("q4_gemv_sg4", [Wbuf, xbuf, outbuf],
                             [c_uint(rows), c_uint(K), c_uint(dtype), c_uint(row_offset)],
                             [(rows + 3) // 4, 1, 1], threads=(32, 1, 1), offsets=[off, 0, 0])
-        elif dtype in (0, 30) and K % 256 == 0:
-            # F32 / BF16 projections have small row counts: one 32-lane
-            # simdgroup per row gives coalesced loads and a large speedup.
+        elif dtype == 30 and K % 256 == 0:
+            self.gpu.encode("q4_gemv_sg4_bf16", [Wbuf, xbuf, outbuf],
+                            [c_uint(rows), c_uint(K), c_uint(dtype), c_uint(row_offset)],
+                            [(rows + 3) // 4, 1, 1], threads=(32, 1, 1), offsets=[off, 0, 0])
+        elif dtype == 0 and K % 256 == 0:
             self.gpu.encode("q4_gemv_sg", [Wbuf, xbuf, outbuf],
                             [c_uint(rows), c_uint(K), c_uint(dtype), c_uint(row_offset)],
                             [rows, 1, 1], threads=(32, 1, 1), offsets=[off, 0, 0])
@@ -596,7 +598,11 @@ class Qwen4Metal:
             self.gpu.encode("q4_gemv2_sg4", [Wbuf, x0, x1, o0, o1],
                             [c_uint(rows), c_uint(K), c_uint(dtype), c_uint(row_offset)],
                             [(rows + 3) // 4, 1, 1], threads=(32, 1, 1), offsets=[off, 0, 0, 0, 0])
-        elif dtype in (0, 30) and K % 256 == 0:
+        elif dtype == 30 and K % 256 == 0:
+            self.gpu.encode("q4_gemv2_sg4_bf16", [Wbuf, x0, x1, o0, o1],
+                            [c_uint(rows), c_uint(K), c_uint(dtype), c_uint(row_offset)],
+                            [(rows + 3) // 4, 1, 1], threads=(32, 1, 1), offsets=[off, 0, 0, 0, 0])
+        elif dtype == 0 and K % 256 == 0:
             self.gpu.encode("q4_gemv2_sg", [Wbuf, x0, x1, o0, o1],
                             [c_uint(rows), c_uint(K), c_uint(dtype), c_uint(row_offset)],
                             [rows, 1, 1], threads=(32, 1, 1), offsets=[off, 0, 0, 0, 0])
