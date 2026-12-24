@@ -282,6 +282,7 @@ class Qwen4Metal:
         self.extra_bufs = {}
         self._enc_ctx = None
         self._spec_cache = {}
+        self._ssm_swap = 0
         self._rope_cache = {}
         self._rope_state = {}
         self._cells_cache = {}
@@ -802,7 +803,7 @@ class Qwen4Metal:
                                    b["res"][1], b["ple_gated"][1], b["ple_out"][1]],
                  [c_uint(8192)], [8192, 1, 1])
 
-    def _gdn2_emit(self, l, idx):
+    def _gdn2_emit(self, l, idx, swap):
         g, b = self.gpu, self.b2
         cbase, sbase = idx * 4 * 8192 * 4, idx * 32 * 128 * 128 * 4
         x0, x1 = b["x"]
@@ -828,15 +829,18 @@ class Qwen4Metal:
                   b["beta"][0], b["beta"][1], b["g"][0], b["g"][1]],
                  [c_float(self.EPS)], [32, 1, 1], threads=(32, 1, 1),
                  offsets=[0, 0, 0, 0, 0, 0, 0, 0, offdt, offsa, 0, 0, 0, 0])
-        # Ping-pong the SSM state: token 0's post-state lands in snap_ssm (the
-        # rollback target) and token 1's in ssm, so no 2MB snapshot copy.
+        # Ping-pong the SSM state: token 0's post-state lands in oth (the
+        # rollback target) and token 1's in cur, so no 2MB snapshot copy.
+        # After a rejected draft, rollback_to_tok0() just flips _ssm_swap.
+        cur = self.b["ssm"] if swap == 0 else self.snap_ssm
+        oth = self.snap_ssm if swap == 0 else self.b["ssm"]
         for t in (0, 1):
-            sin_buf = self.b["ssm"] if t == 0 else self.snap_ssm
-            sout_buf = self.snap_ssm if t == 0 else self.b["ssm"]
+            sin_buf = cur if t == 0 else oth
+            sout_buf = oth if t == 0 else cur
             self._ctx_encode("q4_gdn_rec_io", [sin_buf, sout_buf, b["qn"][t], b["kn"][t], b["co"][t],
-                                       b["o"][t], b["beta"][t], b["g"][t]],
-                     [], [4, 32, 1], threads=(32, 1, 1),
-                     offsets=[sbase, sbase, 0, 0, 16384, 0, 0, 0])
+                                               b["o"][t], b["beta"][t], b["g"][t]],
+                             [], [4, 32, 1], threads=(32, 1, 1),
+                             offsets=[sbase, sbase, 0, 0, 16384, 0, 0, 0])
         self._ctx_encode("q4_gdn_norm_gate2",
                  [b["o"][0], b["o"][1], W34, b["o"][0], b["o"][1], b["qkvz"][0], b["qkvz"][1]],
                  [c_uint(128), c_float(self.EPS)], [32, 1, 1], threads=(32, 1, 1),
@@ -844,7 +848,8 @@ class Qwen4Metal:
         self._gemv2(36, l, b["o"][0], b["o"][1], b["o2"][0], b["o2"][1], 2048, 4096)
 
     def _gdn2(self, l, idx):
-        self._run_cached(("gdn2", l, idx), self._gdn2_emit, l, idx)
+        swap = self._ssm_swap
+        self._run_cached(("gdn2", l, idx, swap), self._gdn2_emit, l, idx, swap)
 
     def _qsa2(self, l, ql, pos):
         b = self.b2
@@ -1056,10 +1061,11 @@ class Qwen4Metal:
 
     def rollback_to_tok0(self):
         """Restore the recurrent state to just after token 0 of forward2()."""
+        # The ping-pong already left token 0's SSM state in the "other" slot:
+        # flip the orientation instead of copying 60 MB of SSM state.
+        self._ssm_swap ^= 1
         g = self.gpu
         g.begin()
-        g.encode("q4_copy", [self.snap_ssm, self.b["ssm"]], [c_uint(30 * 32 * 128 * 128)],
-                 [30 * 32 * 128 * 128, 1, 1])
         g.encode("q4_copy", [self.snap_conv, self.b["gdn_conv"]], [c_uint(30 * 4 * 8192)],
                  [30 * 4 * 8192, 1, 1])
         g.encode("q4_copy", [self.snap_ple, self.b["ple_conv"]], [c_uint(10 * 8192)],
@@ -1167,6 +1173,7 @@ class Qwen4Metal:
                        ("ple_conv", 10 * 8192)):
             g.encode("q4_zero", [b[key]], [c_uint(n)], [n, 1, 1])
         g.commit()
+        self._ssm_swap = 0
         self._rope_state.clear()
         self._cells_state.clear()
         self.toks = [-1, -1, -1]
