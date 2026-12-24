@@ -112,7 +112,33 @@ def main():
         assert err < 2e-3, f"dtype={dtype} K={K} synthetic: maxerr={err} got={got} want={want}"
         print(f"PASS q4_gemv dtype={dtype} K={K} rows={rows} (synthetic): maxerr={err:.3e}")
         checked += 1
-    assert checked >= 12, f"only checked {checked} cases"
+    # Prism / Bonsai ternary family (PQ1_0=144, PQ2_0=142, PTQ1_0=143): synthetic
+    # blocks. Every sub-block carries its own fp16 scale, so all of them must be
+    # painted -- painting one leaves random bytes (often NaN) in the rest and the
+    # comparison then fails on NaN instead of on a real mismatch.
+    for dtype, K in ((144, 2048), (142, 2048), (143, 2048)):
+        rows = 4
+        bb = (K // qq.BLOCK_VALS[dtype]) * qq.BLOCK_BYTES[dtype]
+        sub = qq.BLOCK_BYTES[dtype]
+        dofs = 26 if dtype == 143 else 0
+        raw = bytearray(rng.integers(0, 256, rows * bb, dtype=np.uint8).tobytes())
+        for r in range(rows):
+            for b in range(bb // sub):
+                o = r * bb + b * sub + dofs
+                raw[o:o + 2] = np.float16(rng.uniform(0.01, 0.08)).tobytes()
+        raw = bytes(raw)
+        x = rng.normal(0, 0.3, K).astype(np.float32)
+        want = np.array([np.dot(qq.dequant_row(raw[r * bb:(r + 1) * bb], dtype, K).astype(np.float32), x)
+                         for r in range(rows)], np.float32)
+        bo = gpu.buffer(np.zeros(rows, np.float32))
+        gpu.run("q4_gemv", [gpu.buffer(raw), gpu.buffer(x), bo],
+                [u(rows), u(K), u(dtype), u(0)], [rows, 1, 1], [1, 1, 1])
+        got = np.frombuffer(gpu.read(bo, rows * 4), dtype=np.float32)
+        err = float(np.abs(got - want).max() / max(float(np.abs(want).max()), 1e-30))
+        assert err < 2e-3, f"dtype={dtype} K={K} bonsai synthetic: relerr={err:.3e} got={got} want={want}"
+        print(f"PASS q4_gemv dtype={dtype} K={K} rows={rows} (synthetic bonsai): relerr={err:.3e}")
+        checked += 1
+    assert checked >= 15, f"only checked {checked} cases"
     print(f"PASS all {checked} qwen4 Metal gemv cases")
 
 

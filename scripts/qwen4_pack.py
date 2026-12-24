@@ -110,11 +110,14 @@ MTP_LAYER_ROLES = {**LAYER_ROLES, **NEXTN_ROLES}
 PLE_TENSOR = "per_layer_token_embd.weight"
 DTYPE_NAMES = {0: "F32", 1: "F16", 8: "Q8_0", 12: "Q4_K", 13: "Q5_K", 14: "Q6_K",
                16: "IQ2_XXS", 17: "IQ2_XS", 19: "IQ1_S", 20: "IQ4_NL", 23: "IQ4_XS",
-               29: "IQ1_M", 30: "BF16"}
+               29: "IQ1_M", 30: "BF16",
+               142: "PQ2_0", 143: "PTQ1_0", 144: "PQ1_0"}
 # (values per block, bytes per block) for the types the engine can load
 BLOCK = {0: (1, 4), 1: (1, 2), 8: (32, 34), 12: (256, 144), 13: (256, 176),
          14: (256, 210), 16: (256, 66), 17: (256, 74), 19: (256, 50), 20: (32, 18),
-         23: (256, 136), 29: (256, 56), 30: (1, 2)}
+         23: (256, 136), 29: (256, 56), 30: (1, 2),
+         # Prism / Bonsai ternary family (ggml-common.h:190-246)
+         142: (128, 34), 143: (128, 28), 144: (64, 10)}
 
 
 def meta(gg, key, kind=None):

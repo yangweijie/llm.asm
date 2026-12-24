@@ -178,6 +178,10 @@ static inline uint q4_row_bytes(uint dtype, uint K) {
         case 20: return (K / 32u) * 18u;
         case 23: return (K / 256u) * 136u;
         case 29: return (K / 256u) * 56u;
+        // Prism / Bonsai ternary family (llama.cpp-PrismML ggml-common.h:190-246)
+        case 144: return (K / 64u) * 10u;   // PQ1_0: 10 B / 64 values (sign bits)
+        case 142: return (K / 128u) * 34u;  // PQ2_0: 34 B / 128 values (2-bit, 4 levels)
+        case 143: return (K / 128u) * 28u;  // PTQ1_0: 28 B / 128 values (base-3 trits)
         default: return 0u;
     }
 }
@@ -462,6 +466,77 @@ static inline float q4_dot_block(device const uchar *b, device const float *x, u
                     acc = fma(scale * wl, x[j0 + 32u * ib + j], acc);
                     acc = fma(scale * wh, x[j0 + 32u * ib + 16u + j], acc);
                 }
+            }
+            break;
+        }
+        // --- Prism / Bonsai ternary family. Each case decodes a full 256-value
+        // unit (the kernels' nb = K/256 stride): PQ1_0 is 4 sub-blocks of 64,
+        // PQ2_0 and PTQ1_0 are 2 sub-blocks of 128.
+        case 144: {  // PQ1_0: d f16 + 8 B sign bits (LSB first)
+            for (uint sb = 0; sb < 4u; ++sb) {
+                device const uchar *p = b + sb * 10u;
+                float d = q4_f16(q4_u16(p));
+                device const float *xp = x + j0 + sb * 64u;
+                float s = 0.0f;
+                for (uint jb = 0; jb < 8u; ++jb) {
+                    uint bits = uint(p[2u + jb]);
+                    for (uint k = 0; k < 8u; ++k) {
+                        float xv = xp[jb * 8u + k];
+                        s += ((bits >> k) & 1u) ? xv : -xv;
+                    }
+                }
+                acc += d * s;
+            }
+            break;
+        }
+        case 142: {  // PQ2_0: d f16 + 32 B, 2-bit code -> (q-1)*d  (00=-1 01=0 10=+1 11=+2)
+            for (uint sb = 0; sb < 2u; ++sb) {
+                device const uchar *p = b + sb * 34u;
+                float d = q4_f16(q4_u16(p));
+                device const float *xp = x + j0 + sb * 128u;
+                float s = 0.0f;
+                for (uint jb = 0; jb < 32u; ++jb) {
+                    uint qb = uint(p[2u + jb]);
+                    for (uint k = 0; k < 4u; ++k) {
+                        uint q = (qb >> (2u * k)) & 3u;
+                        float xv = xp[jb * 4u + k];
+                        s += (q == 0u) ? -xv : (q == 1u) ? 0.0f : (q == 2u) ? xv : 2.0f * xv;
+                    }
+                }
+                acc += d * s;
+            }
+            break;
+        }
+        case 143: {  // PTQ1_0: qs[24] + qh[2] + d f16, base-3 trits -> (xi-1)*d
+            for (uint sb = 0; sb < 2u; ++sb) {
+                device const uchar *p = b + sb * 28u;
+                float d = q4_f16(q4_u16(p + 26u));
+                device const float *xp = x + j0 + sb * 128u;
+                float s = 0.0f;
+                for (uint nn = 0; nn < 5u; ++nn) {
+                    uint p3 = (nn == 0u) ? 1u : (nn == 1u) ? 3u : (nn == 2u) ? 9u : (nn == 3u) ? 27u : 81u;
+                    for (uint m = 0; m < 16u; ++m) {          // qs[0..15]  -> 16*nn + m
+                        uint q = (uint(p[m]) * p3) & 0xFFu;
+                        uint xi = (q * 3u) >> 8u;
+                        float xv = xp[16u * nn + m];
+                        s += (xi == 0u) ? -xv : (xi == 1u) ? 0.0f : xv;
+                    }
+                    for (uint m = 0; m < 8u; ++m) {           // qs[16..23] -> 80 + 8*nn + m
+                        uint q = (uint(p[16u + m]) * p3) & 0xFFu;
+                        uint xi = (q * 3u) >> 8u;
+                        float xv = xp[80u + 8u * nn + m];
+                        s += (xi == 0u) ? -xv : (xi == 1u) ? 0.0f : xv;
+                    }
+                    if (nn < 4u) {                            // qh         -> 120 + 2*nn + h
+                        for (uint h = 0; h < 2u; ++h) {
+                            uint q = (uint(p[24u + h]) * p3) & 0xFFu;
+                            uint xi = (q * 3u) >> 8u;
+                            float xv = xp[120u + 2u * nn + h];
+                            s += (xi == 0u) ? -xv : (xi == 1u) ? 0.0f : xv;
+                        }
+                    }
+                }
+                acc += d * s;
             }
             break;
         }
@@ -1745,6 +1820,88 @@ static inline float2 q4_dot_block2(device const uchar *b, device const float *x,
                     acc = fma(scale * wh, x[j0 + 32u * ib + 16u + j], acc);
                     acc1 = fma(scale * wh, x1[j0 + 32u * ib + 16u + j], acc1);
                 }
+            }
+            break;
+        }
+        // --- Prism / Bonsai ternary family (two-token form of the cases above).
+        case 144: {  // PQ1_0
+            for (uint sb = 0; sb < 4u; ++sb) {
+                device const uchar *p = b + sb * 10u;
+                float d = q4_f16(q4_u16(p));
+                device const float *xp = x + j0 + sb * 64u;
+                device const float *xp1 = x1 + j0 + sb * 64u;
+                float s = 0.0f, s1 = 0.0f;
+                for (uint jb = 0; jb < 8u; ++jb) {
+                    uint bits = uint(p[2u + jb]);
+                    for (uint k = 0; k < 8u; ++k) {
+                        bool pos = ((bits >> k) & 1u) != 0u;
+                        float xv = xp[jb * 8u + k];
+                        float xv1 = xp1[jb * 8u + k];
+                        s += pos ? xv : -xv;
+                        s1 += pos ? xv1 : -xv1;
+                    }
+                }
+                acc += d * s;
+                acc1 += d * s1;
+            }
+            break;
+        }
+        case 142: {  // PQ2_0
+            for (uint sb = 0; sb < 2u; ++sb) {
+                device const uchar *p = b + sb * 34u;
+                float d = q4_f16(q4_u16(p));
+                device const float *xp = x + j0 + sb * 128u;
+                device const float *xp1 = x1 + j0 + sb * 128u;
+                float s = 0.0f, s1 = 0.0f;
+                for (uint jb = 0; jb < 32u; ++jb) {
+                    uint qb = uint(p[2u + jb]);
+                    for (uint k = 0; k < 4u; ++k) {
+                        uint q = (qb >> (2u * k)) & 3u;
+                        float w = (q == 0u) ? -1.0f : (q == 1u) ? 0.0f : (q == 2u) ? 1.0f : 2.0f;
+                        s += w * xp[jb * 4u + k];
+                        s1 += w * xp1[jb * 4u + k];
+                    }
+                }
+                acc += d * s;
+                acc1 += d * s1;
+            }
+            break;
+        }
+        case 143: {  // PTQ1_0
+            for (uint sb = 0; sb < 2u; ++sb) {
+                device const uchar *p = b + sb * 28u;
+                float d = q4_f16(q4_u16(p + 26u));
+                device const float *xp = x + j0 + sb * 128u;
+                device const float *xp1 = x1 + j0 + sb * 128u;
+                float s = 0.0f, s1 = 0.0f;
+                for (uint nn = 0; nn < 5u; ++nn) {
+                    uint p3 = (nn == 0u) ? 1u : (nn == 1u) ? 3u : (nn == 2u) ? 9u : (nn == 3u) ? 27u : 81u;
+                    for (uint m = 0; m < 16u; ++m) {
+                        uint q = (uint(p[m]) * p3) & 0xFFu;
+                        uint xi = (q * 3u) >> 8u;
+                        float w = (xi == 0u) ? -1.0f : (xi == 1u) ? 0.0f : 1.0f;
+                        s += w * xp[16u * nn + m];
+                        s1 += w * xp1[16u * nn + m];
+                    }
+                    for (uint m = 0; m < 8u; ++m) {
+                        uint q = (uint(p[16u + m]) * p3) & 0xFFu;
+                        uint xi = (q * 3u) >> 8u;
+                        float w = (xi == 0u) ? -1.0f : (xi == 1u) ? 0.0f : 1.0f;
+                        s += w * xp[80u + 8u * nn + m];
+                        s1 += w * xp1[80u + 8u * nn + m];
+                    }
+                    if (nn < 4u) {
+                        for (uint h = 0; h < 2u; ++h) {
+                            uint q = (uint(p[24u + h]) * p3) & 0xFFu;
+                            uint xi = (q * 3u) >> 8u;
+                            float w = (xi == 0u) ? -1.0f : (xi == 1u) ? 0.0f : 1.0f;
+                            s += w * xp[120u + 2u * nn + h];
+                            s1 += w * xp1[120u + 2u * nn + h];
+                        }
+                    }
+                }
+                acc += d * s;
+                acc1 += d * s1;
             }
             break;
         }

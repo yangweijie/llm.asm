@@ -45,6 +45,12 @@ void t_iq1_s(const void *r, float *o, u64 k) { dequant_row_iq1_s(r, o, k); }
 void t_iq1_m(const void *r, float *o, u64 k) { dequant_row_iq1_m(r, o, k); }
 void t_iq2_xxs(const void *r, float *o, u64 k) { dequant_row_iq2_xxs(r, o, k); }
 void t_iq2_xs(const void *r, float *o, u64 k) { dequant_row_iq2_xs(r, o, k); }
+extern void dequant_row_pq1_0(const void *row, float *out, u64 K) __asm__("dequant_row_pq1_0");
+extern void dequant_row_pq2_0(const void *row, float *out, u64 K) __asm__("dequant_row_pq2_0");
+extern void dequant_row_ptq1_0(const void *row, float *out, u64 K) __asm__("dequant_row_ptq1_0");
+void t_pq1_0(const void *r, float *o, u64 k) { dequant_row_pq1_0(r, o, k); }
+void t_pq2_0(const void *r, float *o, u64 k) { dequant_row_pq2_0(r, o, k); }
+void t_ptq1_0(const void *r, float *o, u64 k) { dequant_row_ptq1_0(r, o, k); }
 extern void matmul_iq1_s(const void *W, const void *x, float *o, u64 rows, u64 K) __asm__("matmul_iq1_s");
 extern void matmul_iq1_m(const void *W, const void *x, float *o, u64 rows, u64 K) __asm__("matmul_iq1_m");
 extern void matmul_iq2_xxs(const void *W, const void *x, float *o, u64 rows, u64 K) __asm__("matmul_iq2_xxs");
@@ -63,6 +69,10 @@ TYPES = [
     ("iq1_m", 29, 56, 256, "t_iq1_m"),
     ("iq2_xxs", 16, 66, 256, "t_iq2_xxs"),
     ("iq2_xs", 17, 74, 256, "t_iq2_xs"),
+    # Prism / Bonsai ternary family
+    ("pq1_0", 144, 10, 64, "t_pq1_0"),
+    ("pq2_0", 142, 34, 128, "t_pq2_0"),
+    ("ptq1_0", 143, 28, 128, "t_ptq1_0"),
 ]
 MM_TYPES = [
     ("iq1_s", 19, 50, "t_mm_iq1_s"),
@@ -243,6 +253,11 @@ def rand_row(rng, nbytes, dtype):
     # keep FP16 scales finite: IQ1_S/IQ2_* d at 0, IQ4_NL d at 0, IQ1_M scale at 48..56
     if dtype in (19, 16, 17, 20):
         raw[0:2] = rng.integers(0, 0x7C00, 1, dtype=np.uint16).astype("<u2").tobytes()[:2]
+    if dtype in (142, 143, 144):
+        bb = {142: 34, 143: 28, 144: 10}[dtype]
+        dofs = 26 if dtype == 143 else 0
+        for off in range(dofs, nbytes, bb):
+            raw[off:off + 2] = rng.integers(0, 0x7C00, 1, dtype=np.uint16).astype("<u2").tobytes()[:2]
     if dtype == 29:
         for off in (48, 50, 52, 54):
             raw[off:off + 2] = rng.integers(0, 0x7C00, 1, dtype=np.uint16).astype("<u2").tobytes()[:2]

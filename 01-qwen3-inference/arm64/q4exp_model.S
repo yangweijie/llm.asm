@@ -306,6 +306,12 @@ q4_row_bytes:
     b.eq    .Lrb_iq1s
     cmp     w0, #29                     /* IQ1_M: 56 B / 256 */
     b.eq    .Lrb_iq1m
+    cmp     w0, #144                    /* PQ1_0: 10 B / 64 (sign bits) */
+    b.eq    .Lrb_pq1_0
+    cmp     w0, #142                    /* PQ2_0: 34 B / 128 (2-bit, 4 levels) */
+    b.eq    .Lrb_pq2_0
+    cmp     w0, #143                    /* PTQ1_0: 28 B / 128 (base-3 trits) */
+    b.eq    .Lrb_ptq1_0
     mov     x0, #0
     ret
 .Lrb_f32:
@@ -354,6 +360,21 @@ q4_row_bytes:
     mov     x2, #56
     mul     x0, x0, x2
     ret
+.Lrb_pq1_0:
+    lsr     x0, x1, #6
+    mov     x2, #10
+    mul     x0, x0, x2
+    ret
+.Lrb_pq2_0:
+    lsr     x0, x1, #7
+    mov     x2, #34
+    mul     x0, x0, x2
+    ret
+.Lrb_ptq1_0:
+    lsr     x0, x1, #7
+    mov     x2, #28
+    mul     x0, x0, x2
+    ret
 
 /* q4_dequant_row(dtype w0, W_row x1, out x2, K x3) */
 q4_dequant_row:
@@ -383,6 +404,12 @@ q4_dequant_row:
     b.eq    .Ldq_iq1m
     cmp     w9, #30
     b.eq    .Ldq_bf16
+    cmp     w9, #144
+    b.eq    .Ldq_pq1_0
+    cmp     w9, #142
+    b.eq    .Ldq_pq2_0
+    cmp     w9, #143
+    b.eq    .Ldq_ptq1_0
     ret
 .Ldq_f32:
     lsl     x4, x2, #2
@@ -412,6 +439,12 @@ q4_dequant_row:
     b       dequant_row_iq1_m
 .Ldq_bf16:
     b       dequant_row_bf16
+.Ldq_pq1_0:
+    b       dequant_row_pq1_0
+.Ldq_pq2_0:
+    b       dequant_row_pq2_0
+.Ldq_ptq1_0:
+    b       dequant_row_ptq1_0
 .Ldq_done:
     ret
 
@@ -431,6 +464,7 @@ deq_q8_0_row:
     subs    x2, x2, #32
     b.ne    deq_q8_0_row
     ret
+
 
 /* q4_proj_q8(x0=W, x1=x_packed, x2=out, x3=rows, x4=K, x5=dtype, x6=tmp) */
 q4_proj_q8:
