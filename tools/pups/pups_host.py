@@ -45,10 +45,14 @@ Usage:
 """
 from __future__ import annotations
 
+import collections
 import ctypes
+import fcntl
 import json
+import os
 import pathlib
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from ctypes import c_float, c_uint, c_uint64, c_void_p
 
 import numpy as np
@@ -78,6 +82,7 @@ SOURCE_FILES = ("q4exp_tables.msl", "kptq1_table.msl", "kernels_qwen4.msl",
                 "kernels_pups_moe_stream.msl")
 
 EMBED_KEY = "model.language_model.embed_tokens.weight"
+F_NOCACHE = 48          # fcntl(F_NOCACHE): read the expert bytes from the device, not the page cache
 
 
 def load_source() -> str:
@@ -129,6 +134,19 @@ class ExpertProj:
     def bytes(self) -> int:
         return self.tri_n + 2 * self.scl_n + self.rat_n + 4 * self.nslots
 
+    def _slot(self, k, e, prev_row, prev_end):
+        """Row for slot k holding expert e: phase-correct and past the last slot."""
+        K, rpe = self.K, self.rpe
+        d = ((e & 63) * rpe * K) % 5
+        r = k * rpe if prev_row is None else max(k * rpe, prev_row + rpe)
+        for _ in range(64):
+            # row*K must keep the source phase, and the trit byte span must
+            # not reach into the previous slot
+            if (r * K) % 5 == d and (r * K) // 5 >= prev_end:
+                return r
+            r += 1
+        raise RuntimeError("no phase-correct slot")          # pragma: no cover
+
     def stage(self, views, sel) -> list[int]:
         """Copy the byte ranges of `sel` into the slots; returns the row map."""
         tri, scl, rat = views
@@ -139,15 +157,7 @@ class ExpertProj:
             base = src * self.K
             d = base % 5                                    # source digit phase
             nb = (d + self.rpe * self.K + 4) // 5           # bytes the slot needs
-            r = k * self.rpe if prev_row is None else max(k * self.rpe, prev_row + self.rpe)
-            for _ in range(64):
-                # row*K must keep the source phase, and the trit byte span must
-                # not reach into the previous slot
-                if (r * self.K) % 5 == d and (r * self.K) // 5 >= prev_end:
-                    break
-                r += 1
-            else:                                          # pragma: no cover
-                raise RuntimeError("no phase-correct slot")
+            r = self._slot(k, e, prev_row, prev_end)
             dst = (r * self.K) // 5
             ctypes.memmove(self.tri_p + dst, tri[p].ctypes.data + base // 5, nb)
             nsc = (self.rpe * self.K) // 256
@@ -158,6 +168,29 @@ class ExpertProj:
                            rat[p].ctypes.data + base // 16, nrt)
             self.rowmap_np[k] = r
             prev_row, prev_end = r, dst + nb
+        ctypes.memmove(self.rowmap_p, self.rowmap_np.ctypes.data, 4 * self.nslots)
+        return [int(x) for x in self.rowmap_np]
+
+    def stage_slots(self, parts, sel) -> list[int]:
+        """`stage` from per-slot arrays instead of the pack's mmap views.
+
+        `parts[k]` is the (trits, scale, ratio) byte arrays of slot k's expert,
+        each starting at that expert's first trit / first scale / first ratio
+        -- exactly what `stage` copies out of the pack.  Used by the expert
+        LRU cache: a hit is a RAM memmove instead of a page-in.
+        """
+        prev_row, prev_end = None, 0
+        for k, e in enumerate(sel):
+            e = int(e)
+            tri, scl, rat = parts[k]
+            r = self._slot(k, e, prev_row, prev_end)
+            dst = (r * self.K) // 5
+            ctypes.memmove(self.tri_p + dst, tri.ctypes.data, tri.nbytes)
+            ctypes.memmove(self.scl_p + 2 * ((r * self.K) // 256),
+                           scl.ctypes.data, scl.nbytes)
+            ctypes.memmove(self.rat_p + (r * self.K) // 16, rat.ctypes.data, rat.nbytes)
+            self.rowmap_np[k] = r
+            prev_row, prev_end = r, dst + tri.nbytes
         ctypes.memmove(self.rowmap_p, self.rowmap_np.ctypes.data, 4 * self.nslots)
         return [int(x) for x in self.rowmap_np]
 
@@ -179,7 +212,8 @@ def _upload(gpu, buf_p, arr):
 class PupsMetal(Qwen4Metal):
     """`Qwen4Metal` with the pack as its weight source (see the module docstring)."""
 
-    def __init__(self, folder=DEFAULT, hot_shards: int = 30, verbose: bool = True):
+    def __init__(self, folder=DEFAULT, hot_shards: int = 30, verbose: bool = True,
+                 xcache_mb: int | None = None):
         self.folder = pathlib.Path(folder)
         self.pack = Pack(folder)
         self.engram = EngramTable(folder, hot=hot_shards)
@@ -217,6 +251,15 @@ class PupsMetal(Qwen4Metal):
         self._emb_cache = {}
         self._ple_row_cache = {}
         self._exv = {}
+        # expert LRU cache (see _stage_experts); PUPS_XCACHE_MB=0 disables it
+        mb = int(os.environ.get("PUPS_XCACHE_MB", xcache_mb if xcache_mb is not None else 1536))
+        self.xcache_cap = max(mb, 0) << 20
+        self.xcache = collections.OrderedDict()
+        self.xcache_bytes = self.xcache_hit = self.xcache_miss = 0
+        self.xcache_qd = int(os.environ.get("PUPS_XCACHE_QD", 16))
+        self.xread_bytes = 0
+        self._xfile, self._xname, self._fds = {}, {}, {}
+        self._xpool = None
         self._alloc_state_pups()
         self._stage_roles(verbose)
         self._init_expert_buffers()
@@ -479,9 +522,123 @@ class PupsMetal(Qwen4Metal):
             self._exv[key] = tuple(v)
         return v
 
+    # -- expert LRU cache --------------------------------------------------
+    # 8 of 256 experts per layer, but consecutive tokens re-pick the same
+    # (layer, expert) pairs: 64 tokens of greedy decode touch 2,023 distinct
+    # pairs out of 20,480 picks (90.1% repeat, working set ~1.7 GB).  The pack
+    # lives on a USB SSD that delivers 0.37 GiB/s for these scattered reads, so
+    # a RAM copy of the hot expert bytes is what makes a token cheap: a hit is
+    # 849 KB of memmove (~0.04 ms) instead of ~7 ms of page-in.
+    #
+    # The miss path matters as much: the device curve (F_NOCACHE preadv on this
+    # volume) is 0.12 GiB/s for our 566 KiB records at queue depth 1, 0.56 at
+    # 256 KiB sequential, and ~1.0 GiB/s at QD 8-16 (10 Gbps link ceiling 1.20).
+    # Page-fault-driven mmap readahead runs at QD 1, i.e. the worst point of the
+    # curve, so misses go through `preadv` on a thread pool instead.
+    def _expert_file(self, l, proj, ext, p):
+        """(path, file offset) of part p of one expert tensor."""
+        key = (l, proj, ext, p)
+        got = self._xfile.get(key)
+        if got is None:
+            mm, off, _dt, _shape = self.pack.raw(
+                f"model.language_model.layers.{l}.mlp.experts.{proj}.{ext}")[p]
+            name = self._xname.get(id(mm))
+            if name is None:
+                name = next(n for n, (m, _s) in self.pack._files.items() if m is mm)
+                self._xname[id(mm)] = name
+            got = self._xfile[key] = (pathlib.Path(self.pack.folder) / name, off)
+        return got
+
+    def _fd(self, path):
+        """Read-only fd on an expert shard, F_NOCACHE, opened once per process."""
+        fd = self._fds.get(path)
+        if fd is None:
+            fd = os.open(path, os.O_RDONLY)
+            fcntl.fcntl(fd, F_NOCACHE, 1)       # device, not the page cache
+            old = self._fds.setdefault(path, fd)
+            if old != fd:
+                os.close(fd)
+                fd = old
+        return fd
+
+    @staticmethod
+    def _pread_exact(fd, off, n):
+        a = np.empty(n, np.uint8)
+        got = 0
+        while got < n:
+            r = os.preadv(fd, [a[got:].data], off + got)
+            if r <= 0:
+                raise IOError(f"short read at {off}+{got} ({got}/{n})")
+            got += r
+        return a
+
+    def _expert_reqs(self, l, e, proj):
+        """(part, [(ext, nbytes, offset)]) of one expert's three byte slices.
+
+        The three slices are exactly what `ExpertProj.stage` copies (same
+        offsets, same lengths), so `stage_slots` is bit-identical to `stage`.
+        """
+        K, rpe = (self.gu.K, self.gu.rpe) if proj == "gate_up_proj" else (self.dn.K, self.dn.rpe)
+        p, src = e >> 6, (e & 63) * rpe
+        base = src * K
+        return p, (("trits", (base % 5 + rpe * K + 4) // 5, base // 5),
+                   ("scale", (rpe * K) // 256 * 2, base // 256 * 2),
+                   ("ratio", (rpe * K) // 16, base // 16))
+
+    def _read_task(self, job):
+        """One pread of one slice; runs on the pool (see _stage_experts)."""
+        i, l, proj, p, ext, n, off = job
+        path, foff = self._expert_file(l, proj, ext, p)
+        return i, proj, ext, self._pread_exact(self._fd(path), foff + off, n)
+
+    def _cache_put(self, key, gu, dn):
+        ent = (gu, dn)
+        self.xcache[key] = ent
+        self.xcache_bytes += sum(a.nbytes for a in gu) + sum(a.nbytes for a in dn)
+        while self.xcache_bytes > self.xcache_cap and len(self.xcache) > 1:
+            _, old = self.xcache.popitem(last=False)
+            self.xcache_bytes -= sum(a.nbytes for a in old[0]) + sum(a.nbytes for a in old[1])
+        self.xcache_miss += 1
+        return ent
+
     def _stage_experts(self, l, sel):
-        rows = (self.gu.stage(self._expert_views(l, "gate_up_proj"), sel),
-                self.dn.stage(self._expert_views(l, "down_proj"), sel))
+        if not self.xcache_cap:                     # control mode: no cache
+            rows = (self.gu.stage(self._expert_views(l, "gate_up_proj"), sel),
+                    self.dn.stage(self._expert_views(l, "down_proj"), sel))
+            return rows
+        keys = [(l, int(e)) for e in sel]
+        ent = [self.xcache.pop(k, None) for k in keys]
+        miss = [i for i, x in enumerate(ent) if x is None]
+        for i, k in enumerate(keys):
+            if ent[i] is not None:
+                self.xcache[k] = ent[i]             # refresh recency
+                self.xcache_hit += 1
+        if miss:
+            # Every slice of every missing expert becomes one request, so the
+            # pool sees QD = 8 experts x 2 projections x 3 tensors = 48 and the
+            # device curve's ~1 GiB/s point instead of 6 serial preads per
+            # expert (~2 ms each).  The pool is created once: building one per
+            # layer costs more than the reads it schedules.
+            jobs = []
+            for i in miss:
+                l_, e = keys[i]
+                for proj in ("gate_up_proj", "down_proj"):
+                    p_, spans = self._expert_reqs(l_, e, proj)
+                    jobs += [(i, l_, proj, p_, ext, n, off) for ext, n, off in spans]
+            if self._xpool is None:
+                self._xpool = ThreadPoolExecutor(self.xcache_qd)
+            got = {}
+            for i, proj, ext, arr in self._xpool.map(self._read_task, jobs):
+                got.setdefault(i, {}).setdefault(proj, {})[ext] = arr
+                self.xread_bytes += arr.nbytes
+            for i in miss:
+                g = got[i]
+                ent[i] = self._cache_put(
+                    keys[i],
+                    tuple(g["gate_up_proj"][k] for k in ("trits", "scale", "ratio")),
+                    tuple(g["down_proj"][k] for k in ("trits", "scale", "ratio")))
+        rows = (self.gu.stage_slots([x[0] for x in ent], sel),
+                self.dn.stage_slots([x[1] for x in ent], sel))
         return rows
 
     def _moe_route_emit(self, l):

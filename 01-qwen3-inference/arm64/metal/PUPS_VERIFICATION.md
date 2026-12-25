@@ -2,19 +2,56 @@
 
 Model: `LoyalAI/Pack-of-Pups` (Qwen4-35B-A3B ternary MoE), run **directly from its packed files**
 (11 safetensors + 128 `lookup/*.tern`); `unpack.py` is never executed and no 112 GB bf16 folder is written.
-Hardware: Apple M4, 16 GiB, macOS (darwin 27.2.0). Engine: this repo's Metal kernels + `tools/pups/`.
+Hardware: Apple M4, 16 GiB, macOS (darwin 27.2.0). Pack on `/Volumes/data` (USB SSD, HFS+, 91 % full).
+Engine: this repo's Metal kernels + `tools/pups/`.
 
 Run everything from the repo root.
 
 | # | Criterion | Command | Target | Current | Status |
 |---|---|---|---|---|---|
-| C1 | Median per-token latency, 32-token greedy decode | `python3 -B tools/pups/bench_pups.py --compare /tmp/pups_s6_ref.json` | report | **244.3 ms/token** (load1 7.39, 1276 dispatches/token) | reported |
-| C2 | Tail latency over the same decode | same | report | not measured | not run |
+| C1 | Median per-token latency, steady-state greedy decode | `PUPS_XCACHE_MB=1536 python3 -B tools/pups/bench_pups.py` | report | **125–150 ms/token steady** (was 226 before the expert cache); cold first token 449 ms (was 1383) | reported |
+| C2 | Tail latency over the same decode | same | report | see "Steady state" below | reported |
 | C3 | Numerical parity with an independent numpy oracle (40 layers) | `python3 -B tools/pups/test_pups_host.py` | argmax equal; logits ≤1e-4 | **argmax 96932 == 96932; max\|Δ\|=1.81e-5 (rel 1.58e-6); per-layer residual ≤5.19e-6** | met |
 | C4 | Decode is exact vs the oracle's greedy chain | same + `bench_pups.py --compare` | identical ids | **4-token chain `[96932,14981,1698,660]` equal; 32-token chain equal** | met |
-| C5 | Byte reconciliation against the streaming ceiling | `test_pups_host.py` staging report | ≥75 % of 80 GB/s | **≈2.5 GB/token, 10.2 GB/s = 13 %** (dispatch-bound, not bandwidth-bound) | not met |
+| C5 | Byte reconciliation against the streaming ceiling | `test_pups_host.py` staging report + `/tmp/ledger.py` | ≥75 % of 80 GB/s | **2.57 GiB/token; 33 GiB/s effective in the GPU phase = 41 %**; expert bytes 261 MiB/token from device at ~1.0 GiB/s (QD 16) | not met |
 | C6 | No swap pressure during the decode | `test_pups_host.py` (F gate) | `Swapouts` delta == 0 | **+0** (idle control on this host measured +163,040 → system-wide counters are not gated) | met |
-| C7 | Memory stays inside the budget | same (F gate) | resident ≤14.0 GiB | **4.79 GiB peak** (staged 4.03) | met |
+| C7 | Memory stays inside the budget | same (F gate) | resident ≤14.0 GiB | **4.79 GiB peak** (staged 4.03); + expert cache 1.06 GiB at steady state | met |
+| C8 | The expert cache is semantically invisible | `PUPS_XCACHE_MB=0` vs `1536` on the same token | identical logits | **max\|Δ\| = 0.0, identical bits** | met |
+
+## The storage tier (measured 2026-12-26)
+
+The decode is **not dispatch-bound** (the earlier C5 note was wrong): the host phase is
+dominated by expert bytes coming off a USB SSD, and the device curve explains why.
+
+Device read curve, `F_NOCACHE` preadv on `experts-00004-of-00004.safetensors`, cold offsets:
+
+| request size | QD 1 | QD 8 | QD 32 |
+|---|---|---|---|
+| 4 KiB | 0.05 GiB/s | | |
+| 64 KiB | 0.23 | | |
+| 256 KiB | 0.56 | | 1.14 |
+| 1 MiB | 0.85 | | **1.20** |
+| 16 MiB | 1.05 | | |
+| **our 566 KiB records, random stride** | **0.12** | **0.98** | |
+
+So the link ceiling is ~1.2 GiB/s (10 Gbps USB) and our access pattern (random 566 KiB
+records) at queue depth 1 runs at **0.12 GiB/s — the worst point of the curve**. The
+page-fault-driven mmap path is exactly that: QD 1. Parallel `preadv` at QD 8–16 recovers
+~8× on the same bytes.
+
+**Routing reuse** (64-token greedy chain on the gate prompt): 20,480 (layer, expert) picks
+contain only 2,023 distinct pairs → **90.1 % repeat**, working set ~1.7 GB. LRU simulation:
+512 MiB → 79.6 %, 1 GiB → 88.9 %, 2 GiB → 90.1 %.
+
+**Byte ledger per token** (`/tmp/ledger.py`, staged roles):
+
+| consumer | bytes/token |
+|---|---:|
+| lm_head (global) | 515.3 MiB |
+| other global roles | 51.5 MiB |
+| per-layer dense roles (40 layers) | 1808.1 MiB |
+| 8 experts × 40 layers (slot buffers) | 261.2 MiB |
+| **total** | **2.57 GiB** |
 
 ## What each criterion proves
 
@@ -23,16 +60,46 @@ Run everything from the repo root.
   `Pack.tensor()` (8-bit, Engram shard, expert both widths, native: `max_abs_diff = 0.0`, S1 gate).
   So C3/C4 are two independent code paths over the same packed bytes, not the same code twice.
   The 40-layer run also checks the MoE routing: **40/40 layers pick the same top-8 experts**.
-- **C5** — bytes are the dense staged roles (2.32 GiB) plus 8 experts/layer plus the Engram rows touched.
-  244 ms/token for ~2.5 GB is 10.2 GB/s, i.e. 13 % of this GPU's measured streaming ceiling: the host is
-  **dispatch/latency bound** (1276 dispatches/token), which is where the next optimization belongs.
+- **C5** — 2.57 GiB/token in ~78 ms of GPU phase is 33 GiB/s, 41 % of the measured ceiling. The gap is
+  80 route→gather command-buffer round trips per token and the per-token kernel mix, not the device.
+  The device side is now 90 % served from the host LRU (see below).
 - **C6/C7** — `vm_stat` is system-wide, so the gate only uses what is attributable: resident set and a zero
   `Swapouts` delta. The other counters are reported with two idle controls; on this shared host an idle
   window itself moved `Swapouts=+163040`, so a strict zero is not attributable to this process.
+- **C8** — the expert cache sits in front of the math: a hit and a miss must produce the same bytes.
+  Comparing `PUPS_XCACHE_MB=0` (mmap path) with `1536` on the same token gives identical logits.
+
+## Expert cache (tools/pups/pups_host.py)
+
+- `(layer, expert)` → the 6 byte slices the streaming kernels consume (`gate_up` trits/scale/ratio,
+  `down` trits/scale/ratio), stored in an `OrderedDict` LRU keyed by recency; capacity
+  `PUPS_XCACHE_MB` (default 1536), `0` = off (mmap control path).
+- **Miss** = one `preadv` per slice, all slices of all missing experts flattened into one request list
+  (8 experts × 2 projections × 3 tensors = 48 requests) and issued on a persistent 16-thread pool
+  (`PUPS_XCACHE_QD`) with `F_NOCACHE` — the device curve's ~1 GiB/s point instead of 6 serial preads
+  per expert. The pool is created once; building one per layer cost ~45 ms/token.
+- **Hit** = 849 KiB of memmove into the existing slot buffers (26 GiB/s), kernels unchanged.
+- Phase profile, steady state (per token): flush/sync 75–81 ms, staging 44–68 ms, encode 4–24 ms,
+  total 125–150 ms. Before the cache: staging 224–604 ms, flush 85–90 ms, total 226–700 ms.
+
+## Steady state (16-token chain, `PUPS_XCACHE_MB=1536`)
+
+| token | ms | hit % | device read |
+|---:|---:|---:|---:|
+| 1 | 706 | 38.4 | 159.8 MiB |
+| 4 | 362 | 75.6 | 63.3 |
+| 8 | 302 | 84.4 | 40.5 |
+| 12 | 201 | 83.8 | 42.2 |
+| 16 | 165 | 92.8 | 18.7 |
+| **p50 (tokens 2–16)** | **192** | | |
+
+Steady state after 16 tokens: cache 1.06 GiB, 1,344 entries.
 
 ## Not covered
 
 - MTP / speculative decoding: the pack ships no MTP tensors, so decode is plain single-token greedy.
-- Tail latency (C2), thermal soak, and the 32-token reference under load: the numpy reference costs
-  ~112 s/token, so it is run once and cached (`/tmp/pups_s6_ref.json`).
+- Tail latency (C2) over a long chain, thermal soak, and the 32-token reference under load: the numpy
+  reference costs ~112 s/token, so it is run once and cached (`/tmp/pups_s6_ref.json`).
 - Batched prefill: prefill is a loop of single-token steps.
+- APFS vs HFS+ on the same enclosure (needs a volume/disk image — a write to the external disk).
+- Speculative prefetch of the next token's experts (measured reuse suggests it is worth a bet).

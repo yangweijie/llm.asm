@@ -458,6 +458,27 @@ w[j]     = trit_j * max(scale_r, 1e-8)
 3. **专家稀疏读**：每 part `54,421,095 B` 覆盖 64 个专家，`850,330 B/专家`；top-8 × 40 层 ≈ `0.253 GiB/token`。若按整 part 读，超几何期望命中 `3.614` part/层 → ≈ `7.868 GB/token`（禁止）。`.tern` 的 scale 为奇字节，只读行时亦须 `.copy()` 后再解释 `<f2`。
 4. **小元数据常驻**：`levels[4]`、`signs[512/2048/4096]`、`rotation[512,512]` 与 safetensors 头索引常驻小 buffer，避免逐 token 重建。
 
+### 5.4 存储层级实测与专家 LRU（2026-12-26，已实现于 `tools/pups/pups_host.py`）
+
+**设备读曲线**（`F_NOCACHE` + `preadv`，`experts-00004-of-00004.safetensors`，冷偏移；卷为 USB SSD、HFS+、91 % 满）：
+
+| 请求大小 | QD 1 | QD 32 |
+|---|---|---|
+| 4 KiB | 0.05 GiB/s | |
+| 64 KiB | 0.23 | |
+| 256 KiB | 0.56 | 1.14 |
+| 1 MiB | 0.85 | **1.20**（10 Gbps 链路上限） |
+| 16 MiB | 1.05 | |
+| **我们的 566 KiB 随机记录** | **0.12** | QD 8 → 0.98，QD 16 → 1.01 |
+
+结论：mmap 缺页驱动的 readahead 等价于 QD 1，正好落在曲线最差点（0.12 GiB/s）；同一批字节在 QD 8–16 下快约 8×。**不要用 mmap 做冷读**。
+
+**路由复用**（64 token 贪心链）：20,480 次 (layer, expert) 选择只有 2,023 个不同对 → 重复率 90.1 %，工作集 ≈1.7 GB。LRU 模拟：512 MiB → 79.6 %，1 GiB → 88.9 %，2 GiB → 90.1 %。
+
+**每 token 字节账本**：lm_head 515.3 MiB（全局）+ 其他全局 51.5 + 每层稠密 1808.1（40 层）+ 专家槽 261.2 = **2.57 GiB/token**。
+
+**实现**：`(layer, expert)` → 6 个字节切片（gate_up/down × trits/scale/ratio）存 `OrderedDict` LRU，容量 `PUPS_XCACHE_MB`（默认 1536，0 关闭即走 mmap 对照路径）。命中 = 849 KiB memmove 进既有槽缓冲（26 GiB/s），内核不变；未命中 = 该层所有缺失专家的 48 个切片展平成一个请求列表，交给常驻 16 线程池（`PUPS_XCACHE_QD`）并行 `preadv`。效果：稳态 226 → 125–150 ms/token；冷启动首 token 1383 → 449 ms；`PUPS_XCACHE_MB=0` 与 `1536` 的 logits 逐位相同。
+
 ---
 
 ## ⑥ 分阶段实现计划（每阶段一个可独立运行的门）
