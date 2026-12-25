@@ -43,6 +43,17 @@ page-fault-driven mmap path is exactly that: QD 1. Parallel `preadv` at QD 8–1
 contain only 2,023 distinct pairs → **90.1 % repeat**, working set ~1.7 GB. LRU simulation:
 512 MiB → 79.6 %, 1 GiB → 88.9 %, 2 GiB → 90.1 %.
 
+**Working set over 3 text types × 512 tokens** (cache persists across prompts, `PUPS_XCACHE_MB=4096`):
+
+| text | hit rate | p50 (last half) | p95 | cache |
+|---|---:|---:|---:|---:|
+| prose | 98.5 % | 109.3 ms | 123.8 | 3.17 GiB / 4,002 entries |
+| code | 99.4 % | 106.8 ms | 125.3 | 4.00 GiB / 5,050 (at cap) |
+| repetitive | 99.3 % | 125.3 ms | 152.7 | 4.00 GiB / 5,050 (at cap) |
+
+The hit rate holds at ≥98.5 % across text types and well past the 64-token window; the 4 GiB cache
+fills to its cap on code/repetitive text and keeps 99 % because evicted entries are re-picked rarely.
+
 **Device counter reconciliation** (`python3 -B tools/pups/prof_storage.py reconcile`):
 over a 64-token decode, `iostat -Id disk6` reports **1866.9 MB** read while we requested
 **1752.5 MB** → **amplification 1.07×** (27.8 MiB/token from the device vs 26.1 MiB requested).
