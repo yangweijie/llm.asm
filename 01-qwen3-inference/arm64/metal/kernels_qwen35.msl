@@ -1,0 +1,334 @@
+// Qwen3.5 / Ternary-Bonsai-2-4B specific Metal kernels.
+// Compile by concatenating kernels_qwen4.msl + kernels_qwen35.msl into one
+// newLibraryWithSource: call; q4_sigmoid comes from kernels_qwen4.msl.
+#pragma clang fp reassociate(off)
+#pragma clang fp contract(off)
+// Prism Hadamard activation transform on one 512-element block per threadgroup.
+//   inverse == 0, perm == 0: out = H(signs * x)     (folded-weight forward)
+//   inverse != 0:            out = signs * (H x)    (tied-embedding inverse)
+//   perm    != 0:            out = H(signs * PERM_GDN(x))  (ssm_out input)
+// H[r][c] = (-1)^popcount(r & c) / sqrt(512), natural order, symmetric.
+// PERM_GDN: [hd=128, nk=16, rep=2] -> [hd=128, rep=2, nk=16].
+// Dispatch: grid = n/512, threads = 512.
+kernel void q35_fwht_sign(
+    device const float *x [[buffer(0)]],
+    device const float *signs [[buffer(1)]],
+    device float *out [[buffer(2)]],
+    constant uint &n [[buffer(3)]],
+    constant uint &inverse [[buffer(4)]],
+    constant uint &perm [[buffer(5)]],
+    uint blk [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]) {
+    if (tid >= 256u || blk * 512u >= n) return;
+    uint base = blk * 512u;
+    uint idx = base + tid;
+    float v;
+    if (perm != 0u) {
+        uint hd = idx & 127u;
+        uint q = idx >> 7;
+        uint nk = q >> 1;
+        uint rep = q & 1u;
+        v = x[hd + 128u * (nk + 16u * rep)] * signs[idx];
+    } else if (inverse != 0u) {
+        v = x[idx];
+    } else {
+        v = x[idx] * signs[idx];
+    }
+    float v2;
+    if (inverse != 0u) v2 = x[base + tid + 256u];
+    else if (perm != 0u) {
+        uint idx2 = idx + 256u;
+        uint hd = idx2 & 127u;
+        uint q = idx2 >> 7;
+        uint nk = q >> 1;
+        uint rep = q & 1u;
+        v2 = x[hd + 128u * (nk + 16u * rep)] * signs[idx2];
+    } else v2 = x[base + tid + 256u] * signs[base + tid + 256u];
+    v *= 0.044194173824159216f;
+    v2 *= 0.044194173824159216f;
+    threadgroup float tmp[512];
+    tmp[tid] = v;
+    tmp[tid + 256u] = v2;
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint stride = 1u; stride < 256u; stride <<= 1u) {
+        uint partner = tid ^ stride;
+        if (tid < partner) {
+            float a = tmp[tid], b = tmp[partner];
+            tmp[tid] = a + b;
+            tmp[partner] = a - b;
+            float a2 = tmp[tid + 256u], b2 = tmp[partner + 256u];
+            tmp[tid + 256u] = a2 + b2;
+            tmp[partner + 256u] = a2 - b2;
+        }
+        if (stride < 16u) simdgroup_barrier(mem_flags::mem_threadgroup);
+        else threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    float r0 = tmp[tid], r1 = tmp[tid + 256u];
+    float o0 = r0 + r1, o1 = r0 - r1;
+    if (inverse != 0u) {
+        out[idx] = o0 * signs[idx];
+        out[idx + 256u] = o1 * signs[idx + 256u];
+    } else {
+        out[idx] = o0;
+        out[idx + 256u] = o1;
+    }
+}
+
+kernel void q35_gdn_norm_gate(
+    device const float *x [[buffer(0)]],
+    device const float *w [[buffer(1)]],
+    device float *o [[buffer(2)]],
+    device const float *z [[buffer(3)]],
+    constant uint &n [[buffer(4)]],
+    constant float &eps [[buffer(5)]],
+    uint r [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_threadgroup]]) {
+    device const float *a = x + r * n;
+    device float *ya = o + r * n;
+    device const float *za = z + r * n;
+    float sa = 0.0f;
+    for (uint i = lane; i < n; i += 32u) sa = fma(a[i], a[i], sa);
+    float ia = 1.0f / sqrt(simd_sum(sa) / float(n) + eps);
+    for (uint i = lane; i < n; i += 32u) {
+        float zv = za[i];
+        ya[i] = ((a[i] * ia) * w[i]) * (zv * q4_sigmoid(zv));
+    }
+}
+// PTQ1_0 (dtype 143) GEMV with 32 lanes cooperating on one output row.
+// Each lane decodes whole 128-value sub-blocks branchlessly and multiplies by
+// the f16 block scale; simd_sum reduces the row. Grid = (rows,1,1), threads = 32.
+kernel void q35_gemv_ptq1_lut(
+    device const char *W [[buffer(0)]],
+    device const float *y [[buffer(1)]],
+    device float *dst [[buffer(2)]],
+    constant uint &K [[buffer(3)]],
+    constant uint &rows [[buffer(4)]],
+    uint3 tgpig [[threadgroup_position_in_grid]],
+    uint tiitg [[thread_index_in_threadgroup]],
+    uint tiisg [[thread_index_in_simdgroup]],
+    uint sgitg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup ushort lut[256];
+    threadgroup float sums[16];
+    for (uint i = tiitg; i < 256u; i += 128u) lut[i] = ptq1_0_lut[i];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint nb = K / 128u;
+    const uint rowb = nb * 28u;
+    const uint first_row = tgpig.x * 4u;
+    const int nrow_valid = int(rows) - int(first_row);
+    device const char *base = W + (uint64_t) first_row * rowb;
+    const short ix = short(tiisg / 8u);
+    const short it = short(tiisg % 8u);
+    const short nq = it >> 1;
+    const ushort mq = ushort(3u << (2u * uint(nq)));
+    const float sq = float(1u << (24 - 2 * int(nq)));
+    float c[16];
+    float sumf0 = 0.f, sumf1 = 0.f, sumf2 = 0.f, sumf3 = 0.f;
+    for (int ib = int(ix) + 4 * int(sgitg); ib < int(nb); ib += 16) {
+        device const float *yb = y + uint(ib) * 128u;
+        float sumy = 0.f;
+        for (short n = 0; n < 5; ++n) {
+            const float s = float(1u << (24 - 2 * int(n)));
+            const float v0 = yb[n * 16 + 2 * it + 0];
+            const float v1 = yb[n * 16 + 2 * it + 1];
+            const float v2 = yb[80 + n * 8 + it];
+            sumy += (v0 + v1) + v2;
+            c[2 * n + 0] = v0 * s;
+            c[2 * n + 1] = v1 * s;
+            c[10 + n] = v2 * s;
+        }
+        {
+            const float v = yb[120 + it];
+            sumy += v;
+            c[15] = v * sq;
+        }
+        const uint ob = uint(ib) * 28u;
+        for (short row = 0; row < 4; ++row) {
+            device const char *pb = base + (uint(min(int(row), nrow_valid - 1)) * rowb + ob);
+            const ushort b01 = *((device const ushort *) (pb + 2 * it));
+            const ushort b2p = *((device const ushort *) (pb + 16 + 2 * (it >> 1)));
+            const uint qx = *((device const uint *) (pb + 24));
+            const uint w01 = uint(lut[b01 & 0xFFu]) | (uint(lut[b01 >> 8]) << 16);
+            const ushort w2 = lut[(b2p >> (8 * uint(it & 1))) & 0xFFu];
+            const ushort wq = lut[(qx >> (8 * uint(it & 1))) & 0xFFu] & mq;
+            float acc = 0.f;
+            for (short n = 0; n < 5; ++n) {
+                const half2 h01 = as_type<half2>(w01 & (0x00030003u << (2 * uint(n))));
+                const half h2 = as_type<half>(ushort(w2 & (3u << (2 * uint(n)))));
+                acc = fma(float(h01[0]), c[2 * n + 0], acc);
+                acc = fma(float(h01[1]), c[2 * n + 1], acc);
+                acc = fma(float(h2), c[10 + n], acc);
+            }
+            acc = fma(float(as_type<half>(wq)), c[15], acc);
+            const float contrib = float(as_type<half>(ushort(qx >> 16))) * (acc - sumy);
+            if (row == 0) sumf0 += contrib;
+            else if (row == 1) sumf1 += contrib;
+            else if (row == 2) sumf2 += contrib;
+            else sumf3 += contrib;
+        }
+    }
+    const float t0 = simd_sum(sumf0), t1 = simd_sum(sumf1);
+    const float t2 = simd_sum(sumf2), t3 = simd_sum(sumf3);
+    if (tiisg == 0u) {
+        sums[sgitg * 4u + 0u] = t0; sums[sgitg * 4u + 1u] = t1;
+        sums[sgitg * 4u + 2u] = t2; sums[sgitg * 4u + 3u] = t3;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sgitg == 0u && tiisg < 4u && first_row + tiisg < rows) {
+        float t = 0.f;
+        for (uint s = 0; s < 4u; ++s) t += sums[s * 4u + tiisg];
+        dst[first_row + tiisg] = t;
+    }
+}
+// Vectorized F32 GEMV for the small ssm_beta / ssm_alpha projections
+// ([2560, 32] row-major): 32 lanes cooperate per output row, coalesced reads.
+// Grid = (rows, 1, 1), threads = (32, 1, 1).
+kernel void q35_gemv_f32(
+    device const float *W [[buffer(0)]],
+    device const float *x [[buffer(1)]],
+    device float *out [[buffer(2)]],
+    constant uint &K [[buffer(3)]],
+    uint r [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_threadgroup]]) {
+    device const float *w = W + r * K;
+    float acc = 0.0f;
+    for (uint i = lane; i < K; i += 32u) acc = fma(w[i], x[i], acc);
+    float t = simd_sum(acc);
+    if (lane == 0u) out[r] = t;
+}
+
+// Vectorized RMS * w for 2560-wide hidden states (32 lanes, coalesced).
+// Grid = (1, 1, 1), threads = (32, 1, 1).
+kernel void q35_rmsnorm_w(
+    device const float *x [[buffer(0)]],
+    device const float *w [[buffer(1)]],
+    device float *out [[buffer(2)]],
+    constant uint &n [[buffer(3)]],
+    constant float &eps [[buffer(4)]],
+    uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup float sp[4];
+    float s = 0.0f;
+    for (uint i = tid; i < n; i += 128u) s = fma(x[i], x[i], s);
+    float v = simd_sum(s);
+    if (tid < 128u) sp[tid >> 5] = v;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float inv = 1.0f / sqrt((sp[0] + sp[1] + sp[2] + sp[3]) / float(n) + eps);
+    for (uint i = tid; i < n; i += 128u) out[i] = (x[i] * inv) * w[i];
+}
+
+kernel void q35_add_rmsnorm_w(
+    device float *x [[buffer(0)]],
+    device const float *delta [[buffer(1)]],
+    device const float *w [[buffer(2)]],
+    device float *out [[buffer(3)]],
+    constant uint &n [[buffer(4)]],
+    constant float &eps [[buffer(5)]],
+    uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup float sp[4];
+    float s = 0.0f;
+    for (uint i = tid; i < n; i += 128u) {
+        float v = x[i] + delta[i];
+        x[i] = v;
+        s = fma(v, v, s);
+    }
+    float v = simd_sum(s);
+    if (tid < 128u) sp[tid >> 5] = v;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float inv = 1.0f / sqrt((sp[0] + sp[1] + sp[2] + sp[3]) / float(n) + eps);
+    for (uint i = tid; i < n; i += 128u) out[i] = (x[i] * inv) * w[i];
+}
+
+kernel void q35_silu_fwht(
+    device const float *g9 [[buffer(0)]],
+    device const float *u9 [[buffer(1)]],
+    device const float *signs [[buffer(2)]],
+    device float *out [[buffer(3)]],
+    uint blk [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]) {
+    uint base = blk * 512u;
+    uint idx = base + tid;
+    float v = (g9[idx] * q4_sigmoid(g9[idx])) * u9[idx] * signs[idx] * 0.044194173824159216f;
+    threadgroup float tmp[512];
+    tmp[tid] = v;
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint stride = 1u; stride < 512u; stride <<= 1u) {
+        uint partner = tid ^ stride;
+        if (tid < partner) {
+            float a = tmp[tid], b = tmp[partner];
+            tmp[tid] = a + b;
+            tmp[partner] = a - b;
+        }
+        if (stride < 16u) simdgroup_barrier(mem_flags::mem_threadgroup);
+        else threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    out[idx] = tmp[tid];
+}
+
+// Fused GDN output norm + silu(z) + PERM_GDN + FWD_4096 FWHT (saves two
+// dispatches per GDN layer). Grid = (8, 1, 1), threads = (512, 1, 1).
+kernel void q35_gdn_gate_fwd(
+    device const float *o [[buffer(0)]],
+    device const float *w [[buffer(1)]],
+    device const float *z [[buffer(2)]],
+    device const float *signs [[buffer(3)]],
+    device float *out [[buffer(4)]],
+    constant float &eps [[buffer(5)]],
+    uint blk [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]) {
+    uint base = blk * 512u;
+    uint idx = base + tid;
+    // Each 512-block of PERM_GDN output reads 4 x 128-strided spans of o/z.
+    uint hd = idx & 127u;
+    uint q = idx >> 7;
+    uint nk = q >> 1;
+    uint rep = q & 1u;
+    uint src = hd + 128u * (nk + 16u * rep);
+    uint head = src >> 7;
+    float ov = o[src];
+    // per-head RMS over 128 values (32 lanes of the simdgroup cover 4 values each)
+    uint lane = tid & 31u;
+    float s = 0.0f;
+    for (uint k = 0u; k < 4u; ++k) {
+        uint si = head * 128u + lane + 32u * k;
+        s = fma(o[si], o[si], s);
+    }
+    float inv = 1.0f / sqrt(simd_sum(s) / 128.0f + eps);
+    float zv = z[src];
+    float v = ((ov * inv) * w[hd]) * (zv * q4_sigmoid(zv)) * signs[idx] * 0.044194173824159216f;
+    threadgroup float tmp[512];
+    tmp[tid] = v;
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint stride = 1u; stride < 512u; stride <<= 1u) {
+        uint partner = tid ^ stride;
+        if (tid < partner) {
+            float a = tmp[tid], b = tmp[partner];
+            tmp[tid] = a + b;
+            tmp[partner] = a - b;
+        }
+        if (stride < 16u) simdgroup_barrier(mem_flags::mem_threadgroup);
+        else threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    out[idx] = tmp[tid];
+}
+
+kernel void q35_gemv_f32_ba(
+    device const float *Wb [[buffer(0)]],
+    device const float *Wa [[buffer(1)]],
+    device const float *x [[buffer(2)]],
+    device float *ba [[buffer(3)]],
+    constant uint &K [[buffer(4)]],
+    uint r [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_threadgroup]]) {
+    device const float *wb = Wb + r * K;
+    device const float *wa = Wa + r * K;
+    float sb = 0.0f, sa = 0.0f;
+    for (uint i = lane; i < K; i += 32u) {
+        float xv = x[i];
+        sb = fma(wb[i], xv, sb);
+        sa = fma(wa[i], xv, sa);
+    }
+    float tb = simd_sum(sb), ta = simd_sum(sa);
+    if (lane == 0u) {
+        ba[r] = tb;
+        ba[32u + r] = ta;
+    }
+}
