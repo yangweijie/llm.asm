@@ -5,6 +5,7 @@
     python3 -B tools/pups/prof_storage.py ledger       # per-token byte ledger by consumer
     python3 -B tools/pups/prof_storage.py reconcile    # device counter vs requested bytes
     python3 -B tools/pups/prof_storage.py phases       # flush / stage / encode split
+    python3 -B tools/pups/prof_storage.py kernels      # isolated GB/s of the big consumers
 
 Why these exist: the decode was once called dispatch-bound. It is not -- it is
 storage-bound, and each of these probes is the measurement that decides it.
@@ -206,6 +207,31 @@ def phases(n: int = 4, warm: int = 16):
               f"| disp {r['dispatches']}")
 
 
+def kernels(rep: int = 5):
+    """Isolated GB/s of the biggest per-token weight consumers (diagnostic only:
+    an isolated number may reject a kernel, not establish an in-chain win)."""
+    _, h = _host()
+    b = h.b
+    cases = [("lm_head    role2", 2, -1, b["x"], b["logits"], 248320, 2048),
+             ("qkvz       role35", 35, 0, b["x"], b["qkvz"], 12288, 2048),
+             ("attn_qg    role40", 40, 3, b["x"], b["qg"], 8192, 2048),
+             ("shexp_up   role16", 16, 0, b["x"], b["up"], 512, 2048),
+             ("shexp_down role17", 17, 0, b["gu"], b["sh"], 2048, 512)]
+    for name, role, layer, src, dst, rows, K in cases:
+        nbytes = h.roles[(role, 0 if layer < 0 else layer)].nbytes
+        h.gpu.begin()
+        h._gemv(role, layer, src, dst, rows, K)      # warm the pipeline
+        h._flush()
+        h.gpu.begin()
+        t0 = time.perf_counter()
+        for _ in range(rep):
+            h._gemv(role, layer, src, dst, rows, K)
+        h._flush()
+        per = (time.perf_counter() - t0) / rep
+        print(f"{name}: {nbytes/2**20:7.1f} MiB in {per*1e3:7.3f} ms = "
+              f"{nbytes/2**30/per:6.2f} GiB/s")
+
+
 def main():
     what = sys.argv[1] if len(sys.argv) > 1 else "phases"
     if what == "curve":
@@ -216,6 +242,8 @@ def main():
         reconcile(int(sys.argv[2]) if len(sys.argv) > 2 else 64)
     elif what == "phases":
         phases()
+    elif what == "kernels":
+        kernels()
     else:
         raise SystemExit(__doc__)
 

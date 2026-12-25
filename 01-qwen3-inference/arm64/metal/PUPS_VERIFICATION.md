@@ -54,6 +54,20 @@ contain only 2,023 distinct pairs → **90.1 % repeat**, working set ~1.7 GB. LR
 The hit rate holds at ≥98.5 % across text types and well past the 64-token window; the 4 GiB cache
 fills to its cap on code/repetitive text and keeps 99 % because evicted entries are re-picked rarely.
 
+**GPU phase** (`python3 -B tools/pups/prof_storage.py kernels`, isolated, diagnostic only):
+
+| consumer | bytes | GiB/s |
+|---|---:|---:|
+| lm_head (role 2) | 515.3 MiB | 67–70 |
+| qkvz (role 35) | 25.5 MiB | 50–61 |
+| attn_qg (role 40) | 17.0 MiB | 51–65 |
+| shared expert gate/up (role 16) | 1.1 MiB | 18–20 |
+| shared expert down (role 17) | 1.1 MiB | 5–21 (noisy) |
+
+The big GEMVs are near the ~80 GiB/s ceiling; the 1.1 MiB ones are latency-bound. The whole-token
+2.57 GiB in 65 ms (40 GiB/s) is therefore the same regime as the qwen4 engine's 39.7 GB/s pass —
+the remainder is small-kernel latency plus the 80 route→gather syncs (~13 ms).
+
 **Filesystem check (2026-12-26)**: an APFS sparse image on the same volume (one shard copied in) is
 **slower** than the HFS+ original — sequential 0.63 vs 1.05 GiB/s, QD16 random 0.46 vs 0.98. The image
 is one file whose blocks are HFS+ extents on a 91 %-full volume, so this is "APFS on freshly allocated
