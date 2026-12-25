@@ -39,6 +39,7 @@ T = max(计算时间, 必读字节 / 可达带宽) + dispatch 开销 + 串行关
 | 提高并行度（split-K / warp-per-row） | 系统已饱和、或单线程工作量翻数倍 | S5-E2 `qg` 孤立 `189.7→155.9 µs`，链内 `35.59 vs 35.60`；S5-E5 `q4_gemv2_split4k` 孤立 `1.27×`，链内 `36.06 vs 36.35`（+0.02 ms，3/6）；qwen35 32-lane 合作 GEMV 在 K=2560 上 `0.65×`（x 读取放大）。**孤立计时只能用于否决，不能用于确立。** |
 | 减少字节但增加单线程计算 | 1 线程/行、少数几行、4× FMAs | S5-E11 `eh_proj` 4-stream 融合少读 `14 MB`，链内 `+1.44%`（2/6 胜）；S2-E13 warp-per-row 小投影 discard |
 | 融合到过大的线程组 | 线程组内存挤占占用率 | qwen35 FWHT+matvec 融合：数值正确 `≤1.9e-7`，但因 `4×512` 线程组内存 + 7 次 barrier，lm_head `15.64 vs 0.40 ms`（`39×` 慢） |
+| 降低每 token 必读字节（多 token 共享权重验证） | 状态类内核（GDN 递推/注意力）随 token 数翻倍，吞掉权重字节减半的收益 | qwen35 字节账本 938,502,144 B/token（FFN 52.8%、GDN 23.5%、lm_head 14.8%）；n-gram 零权重草稿在散文上 n=2 匹配率 28.3%、总体接受率 16.5%，重复文本 66.9%/50.4%。两个 2-token 共享权重 GEMV 门：`lut2`（单 128 线程组算 2 token）lm_head 3.69→4.51 ms（0.82×，寄存器压力）；`lut2s`（2 simdgroup 各算 1 token 共享权重读）lm_head 4.13→3.08 ms（1.34×）、ffn_gate 0.90×，数值 ≤1.8e-7；但非 GEMV 5→10 ms 抵消收益，且需重写 2-token 状态内核与回滚 → 否决 |
 | 改变归约顺序的融合 | 深层递推会放大单层 1e-7 差异到全模型 logits 门之外 | qwen35 `q35_add_norm_fwd`（256 线程 10 元素/线程 RMS + 同序 FWHT，564→500 dispatch）：单层 vs 两步仅 `max|Δ|=7.15e-7`，但经 24 层 GDN 状态反馈后 19-id 末位 logits `max|Δ|=0.5086`（门 0.10），已回退。**门必须打在全模型 logits 上，不能只打单层** |
 | 融合到并行度不匹配的阶段 | 需要全组归约却只按通道切分 | qwen35 `q35_silu_fwht` / `q35_gdn_gate_fwd` 成功（两者都是 512 元素/线程组、同构 FWHT）；qwen4 S4-E19 `q4_row_dot` 2-block 展开 discard |
 | 增大每线程展开度 | 寄存器溢出 / 在途 load 不变反而串行 | S5-E3 8-block `hc_down` 赢（bit-exact，`53.5→44.7 µs`，4/4 胜），U=16 溢出回退；S4-E19 2-block `q4_row_dot` 输 |
