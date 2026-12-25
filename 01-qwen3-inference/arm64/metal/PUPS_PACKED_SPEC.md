@@ -477,6 +477,8 @@ w[j]     = trit_j * max(scale_r, 1e-8)
 
 **每 token 字节账本**：lm_head 515.3 MiB（全局）+ 其他全局 51.5 + 每层稠密 1808.1（40 层）+ 专家槽 261.2 = **2.57 GiB/token**。
 
+**文件系统对照**：同一卷上的 APFS 稀疏镜像（拷入一个分片）比 HFS+ 原文件**更慢**（顺序 0.63 vs 1.05 GiB/s，QD16 随机 0.46 vs 0.98）；镜像是 HFS+ 上的单个文件，所以这是「APFS + 新分配 extent」，不是真正的 APFS 分区，但足以说明 HFS+ 不是瓶颈。镜像已分离删除。
+
 **设备计数器对账**（`prof_storage.py reconcile`）：64 token 解码窗内 `iostat -Id disk6` 报 1866.9 MB，我们请求 1752.5 MB → 放大 **1.07×**（设备 27.8 MiB/token vs 请求 26.1 MiB）。
 
 **实现**：`(layer, expert)` → 6 个字节切片（gate_up/down × trits/scale/ratio）存 `OrderedDict` LRU，容量 `PUPS_XCACHE_MB`（默认 4096，0 关闭即走 mmap 对照路径）。命中 = 849 KiB memmove 进既有槽缓冲（26 GiB/s），内核不变；未命中 = 该层所有缺失专家的 48 个切片展平成一个请求列表，交给常驻 16 线程池（`PUPS_XCACHE_QD`）并行 `preadv`。效果：稳态 226 → 125–150 ms/token；冷启动首 token 1383 → 449 ms；`PUPS_XCACHE_MB=0` 与 `1536` 的 logits 逐位相同。

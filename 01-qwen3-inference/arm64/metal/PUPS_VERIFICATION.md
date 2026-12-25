@@ -54,6 +54,12 @@ contain only 2,023 distinct pairs → **90.1 % repeat**, working set ~1.7 GB. LR
 The hit rate holds at ≥98.5 % across text types and well past the 64-token window; the 4 GiB cache
 fills to its cap on code/repetitive text and keeps 99 % because evicted entries are re-picked rarely.
 
+**Filesystem check (2026-12-26)**: an APFS sparse image on the same volume (one shard copied in) is
+**slower** than the HFS+ original — sequential 0.63 vs 1.05 GiB/s, QD16 random 0.46 vs 0.98. The image
+is one file whose blocks are HFS+ extents on a 91 %-full volume, so this is "APFS on freshly allocated
+extents", not a real APFS partition; either way HFS+ is not the bottleneck. The image was detached and
+deleted (volume back to 182 GiB free).
+
 **Device counter reconciliation** (`python3 -B tools/pups/prof_storage.py reconcile`):
 over a 64-token decode, `iostat -Id disk6` reports **1866.9 MB** read while we requested
 **1752.5 MB** → **amplification 1.07×** (27.8 MiB/token from the device vs 26.1 MiB requested).
