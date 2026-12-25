@@ -43,7 +43,13 @@ page-fault-driven mmap path is exactly that: QD 1. Parallel `preadv` at QD 8–1
 contain only 2,023 distinct pairs → **90.1 % repeat**, working set ~1.7 GB. LRU simulation:
 512 MiB → 79.6 %, 1 GiB → 88.9 %, 2 GiB → 90.1 %.
 
-**Byte ledger per token** (`/tmp/ledger.py`, staged roles):
+**Device counter reconciliation** (`python3 -B tools/pups/prof_storage.py reconcile`):
+over a 64-token decode, `iostat -Id disk6` reports **1866.9 MB** read while we requested
+**1752.5 MB** → **amplification 1.07×** (27.8 MiB/token from the device vs 26.1 MiB requested).
+The `F_NOCACHE` preadv path has essentially no read amplification; the page-fault mmap path was
+what turned 566 KiB records into a QD-1 stream.
+
+**Byte ledger per token** (`python3 -B tools/pups/prof_storage.py ledger`, staged roles):
 
 | consumer | bytes/token |
 |---|---:|
