@@ -350,7 +350,7 @@ w[j]     = trit_j * max(scale_r, 1e-8)
 | 词表 / eps / theta | `vocab_size=248320`、`eps=1e-6`、`theta=1e7` | 248320 / 1e-6 / 1e7 | 一致 |
 | Engram 表 | 128 × 1,250,028 × 128 三值 | role6 dtype20(IQ4_NL) dims `(128,160003584)` = `20,480,458,752` 元素（= 128×160,003,584） | 同一张表；抽样 `.tern` 000/001/127 首行与 GGUF 对应行相关度 0.91/0.90/0.90，错行 ≈0 |
 | 上下文上限 | `max_position_embeddings=1048576`（`D/config.json:76`） | `CTX=4096`（`qwen4_host.py:35`、`q4exp_model.S:29-36`） | **不同**：不解包路径须明确 CTX 上限或扩 QSA/GDN 缓存 |
-| MTP 草稿头 | `config` 声明 `mtp_num_hidden_layers=1`，但 `pack.json` 无任何 `mtp/nextn/layers.40` 键 | roles 70..75（`qwen4_host.py:1311-1355`） | **缺失**：`_mtp_draft/generate_mtp/forward2` 无法仅凭 pack 运行，须改单 token 贪心或另取 GGUF 权重 |
+| MTP 草稿头 | `config` 声明 `mtp_num_hidden_layers=1`，但 `pack.json` 无任何 `mtp/nextn/layers.40` 键 | roles 70..75（`qwen4_host.py:1311-1355`） | **缺失**，已从本地 q4idx layer 40 提取到 `<pack>/mtp/`（464.2 MiB / 30 张量 / sha256 `bc2406f4...`，逐字节核对 PASS）：roles 10-17 router+shared+256 experts、20-25 HC、40-45 attention、50-53 indexer、70-75 norm/eh_proj/hc |
 | Vision | `config.json:128-143` 有 `vision_config`，但权重键 0 命中 | 引擎无 vision 路径 | pack 不含 vision |
 
 ### 3.2 逻辑名 → q4idx role 映射差异表

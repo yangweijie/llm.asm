@@ -145,6 +145,18 @@ nothing: the working set plateaus at 2.5 GiB for this prompt. Default is therefo
 
 Steady state after 16 tokens: cache 1.06 GiB, 1,344 entries.
 
+## MTP head (extracted 2026-12-26)
+
+The pack ships no MTP tensors. The local base model (`models/qwen4-35b-a3b/UD-IQ1_S`) carries the
+head as q4idx **layer 40**; `tools/pups/extract_mtp.py` copies its 30 tensors verbatim into
+`<pack>/mtp/` (464.2 MiB, sha256 `bc2406f46f44da0f...`, byte-for-byte verify PASS). 93 % of the head
+is the three expert projections (432 MiB, IQ1_S); the rest is attention/indexer/HC/norms/eh_proj.
+
+Ternary-ising it would save 224 MiB (464 → 240 MiB) but the head fits in RAM as-is, the IQ1_S
+kernels already exist in the engine, and the draft head's precision directly sets the acceptance
+rate — so it is not worth it. The draft head only decides how many tokens a verify pass accepts, so
+a precision difference against the ternary trunk costs acceptance, never correctness.
+
 ## Not covered
 
 - MTP / speculative decoding: the pack ships no MTP tensors, so decode is plain single-token greedy.
