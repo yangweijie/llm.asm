@@ -45,6 +45,53 @@ SHARDS = ("Qwen4-35B-A3B-UD-IQ1_S-00001-of-00002.gguf",
           "Qwen4-35B-A3B-UD-IQ1_S-00002-of-00002.gguf")
 
 
+def gguf_data_start(path):
+    """Byte offset of the tensor data in a GGUF file (header + KV + infos, aligned)."""
+    with open(path, "rb") as f:
+        buf = f.read(64 << 20)          # header + KV + tensor infos fit easily
+    magic, ver, n_tensors, n_kv = struct.unpack_from("<IIQQ", buf, 0)
+    if magic != 0x46554747:
+        raise ValueError(f"{path}: not a GGUF file")
+    pos = 24
+    align = 32
+    sizes = {0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1, 10: 8, 11: 8, 12: 8}
+
+    def rd_str(p):
+        n = struct.unpack_from("<Q", buf, p)[0]
+        return buf[p + 8:p + 8 + n].decode("utf-8", "replace"), p + 8 + n
+
+    for _ in range(n_kv):
+        key, pos = rd_str(pos)
+        vt = struct.unpack_from("<I", buf, pos)[0]
+        pos += 4
+        if vt == 8:
+            n = struct.unpack_from("<Q", buf, pos)[0]
+            pos += 8
+            val = buf[pos:pos + n]
+            pos += n
+        elif vt == 9:
+            et, cnt = struct.unpack_from("<IQ", buf, pos)
+            pos += 12
+            for _ in range(cnt):
+                if et == 8:
+                    n = struct.unpack_from("<Q", buf, pos)[0]
+                    pos += 8 + n
+                elif et == 9:
+                    raise ValueError("nested array in GGUF metadata")
+                else:
+                    pos += sizes[et]
+        else:
+            val = buf[pos:pos + sizes[vt]]
+            pos += sizes[vt]
+        if key == "general.alignment":
+            align = struct.unpack_from("<I", val)[0]
+    for _ in range(n_tensors):
+        _name, pos = rd_str(pos)
+        n_dims = struct.unpack_from("<I", buf, pos)[0]
+        pos += 4 + 8 * n_dims + 4 + 8
+    return (pos + align - 1) // align * align
+
+
 def tensor_nbytes(dtype, dims):
     """Bytes of one q4idx tensor: prod(dims) / block_vals * block_bytes."""
     numel = 1
@@ -79,10 +126,12 @@ def main():
     rows.sort()
     print(f"{len(rows)} tensors at layer {LAYER} (MTP head)")
 
-    shards = []
+    shards, data_start = [], []
     for name in SHARDS:
         fh = open(src / name, "rb")
         shards.append(mmap.mmap(fh.fileno(), 0, access=mmap.ACCESS_READ))
+        data_start.append(gguf_data_start(src / name))
+        print(f"{name}: data_start {data_start[-1]}")
 
     out.mkdir(parents=True, exist_ok=True)
     index = {"format": "q4idx-mtp-v1", "layer": LAYER,
@@ -94,7 +143,7 @@ def main():
     with open(out / "mtp.bin", "wb") as bin_f:
         for role, layer, dtype, dims, fid, off in rows:
             n = tensor_nbytes(dtype, dims)
-            blob = shards[fid][off:off + n]
+            blob = shards[fid][data_start[fid] + off:data_start[fid] + off + n]
             if len(blob) != n:
                 raise IOError(f"role {role}: short read {len(blob)} != {n}")
             bin_f.write(blob)
@@ -102,7 +151,8 @@ def main():
             index["tensors"].append({
                 "role": role, "layer": layer, "dtype": dtype,
                 "dims": list(dims), "offset": off_out, "nbytes": n,
-                "source": {"shard": SHARDS[fid], "offset": off},
+                "source": {"shard": SHARDS[fid], "offset": off,
+                           "file_offset": data_start[fid] + off},
                 "sha256": hashlib.sha256(blob).hexdigest(),
             })
             off_out += n
@@ -117,8 +167,8 @@ def main():
         got = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)
         for t in index["tensors"]:
             a = got[t["offset"]:t["offset"] + t["nbytes"]]
-            b = shards[0 if t["source"]["shard"] == SHARDS[0] else 1][
-                t["source"]["offset"]:t["source"]["offset"] + t["nbytes"]]
+            fo = t["source"]["file_offset"]
+            b = shards[0 if t["source"]["shard"] == SHARDS[0] else 1][fo:fo + t["nbytes"]]
             if a != b:
                 ok = False
                 print(f"MISMATCH role {t['role']}")

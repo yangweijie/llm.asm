@@ -49,6 +49,7 @@ import collections
 import ctypes
 import fcntl
 import json
+import mmap
 import os
 import pathlib
 import sys
@@ -259,10 +260,14 @@ class PupsMetal(Qwen4Metal):
         self.xcache_qd = int(os.environ.get("PUPS_XCACHE_QD", 16))
         self.xread_bytes = 0
         self._xfile, self._xname, self._fds = {}, {}, {}
+        self.mtp_roles = {}
+        self.mtp_bytes = 0
         self._xpool = None
         self._alloc_state_pups()
         self._stage_roles(verbose)
         self._init_expert_buffers()
+        if (pathlib.Path(self.folder) / "mtp" / "mtp.bin").exists():
+            self._load_mtp()
         self._ndisp = 0
 
     # -- GPU state ---------------------------------------------------------
@@ -301,6 +306,10 @@ class PupsMetal(Qwen4Metal):
             "kcache": (4, q4h.NQSA * CTX * 2 * 256), "vcache": (4, q4h.NQSA * CTX * 2 * 256),
             "ikr_hist": (4, q4h.NQSA * CTX * 128), "ip": (4, q4h.NQSA * q4h.NB * 512),
             "logits": (4, 248320), "am_idx": (4, 4),
+            # MTP (nextn) draft head scratch: e/e2/h2, the 4-stream eh_proj
+            # output, the draft residual and its logits (qwen4_host.py:445-448)
+            "e": (4, 2048), "e2": (4, 2048), "h2": (4, 8192),
+            "mtp_eh": (4, 4 * 4096), "mtp_R": (4, 8192), "mtp_logits": (4, 248320),
         }
         self._spec = spec
         self.b = {k: mk(it * n) for k, (it, n) in spec.items()}
@@ -383,16 +392,25 @@ class PupsMetal(Qwen4Metal):
                     pass
         return dropped
 
+    def _role(self, role, layer):
+        """A staged pack role, or the MTP head's layer-40 tensor (second source)."""
+        key = (role, 0 if layer < 0 else layer)
+        r = self.roles.get(key)
+        if r is None:
+            r = self.mtp_roles.get(key)
+        if r is None:
+            raise KeyError(f"role {role} layer {layer} not staged")
+        return r
+
     def _t(self, role, layer):
-        r = self.roles[(role, 0 if layer < 0 else layer)]
+        r = self._role(role, layer)
         return (r.dtype, (r.K, r.rows, 1, 1), 0, 0)
 
     def _wbuf(self, role, layer):
-        return (self.roles[(role, 0 if layer < 0 else layer)].buf, 0)
+        return (self._role(role, layer).buf, 0)
 
     def _tensor_bytes(self, role, layer):
-        r = self.roles[(role, 0 if layer < 0 else layer)]
-        return r.nbytes
+        return self._role(role, layer).nbytes
 
     # -- token-dependent inputs -------------------------------------------
     def _q8_rows(self, key, r0, n):
@@ -428,6 +446,38 @@ class PupsMetal(Qwen4Metal):
                 self._ple_row_cache.clear()
             self._ple_row_cache[r] = e
         return e
+
+    # -- MTP (nextn) draft head -------------------------------------------
+    # The pack has no MTP tensors; `mtp/mtp.bin` next to the pack holds the base
+    # model's layer-40 head (30 tensors, IQ1_S + F32/BF16, extracted by
+    # tools/pups/extract_mtp.py).  It is a second weight source, addressed with
+    # layer 40 through `_role`.
+    def _load_mtp(self):
+        import json as _json
+        mdir = pathlib.Path(self.folder) / "mtp"
+        idx = _json.loads((mdir / "mtp_index.json").read_text())
+        f = open(mdir / "mtp.bin", "rb")
+        self._mtp_file = f
+        mm = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)
+        total = 0
+        for t in idx["tensors"]:
+            off, n = t["offset"], t["nbytes"]
+            arr = np.frombuffer(mm, np.uint8, n, offset=off)
+            buf, _ = _new_buffer(self.gpu, n)
+            _upload(self.gpu, q4h._send(buf, "contents", c_void_p, []), arr)
+            dims = [d for d in t["dims"] if d]
+            K = int(dims[0])
+            rows = int(np.prod(dims[1:])) if len(dims) > 1 else 1
+            self.mtp_roles[(t["role"], 40)] = Role(int(t["dtype"]), rows, K, buf, n)
+            total += n
+        self.mtp_bytes = total
+
+    def mtp_draft(self, res_np, tok, pos):
+        """One draft step: the token the MTP head predicts after `tok` at `pos`."""
+        self.gpu.upload(self.b["mtp_R"], np.asarray(res_np, np.float32))
+        self._mtp_draft_encode(self.b["mtp_R"], int(tok), int(pos), argmax_only=True)
+        self.gpu.commit()
+        return int(np.frombuffer(self.gpu.read(self.b["am_idx"], 4), np.uint32)[0])
 
     # -- PLE (only the conv weight handling differs) -----------------------
     def _ple(self, l):
