@@ -252,7 +252,7 @@ class PupsMetal(Qwen4Metal):
         self._ple_row_cache = {}
         self._exv = {}
         # expert LRU cache (see _stage_experts); PUPS_XCACHE_MB=0 disables it
-        mb = int(os.environ.get("PUPS_XCACHE_MB", xcache_mb if xcache_mb is not None else 1536))
+        mb = int(os.environ.get("PUPS_XCACHE_MB", xcache_mb if xcache_mb is not None else 4096))
         self.xcache_cap = max(mb, 0) << 20
         self.xcache = collections.OrderedDict()
         self.xcache_bytes = self.xcache_hit = self.xcache_miss = 0

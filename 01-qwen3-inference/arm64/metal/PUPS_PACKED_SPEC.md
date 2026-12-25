@@ -477,9 +477,9 @@ w[j]     = trit_j * max(scale_r, 1e-8)
 
 **每 token 字节账本**：lm_head 515.3 MiB（全局）+ 其他全局 51.5 + 每层稠密 1808.1（40 层）+ 专家槽 261.2 = **2.57 GiB/token**。
 
-**实现**：`(layer, expert)` → 6 个字节切片（gate_up/down × trits/scale/ratio）存 `OrderedDict` LRU，容量 `PUPS_XCACHE_MB`（默认 1536，0 关闭即走 mmap 对照路径）。命中 = 849 KiB memmove 进既有槽缓冲（26 GiB/s），内核不变；未命中 = 该层所有缺失专家的 48 个切片展平成一个请求列表，交给常驻 16 线程池（`PUPS_XCACHE_QD`）并行 `preadv`。效果：稳态 226 → 125–150 ms/token；冷启动首 token 1383 → 449 ms；`PUPS_XCACHE_MB=0` 与 `1536` 的 logits 逐位相同。
+**实现**：`(layer, expert)` → 6 个字节切片（gate_up/down × trits/scale/ratio）存 `OrderedDict` LRU，容量 `PUPS_XCACHE_MB`（默认 4096，0 关闭即走 mmap 对照路径）。命中 = 849 KiB memmove 进既有槽缓冲（26 GiB/s），内核不变；未命中 = 该层所有缺失专家的 48 个切片展平成一个请求列表，交给常驻 16 线程池（`PUPS_XCACHE_QD`）并行 `preadv`。效果：稳态 226 → 125–150 ms/token；冷启动首 token 1383 → 449 ms；`PUPS_XCACHE_MB=0` 与 `1536` 的 logits 逐位相同。
 
-**稳态与地板**（32 token，`PUPS_XCACHE_MB=1536`）：tokens 17–32 p50 **119.6** / p95 **146.7** / min **101.2** ms，命中率 96–97 %，设备读 7–9 MiB/token；缓存 4096 无变化（实际只到 1.26 GiB）→ 9.9 % compulsory miss 是地板。去掉 80 次 route→gather 同步（用过期专家）的纯 GPU 时间是 59–67 ms → 2.57 GiB @ ~40 GiB/s，同步仅占 ~13 ms，内核效率与 qwen4 引擎（39.7 GB/s）同量级。地板 ≈ GPU 65 + staging 35（25 ms 设备 + 10 ms memmove）≈ 100 ms。40 层 numpy 门在缓存开启下全 PASS（argmax 96932 相等、logits max|Δ|=1.812e-5、路由 40/40、流式==已验证逐位）。
+**稳态与地板**（32 token，`PUPS_XCACHE_MB=1536`）：tokens 17–32 p50 **119.6** / p95 **146.7** / min **101.2** ms，命中率 96–97 %，设备读 7–9 MiB/token；**缓存大小随链长而变**：32 token 时 1536 与 4096 无差别（工作集 1.7 GB）；256 token 时缓存涨到 2.50 GiB / 3151 项，4096 比 1536 快 ~6 % p50、~11 % p95（末半 p50 108.5 vs 115.3），6144 无进一步收益（工作集在此 prompt 上饱和）。剩余 9.9 % compulsory miss 是地板。去掉 80 次 route→gather 同步（用过期专家）的纯 GPU 时间是 59–67 ms → 2.57 GiB @ ~40 GiB/s，同步仅占 ~13 ms，内核效率与 qwen4 引擎（39.7 GB/s）同量级。地板 ≈ GPU 65 + staging 35（25 ms 设备 + 10 ms memmove）≈ 100 ms。40 层 numpy 门在缓存开启下全 PASS（argmax 96932 相等、logits max|Δ|=1.812e-5、路由 40/40、流式==已验证逐位）。
 
 ---
 
