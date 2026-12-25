@@ -18,9 +18,13 @@ import regex
 # Qwen's pre-tokenizer: contractions, optional single leading space + letters,
 # single digits, punctuation runs, and whitespace runs (trailing spaces attach
 # to the preceding word, as in the HF tokenizer).
+# The two `\p{M}` classes are the pack's own `pre_tokenizer` Split regex
+# (`tokenizer.json`, `[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+` / ` ?[^\s\p{L}\p{M}\p{N}]+`):
+# without them a combining mark (Devanagari vowel sign, U+0301, ...) leaves the
+# word piece, so e.g. "नमस्ते" splits 10 ids instead of the reference's 6.
 PAT = regex.compile(
-    r"""(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*"""
-    r"""|\s*[\r\n]+|\s+(?!\S)|\s+""")
+    r"""(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}"""
+    r"""| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+""")
 
 
 def byte_unicode():
@@ -57,10 +61,37 @@ class Detokenizer:
 
 
 class Tokenizer(Detokenizer):
-    def __init__(self, vocab, merges):
+    def __init__(self, vocab, merges, special=None):
+        """`special` maps an added token's text to its id, e.g. {"<|im_start|>": 248045}.
+
+        The reference tokenizer matches added tokens before the pre-tokenizer, so
+        `encode("<|im_start|>hi")` must yield that id and not a byte-BPE of the
+        literal text.  Default `None` keeps the plain-text path unchanged.
+        """
         super().__init__(vocab)
         self.index = {t: i for i, t in enumerate(vocab)}
         self.ranks = {tuple(m.split(" ")): r for r, m in enumerate(merges)}
+        self.special = dict(special or {})
+        self._special_re = (regex.compile(
+            "|".join(regex.escape(t) for t in
+                     sorted(self.special, key=len, reverse=True)))
+            if self.special else None)
+
+    @classmethod
+    def from_tokenizer_json(cls, path):
+        """Vocab, merges and added tokens from an HF `tokenizer.json` (no GGUF)."""
+        import json
+        import pathlib
+        d = json.loads(pathlib.Path(path).read_text())
+        raw = d["model"]["vocab"]
+        if sorted(raw.values()) != list(range(len(raw))):
+            raise ValueError("vocab ids are not 0..n-1; index by id is unsafe")
+        vocab = [None] * len(raw)
+        for t, i in raw.items():
+            vocab[i] = t
+        merges = [m if isinstance(m, str) else " ".join(m) for m in d["model"]["merges"]]
+        special = {a["content"]: int(a["id"]) for a in d.get("added_tokens", [])}
+        return cls(vocab, merges, special)
 
     @classmethod
     def from_gguf(cls, path):
@@ -92,7 +123,7 @@ class Tokenizer(Detokenizer):
             parts = merged
         return parts
 
-    def encode(self, text, unk=None):
+    def _encode_text(self, text, unk):
         ids = []
         for m in PAT.finditer(text):        # group(0): the whole piece, not the group
             piece = m.group(0)
@@ -102,6 +133,17 @@ class Tokenizer(Detokenizer):
                 if i is None:
                     raise KeyError(f"token {tok!r} not in vocab")
                 ids.append(i)
+        return ids
+
+    def encode(self, text, unk=None):
+        if self._special_re is None:
+            return self._encode_text(text, unk)
+        ids, pos = [], 0
+        for m in self._special_re.finditer(text):
+            ids.extend(self._encode_text(text[pos:m.start()], unk))
+            ids.append(self.special[m.group(0)])
+            pos = m.end()
+        ids.extend(self._encode_text(text[pos:], unk))
         return ids
 
 

@@ -1,0 +1,649 @@
+#!/usr/bin/env python3
+"""S5: 40-layer single-token greedy forward of Pack-of-Pups on Metal, no unpack.
+
+`qwen4_host.Qwen4Metal` already encodes the whole architecture for this exact
+geometry (D=2048, 40 layers = 30 GDN + 10 QSA, 256 experts top-8, ff=512,
+16/2 heads, hc=4, PLE at layer 1, `kernels_qwen4.msl` + `kernels_qwen35.msl`).
+S5 therefore keeps that control flow -- `_ple`, `_hc_read`, `_gdn`, `_qsa`,
+`_hc_write` are inherited unchanged -- and replaces only the weight source:
+
+  dense roles   `pups_dense.stage_role` (S2, bit-level verified) builds the role
+                buffers the engine expects: Q8_0 (dtype 8) for the 426 8-bit
+                pairs, BF16 passthrough (dtype 30) and the exact BF16->F32
+                widening (dtype 0).  Each role buffer becomes its own MTLBuffer,
+                so `_wbuf()` is `(buffer, 0)` and `_t()` reports the staged
+                dtype; `_gemv` then picks q4_gemv_sg4 / _bf16 / _f32 by itself.
+  embedding     rows are decoded from the pack's mmap per token (`_embed_tok`),
+                the same way the engine decodes its IQ4_NL embedding rows.
+  lm_head       staged Q8_0 like every other role (540 MB), so the final GEMV is
+                the engine's own `q4_gemv_sg4`.
+  PLE rows      `pups_engram.EngramTable` (S3): 16 rows x 128 ternary values per
+                token, gathered from the LRU-cached `lookup/*.tern` shards at
+                28 B per row.  `_ple_emb_row` is the only override the PLE path
+                needs; the hash constants come from the pack's own metadata.
+  experts       `kernels_pups_moe.msl` (S4) `pp_moe_*` with the activation-side
+                `q35_fwht_sign(inverse=1, perm=0)`.  Only the 8 routed experts of
+                a layer are streamed into compact buffers
+                (`kernels_pups_moe_stream.msl`, which reuses `pp_row_dot`
+                verbatim and takes a row map), so ~7 MB of expert bytes stay
+                resident instead of the 8.7 GB of trits.
+  MTP           not implemented: `pack.json` has no MTP tensors (spec §3.1), so
+                the decode is plain single-token greedy.
+
+Routing decides *which* expert bytes to stream, so a layer is two command
+buffers: CB1 ends at `q4_moe_route`, the host reads `sel[8]`, copies the byte
+ranges of those 8 experts, then CB2 runs the expert kernels.  That is 80
+command buffers per token instead of one; it is a correctness/memory stage
+(spec ⑥ S5), not a latency one.
+
+Nothing is unpacked: every weight byte is a slice of the pack's mmap, decoded
+by the verified S2/S3/S4 modules or by the kernels themselves.
+
+Usage:
+    python3 -B tools/pups/pups_host.py [tok]          # one forward, print top-2
+    python3 -B tools/pups/pups_host.py [tok] --gen 4  # + 4-token greedy chain
+"""
+from __future__ import annotations
+
+import ctypes
+import json
+import pathlib
+import sys
+from ctypes import c_float, c_uint, c_uint64, c_void_p
+
+import numpy as np
+
+HERE = pathlib.Path(__file__).resolve().parent
+ROOT = HERE.parent.parent
+METAL = ROOT / "01-qwen3-inference" / "arm64" / "metal"
+sys.path.insert(0, str(METAL))
+sys.path.insert(0, str(HERE))
+
+import qwen4_host as q4h  # noqa: E402
+import pups_dense as pd  # noqa: E402
+from pups_engram import EngramHash, EngramTable  # noqa: E402
+from pups_pack import DEFAULT, Pack  # noqa: E402
+from qwen4_host import CTX, M4Metal, Qwen4Metal  # noqa: E402
+
+# staged dtype -> the engine's ggml dtype code (`_gemv` and the kernels switch on it)
+DTYPE_CODE = {"q8_0": 8, "bf16": 30, "f32": 0, "i64": 31}
+
+# Concatenated into ONE Metal source, in this order (the same set qwen35_host.py
+# compiles, plus the S4/S5 expert kernels): kernels_qwen35.msl uses q4_sigmoid
+# from kernels_qwen4.msl and ptq1_0_lut from kptq1_table.msl, and
+# kernels_pups_moe_stream.msl uses pp_row_dot / kT5 / kTF / kNz from
+# kernels_pups_moe.msl.
+SOURCE_FILES = ("q4exp_tables.msl", "kptq1_table.msl", "kernels_qwen4.msl",
+                "kernels_qwen35.msl", "kernels_pups_moe.msl",
+                "kernels_pups_moe_stream.msl")
+
+EMBED_KEY = "model.language_model.embed_tokens.weight"
+
+
+def load_source() -> str:
+    return "\n".join((METAL / f).read_text() for f in SOURCE_FILES)
+
+
+def steps_table(levels) -> np.ndarray:
+    """steps[code*5 + nnz] = clamp(1 + levels[code]/sqrt(max(nnz,1)), .125, 2) in f32.
+
+    Same table `kernels_pups_moe.msl:64-66` documents and test_pups_moe.py builds.
+    """
+    lv = np.asarray(levels, np.float32)
+    t = np.zeros(20, np.float32)
+    for c in range(4):
+        for nz in range(5):
+            used = np.float32(np.sqrt(np.float32(max(nz, 1))))
+            v = np.float32(1.0) + lv[c] / used
+            t[c * 5 + nz] = min(max(v, np.float32(0.125)), np.float32(2.0))
+    return t
+
+
+class Role:
+    """One staged engine buffer: its ggml dtype code, geometry and MTLBuffer."""
+    __slots__ = ("dtype", "rows", "K", "buf", "nbytes")
+
+    def __init__(self, dtype, rows, K, buf, nbytes):
+        self.dtype, self.rows, self.K, self.buf, self.nbytes = dtype, rows, K, buf, nbytes
+
+
+class ExpertProj:
+    """The 8 routed experts of one projection, packed into compact buffers.
+
+    Slot `k` holds expert `sel[k]` at row `rowmap[k]`; see
+    kernels_pups_moe_stream.msl for the row-map / base-3 phase contract.
+    """
+
+    def __init__(self, gpu, K: int, rpe: int, nslots: int = 8):
+        self.K, self.rpe, self.nslots = K, rpe, nslots
+        self.tri_n = (nslots * (rpe + 8) * K) // 5 + 64
+        self.scl_n = (nslots * (rpe + 8) * K) // 256 + 64      # f16 entries
+        self.rat_n = (nslots * (rpe + 8) * K) // 16 + 64       # bytes
+        self.tri, self.tri_p = _new_buffer(gpu, self.tri_n)
+        self.scl, self.scl_p = _new_buffer(gpu, 2 * self.scl_n)
+        self.rat, self.rat_p = _new_buffer(gpu, self.rat_n)
+        self.rowmap, self.rowmap_p = _new_buffer(gpu, 4 * nslots)
+        self.rowmap_np = np.zeros(nslots, np.uint32)
+
+    @property
+    def bytes(self) -> int:
+        return self.tri_n + 2 * self.scl_n + self.rat_n + 4 * self.nslots
+
+    def stage(self, views, sel) -> list[int]:
+        """Copy the byte ranges of `sel` into the slots; returns the row map."""
+        tri, scl, rat = views
+        prev_row, prev_end = None, 0
+        for k, e in enumerate(sel):
+            e = int(e)
+            p, src = e >> 6, (e & 63) * self.rpe
+            base = src * self.K
+            d = base % 5                                    # source digit phase
+            nb = (d + self.rpe * self.K + 4) // 5           # bytes the slot needs
+            r = k * self.rpe if prev_row is None else max(k * self.rpe, prev_row + self.rpe)
+            for _ in range(64):
+                # row*K must keep the source phase, and the trit byte span must
+                # not reach into the previous slot
+                if (r * self.K) % 5 == d and (r * self.K) // 5 >= prev_end:
+                    break
+                r += 1
+            else:                                          # pragma: no cover
+                raise RuntimeError("no phase-correct slot")
+            dst = (r * self.K) // 5
+            ctypes.memmove(self.tri_p + dst, tri[p].ctypes.data + base // 5, nb)
+            nsc = (self.rpe * self.K) // 256
+            ctypes.memmove(self.scl_p + 2 * ((r * self.K) // 256),
+                           scl[p].ctypes.data + 2 * (base // 256), 2 * nsc)
+            nrt = (self.rpe * self.K) // 16
+            ctypes.memmove(self.rat_p + (r * self.K) // 16,
+                           rat[p].ctypes.data + base // 16, nrt)
+            self.rowmap_np[k] = r
+            prev_row, prev_end = r, dst + nb
+        ctypes.memmove(self.rowmap_p, self.rowmap_np.ctypes.data, 4 * self.nslots)
+        return [int(x) for x in self.rowmap_np]
+
+
+def _new_buffer(gpu, nbytes: int):
+    """MTLBuffer of `nbytes` plus its host pointer (no extra Python copy)."""
+    buf = q4h._send(gpu.device, "newBufferWithLength:options:", c_void_p,
+                    [c_uint64, c_uint64], nbytes, 0)
+    if not buf:
+        raise RuntimeError(f"newBufferWithLength({nbytes}) failed")
+    return buf, q4h._send(buf, "contents", c_void_p, [])
+
+
+def _upload(gpu, buf_p, arr):
+    arr = np.ascontiguousarray(arr)
+    ctypes.memmove(buf_p, arr.ctypes.data, arr.nbytes)
+
+
+class PupsMetal(Qwen4Metal):
+    """`Qwen4Metal` with the pack as its weight source (see the module docstring)."""
+
+    def __init__(self, folder=DEFAULT, hot_shards: int = 30, verbose: bool = True):
+        self.folder = pathlib.Path(folder)
+        self.pack = Pack(folder)
+        self.engram = EngramTable(folder, hot=hot_shards)
+        self.ehash = EngramHash.from_pack(folder, pack=self.pack)
+        tc = json.loads((self.folder / "config.json").read_text())
+        tc = tc.get("text_config", tc)
+
+        # layer schedule: `full_attention_interval` 4 -> QSA at 3,7,...,39
+        types = tc["layer_types"]
+        if len(types) != 40:
+            raise ValueError(f"{len(types)} layer types")
+        self.rec_mask = sum(1 << l for l, t in enumerate(types) if t == "linear_attention")
+        ple = sorted({int(k.split(".")[3]) for k in self.pack.shapes
+                      if k.endswith("ple.key_proj.weight")})
+        self.ple_layer = ple[0]                     # 0-based; config says [2] (1-based)
+        self.ple_eos = int(tc.get("eos_token_id", 248044))
+        self.ple_n, self.ple_per = 3, 8
+        self.ple_mult = list(self.ehash.mult)
+        self.ple_off = list(self.ehash.offsets)
+        self.ple_voc = list(self.ehash.vocab)
+        self.inv_freq = np.array([self.THETA ** (-2.0 * i / self.RDIM)
+                                  for i in range(self.RDIM // 2)], dtype=np.float64)
+
+        self.gpu = M4Metal(load_source())
+        self.Wbufs = []                             # every weight is a staged buffer
+        self.tensors = {}
+        self.extra_bufs = {}
+        self.toks = [-1, -1, -1]
+        self._enc_ctx = None
+        self._spec_cache = {}
+        self._ssm_swap = 0
+        self._rope_cache, self._rope_state = {}, {}
+        self._cells_cache, self._cells_state = {}, {}
+        self._wbuf_cache = {}
+        self._emb_cache = {}
+        self._ple_row_cache = {}
+        self._exv = {}
+        self._alloc_state_pups()
+        self._stage_roles(verbose)
+        self._init_expert_buffers()
+        self._ndisp = 0
+
+    # -- GPU state ---------------------------------------------------------
+    def _alloc_state_pups(self):
+        """`qwen4_host.py:420-458` minus the two-token (b2) and MTP scratch.
+
+        Keys and sizes are the engine's, so its methods work unchanged; a
+        single-token path never touches b2, and the pack has no MTP tensors.
+        The buffers are plain MTLBuffers (no `M4Metal.buffer` string copy kept
+        alive), which is 286 MB of the budget that would otherwise be doubled.
+        """
+        def mk(nbytes):
+            buf, p = _new_buffer(self.gpu, max(int(nbytes), 4))
+            ctypes.memset(p, 0, int(nbytes))
+            return buf
+
+        spec = {                                   # itemsize, count
+            "res": (4, 8192), "xn": (4, 8192), "li": (4, 260), "lo": (4, 256),
+            "lo_silu": (4, 256), "gate": (4, 8192), "x": (4, 2048), "o": (4, 4096),
+            "o2": (4, 2048), "inj": (4, 4), "qkvz": (4, 12288), "ba": (4, 64),
+            "co": (4, 8192), "qn": (4, 2048), "kn": (4, 2048), "beta": (4, 32),
+            "g": (4, 32), "zsig": (4, 4096), "qg": (4, 8192), "q16": (4, 4096),
+            "g16": (4, 4096), "k": (4, 512), "v": (4, 512), "kn2": (4, 512),
+            "iq": (4, 512), "R": (4, 128), "pk": (4, 128), "attn_o": (4, 4096),
+            "cells": (4, 2051), "scores": (4, 2051), "top": (4, q4h.NTOP),
+            "used": (1, q4h.NB), "logits_e": (4, 256), "sel": (4, 8), "w": (4, 8),
+            "gt": (4, 512), "up": (4, 512), "gu": (4, 512), "down": (4, 2048),
+            "gt8": (4, 8 * 512), "up8": (4, 8 * 512), "gu8": (4, 8 * 512),
+            "down8": (4, 8 * 2048),
+            "sh": (4, 2048), "sg": (4, 1), "ple_emb": (4, 2048),
+            "ple_key": (4, 8192), "ple_val": (4, 2048), "ple_qry": (4, 8192),
+            "ple_gated": (4, 8192), "ple_nrm": (4, 8192), "ple_conv": (4, 10 * 8192),
+            "ple_out": (4, 8192), "ple_w": (4, 32768), "cos": (4, 32), "sin": (4, 32),
+            "cos2": (4, 32), "sin2": (4, 32),
+            "ssm": (4, 30 * 32 * 128 * 128), "gdn_conv": (4, 30 * 4 * 8192),
+            "kcache": (4, q4h.NQSA * CTX * 2 * 256), "vcache": (4, q4h.NQSA * CTX * 2 * 256),
+            "ikr_hist": (4, q4h.NQSA * CTX * 128), "ip": (4, q4h.NQSA * q4h.NB * 512),
+            "logits": (4, 248320), "am_idx": (4, 4),
+        }
+        self._spec = spec
+        self.b = {k: mk(it * n) for k, (it, n) in spec.items()}
+        self.state_bytes = sum(it * n for it, n in spec.values())
+        self.b2 = {}
+        self.snap_ssm = mk(4)
+        self.snap_conv = mk(4 * 30 * 4 * 8192)
+        self.snap_ple = mk(4 * 10 * 8192)
+
+    # -- dense roles -------------------------------------------------------
+    def _stage_roles(self, verbose=True):
+        self.roles = {}
+        total = 0
+        # Two passes so the 1.81 GB shared.safetensors page cache is released
+        # before the second pass's buffers exist: pass 0 is every role whose
+        # first part lives in shared.safetensors, pass 1 the native/lm_head ones.
+        shared = self.pack._files["shared.safetensors"][0]
+
+        def first_file(role, layer):
+            key = pd.role_parts(role, layer)[0].key
+            if key + ".q" in self.pack._where:
+                return self.pack.raw(key + ".q")[0][0]
+            return self.pack.raw(key)[0][0]
+
+        todo = [rl for rl in pd.engine_tensors() if rl[0] != 1]
+        todo.sort(key=lambda rl: 0 if first_file(*rl) is shared else 1)
+        for role, layer in todo:
+            if role == 1:                    # embedding rows: decoded per token
+                continue
+            st = pd.stage_role(self.pack, role, layer)
+            data, dtype = st.data, st.dtype
+            if role == 11:
+                # q4_shexp_finish1 takes `device const float *`; the pack's
+                # shared_expert_gate is BF16, so widen exactly (as pups_dense does
+                # for the roles in its F32_ROLES).
+                data = pd.bf16_to_f32(np.asarray(data, np.uint16))
+                dtype = "f32"
+            arr = np.ascontiguousarray(data)
+            buf, _ = _new_buffer(self.gpu, arr.nbytes)
+            _upload(self.gpu, q4h._send(buf, "contents", c_void_p, []), arr)
+            self.roles[(role, layer)] = Role(DTYPE_CODE[dtype], st.rows, st.K, buf, arr.nbytes)
+            total += arr.nbytes
+            if (len(self.roles) % 96) == 0:
+                self._drop_staged_pages()    # release files that are complete
+        self.staged_bytes = total
+        dropped = self._drop_staged_pages()
+        if verbose:
+            print(f"staged {len(self.roles)} role buffers, {total / 2**30:.2f} GiB "
+                  f"(Q8_0 / BF16 / F32 as pups_dense produces them); "
+                  f"{dropped} fully-staged files released from the page cache", flush=True)
+
+    def _drop_staged_pages(self):
+        """MADV_DONTNEED every dense file whose tensors are all GPU buffers now.
+
+        The pack's mmaps are read once while staging; a file that nothing reads
+        again (shared.safetensors, 1.81 GB) does not need to stay resident.
+        embeddings (embed rows per token) and experts / lookup (per layer) are
+        kept, and `logical <= keys` makes the rule fail safe.
+        """
+        import mmap as _mm
+        if not hasattr(_mm, "MADV_DONTNEED"):
+            return 0
+        keys = set()
+        for role, layer in self.roles:
+            for part in pd.role_parts(role, layer):
+                keys.add(part.key)
+        dropped = 0
+        for name, (mm, _start) in self.pack._files.items():
+            if not name.endswith(".safetensors"):
+                continue
+            phys = [k for k, v in self.pack._where.items() if v[0][0] is mm]
+            if not phys:
+                continue
+            logical = {(k[:-2] if k.endswith((".q", ".s")) else k) for k in phys}
+            if logical <= keys:
+                try:
+                    mm.madvise(_mm.MADV_DONTNEED)
+                    dropped += 1
+                except (OSError, ValueError):
+                    pass
+        return dropped
+
+    def _t(self, role, layer):
+        r = self.roles[(role, 0 if layer < 0 else layer)]
+        return (r.dtype, (r.K, r.rows, 1, 1), 0, 0)
+
+    def _wbuf(self, role, layer):
+        return (self.roles[(role, 0 if layer < 0 else layer)].buf, 0)
+
+    def _tensor_bytes(self, role, layer):
+        r = self.roles[(role, 0 if layer < 0 else layer)]
+        return r.nbytes
+
+    # -- token-dependent inputs -------------------------------------------
+    def _q8_rows(self, key, r0, n):
+        """F32 decode of rows [r0, r0+n) of an 8-bit pack tensor, straight from the mmap."""
+        mm, off, dtype, _ = self.pack.raw(key + ".q")[0]
+        shape = tuple(self.pack.shapes[key])          # the .q entry itself is flat
+        rows, K = int(np.prod(shape[:-1])), int(shape[-1])
+        if dtype != "U8":
+            raise ValueError(f"{key}.q is {dtype}")
+        q = np.frombuffer(mm, np.uint8, n * K, offset=off + r0 * K)
+        mms, offs = self.pack.raw(key + ".s")[0][:2]
+        s = np.frombuffer(mms, np.float16, n * K // 128, offset=offs + r0 * K // 128)
+        # unpack.py:114-118; the clamp is a no-op for this pack (every .s >= 1e-8)
+        w = (q.astype(np.float32) - 127.0) * np.repeat(
+            np.maximum(s.astype(np.float32), np.float32(1e-8)), 128)
+        return w.reshape(n, K)
+
+    def _embed_tok(self, tok):
+        e = self._emb_cache.get(tok)
+        if e is None:
+            e = self._q8_rows(EMBED_KEY, int(tok), 1)[0]
+            if len(self._emb_cache) >= 4096:
+                self._emb_cache.clear()
+            self._emb_cache[tok] = e
+        return e
+
+    def _ple_emb_row(self, r):
+        """One Engram row (128 exact float32) from the LRU-cached `.tern` shards."""
+        e = self._ple_row_cache.get(r)
+        if e is None:
+            e = self.engram.row(int(r))
+            if len(self._ple_row_cache) >= 8192:
+                self._ple_row_cache.clear()
+            self._ple_row_cache[r] = e
+        return e
+
+    # -- PLE (only the conv weight handling differs) -----------------------
+    def _ple(self, l):
+        """`qwen4_host.py:665-692` with the role-62 F16 dequant removed.
+
+        The pack's `ple.conv1d.weight` is native F16 and `pups_dense` widens it
+        to F32 (role 62 is in F32_ROLES, because q4_ple_conv reads float*), so
+        the engine's q4_deq_f16 staging step has nothing left to do.
+        """
+        g, b = self.gpu, self.b
+        self._upload_ple_emb(self.toks)
+        self._gemv(60, l, b["ple_emb"], b["ple_key"], 8192, 2048)
+        self._gemv(61, l, b["ple_emb"], b["ple_val"], 2048, 2048)
+        W, off = self._wbuf(63, l)
+        g.encode("q4_rmsnorm_w", [b["ple_key"], W, b["ple_key"]],
+                 [c_uint(2048), c_float(self.EPS)], [4, 1, 1], threads=(32, 1, 1),
+                 offsets=[0, off, 0])
+        W, off = self._wbuf(64, l)
+        g.encode("q4_rmsnorm_w", [b["res"], W, b["ple_qry"]],
+                 [c_uint(2048), c_float(self.EPS)], [4, 1, 1], threads=(32, 1, 1),
+                 offsets=[0, off, 0])
+        g.encode("q4_ple_gate", [b["ple_key"], b["ple_qry"], b["ple_val"], b["ple_gated"]],
+                 [c_uint(2048), c_uint(4)], [4, 1, 1], threads=(32, 1, 1))
+        W, off = self._wbuf(65, l)
+        g.encode("q4_rmsnorm_w", [b["ple_gated"], W, b["ple_nrm"]],
+                 [c_uint(2048), c_float(self.EPS)], [4, 1, 1], threads=(32, 1, 1),
+                 offsets=[0, off, 0])
+        g.encode("q4_shift_rows", [b["ple_conv"]], [c_uint(8192), c_uint(10)], [8192, 1, 1])
+        g.encode("q4_copy", [b["ple_nrm"], b["ple_conv"]], [c_uint(8192)], [8192, 1, 1],
+                 offsets=[0, 9 * 32768, 0])
+        W62, o62 = self._wbuf(62, l)
+        g.encode("q4_ple_conv", [b["ple_conv"], W62, b["ple_out"]],
+                 [c_uint(8192)], [8192, 1, 1], offsets=[0, o62, 0])
+        g.encode("q4_vec_add3", [b["res"], b["ple_gated"], b["ple_out"]],
+                 [c_uint(8192)], [8192, 1, 1])
+
+    # -- QSA (k/v projections avoid the 256-block fused kernel) ------------
+    def _qsa_a_emit(self, l):
+        """`qwen4_host.py:769-787` with q4_gemv2wr_s split into two GEMVs.
+
+        q4_gemv2wr_s strides a row in 256-value blocks, which is what the
+        engine's Q5_K roles 41/42 need; a staged Q8_0 row is 32-value blocks,
+        so it would read only K/8 of each row.
+        """
+        b = self.b
+        self._gemv(40, l, b["x"], b["qg"], 8192, 2048)
+        self._ctx_encode("q4_qsa_deint", [b["qg"], b["q16"], b["g16"]],
+                         [c_uint(16), c_uint(256)], [4096, 1, 1])
+        W43, off43 = self._wbuf(43, l)
+        self._ctx_encode("q4_rmsnorm_rope", [b["q16"], W43, b["cos"], b["sin"]],
+                         [c_uint(256), c_float(self.EPS)], [16, 1, 1], threads=(32, 1, 1),
+                         offsets=[0, off43, 0, 0])
+        self._gemv(41, l, b["x"], b["k"], 512, 2048)
+        self._gemv(42, l, b["x"], b["v"], 512, 2048)
+        W44, off44 = self._wbuf(44, l)
+        self._ctx_encode("q4_rmsnorm_rope", [b["k"], W44, b["cos"], b["sin"]],
+                         [c_uint(256), c_float(self.EPS)], [2, 1, 1], threads=(32, 1, 1),
+                         offsets=[0, off44, 0, 0])
+
+    # -- experts -----------------------------------------------------------
+    def _init_expert_buffers(self):
+        b = self.b
+        self.steps, self.steps_p = _new_buffer(self.gpu, 4 * 20)
+        _upload(self.gpu, self.steps_p, steps_table(self.pack.levels))
+        s512 = self.pack.signs[512].numpy()
+        s2048 = self.pack.signs[2048].numpy()
+        self.sgn2048, p = _new_buffer(self.gpu, 4 * s2048.size)
+        _upload(self.gpu, p, s2048)
+        self.sgn512x8, p = _new_buffer(self.gpu, 4 * 8 * s512.size)
+        _upload(self.gpu, p, np.tile(s512, 8))
+        self.xhs, self.xhs_p = _new_buffer(self.gpu, 4 * 2048)
+        self.act8, self.act8_p = _new_buffer(self.gpu, 4 * 8 * 512)
+        # one packed part holds 64 experts: rows_per_expert * 64 = prod(shape[:-1])
+        self.gu = ExpertProj(self.gpu, 2048, 1024)      # gate_up: [256,1024,2048]
+        self.dn = ExpertProj(self.gpu, 512, 2048)       # down:    [256,2048,512]
+        self.expert_bytes = self.gu.bytes + self.dn.bytes
+        b["_xhs"] = self.xhs
+
+    def _expert_views(self, l, name):
+        key = (l, name)
+        v = self._exv.get(key)
+        if v is None:
+            pre = f"model.language_model.layers.{l}.mlp.experts.{name}"
+            v = []
+            for ext, dt in (("trits", np.uint8), ("scale", np.float16), ("ratio", np.uint8)):
+                lst = []
+                for mm, off, _dt, shape in self.pack.raw(pre + "." + ext):
+                    lst.append(np.frombuffer(mm, dt, int(np.prod(shape)), offset=off))
+                if len(lst) != 4:
+                    raise ValueError(f"{pre}.{ext}: {len(lst)} parts")
+                v.append(lst)
+            self._exv[key] = tuple(v)
+        return v
+
+    def _stage_experts(self, l, sel):
+        rows = (self.gu.stage(self._expert_views(l, "gate_up_proj"), sel),
+                self.dn.stage(self._expert_views(l, "down_proj"), sel))
+        return rows
+
+    def _moe_route_emit(self, l):
+        b = self.b
+        self._gemv(10, l, b["x"], b["logits_e"], 256, 2048)
+        self._ctx_encode("q4_moe_route", [b["logits_e"], b["sel"], b["w"]],
+                         [c_uint(256), c_uint(8)], [1, 1, 1], threads=(32, 1, 1))
+
+    def _moe_route(self, l):
+        self._run_cached(("moe_route", l), self._moe_route_emit, l)
+
+    def _moe_experts_emit(self, l):
+        """Steps A-F of kernels_pups_moe.msl's wiring, one layer's 8 experts."""
+        b = self.b
+        gu, dn = self.gu, self.dn
+        # A. xhs_in = signs[2048] * (H512 x)/sqrt(512), 4 blocks of 512
+        self._ctx_encode("q35_fwht_sign", [b["x"], self.sgn2048, self.xhs],
+                         [c_uint(2048), c_uint(1), c_uint(0)], [4, 1, 1], threads=(512, 1, 1))
+        # B. gate/up straight from the packed trits (up rows = 512..1023)
+        self._ctx_encode("pp_moe_gu8_s",
+                         [gu.tri, gu.scl, gu.rat, self.xhs, b["gt8"], b["up8"],
+                          gu.rowmap, self.steps],
+                         [c_uint(2048), c_uint(512), c_uint(8), c_uint(1024),
+                          c_uint(512), c_uint(gu.tri_n)],
+                         [((2 * 8 * 512) + 63) // 64, 1, 1], threads=(64, 1, 1))
+        # C. silu(gate) * up
+        self._ctx_encode("q4_silu_mul", [b["gt8"], b["up8"], b["gu8"]],
+                         [c_uint(8 * 512)], [8 * 512, 1, 1])
+        # D. that product is the down_proj input, so it is rotated per expert
+        #    (signs[512] tiled 8x: block k reads signs[idx % 512])
+        self._ctx_encode("q35_fwht_sign", [b["gu8"], self.sgn512x8, self.act8],
+                         [c_uint(8 * 512), c_uint(1), c_uint(0)], [8, 1, 1], threads=(512, 1, 1))
+        # E. down_proj of the 8 experts, K = 512
+        self._ctx_encode("pp_moe_down8_s",
+                         [dn.tri, dn.scl, dn.rat, self.act8, b["down8"],
+                          dn.rowmap, self.steps],
+                         [c_uint(512), c_uint(2048), c_uint(8), c_uint(2048), c_uint(dn.tri_n)],
+                         [((8 * 2048) + 63) // 64, 1, 1], threads=(64, 1, 1))
+        # F. weighted combine (q4_moe_combine8 overwrites o)
+        self._ctx_encode("q4_moe_combine8", [b["o"], b["down8"], b["w"]],
+                         [c_uint(2048), c_uint(8)], [2048, 1, 1])
+        # shared expert: q8 roles 15/16/17 + the float gate of role 11.
+        # The engine fuses gate/up with q4_gemv2w_s, but that kernel strides the
+        # row in 256-value blocks (`K/256`, `q4_dot_block(..., 256)`) which only
+        # holds for its Q5_K roles; a staged Q8_0 row is 32-value blocks, so the
+        # fused kernel would read 1/8 of K.  Two q4_gemv_sg4 calls instead.
+        self._gemv(15, l, b["x"], b["gt"], 512, 2048)
+        self._gemv(16, l, b["x"], b["up"], 512, 2048)
+        self._ctx_encode("q4_silu_mul", [b["gt"], b["up"], b["gu"]], [c_uint(512)], [512, 1, 1])
+        self._gemv(17, l, b["gu"], b["sh"], 2048, 512)
+        W11, o11 = self._wbuf(11, l)
+        self._ctx_encode("q4_shexp_finish1", [b["o"], b["sh"], b["x"], W11],
+                         [c_uint(2048), c_uint(0)], [1, 1, 1], threads=(256, 1, 1),
+                         offsets=[0, 0, 0, o11])
+
+    def _moe_experts(self, l):
+        self._run_cached(("moe_experts", l), self._moe_experts_emit, l)
+
+    # -- forward -----------------------------------------------------------
+    def _flush(self):
+        n = self.gpu.dispatches
+        self.gpu.commit()
+        self._ndisp += n
+        return n
+
+    def forward_pups(self, tok, pos, n_layers: int = 40, snap_res=None,
+                     snap_x=False):
+        """One token through `n_layers` layers + the output head; returns a dict.
+
+        `snap_res[l]` (if a dict) receives the 4-stream residual after layer l.
+        """
+        if not 0 <= pos < CTX:
+            raise ValueError(f"pos {pos} out of range [0, {CTX})")
+        self.toks = [int(tok), self.toks[0], self.toks[1]]
+        g, b = self.gpu, self.b
+        self._ndisp = 0
+        # embed: 4 identical streams, as qwen4_host.py:1268
+        g.upload(b["res"], np.tile(self._embed_tok(tok), 4))
+        g.begin()
+        gdn_idx = 0
+        sels = []
+        for l in range(n_layers):
+            if l == self.ple_layer:
+                self._ple(l)
+            self._hc_read(20, l)
+            if (self.rec_mask >> l) & 1:
+                self._gdn(l, gdn_idx)
+                gdn_idx += 1
+                src = "o2"
+            else:
+                self._qsa(l, l >> 2, pos)
+                src = "o"
+            self._hc_write(src_key=src)
+            self._hc_read(23, l)
+            self._moe_route(l)
+            self._flush()                       # sel decides which bytes to stream
+            sel = np.frombuffer(g.read(b["sel"], 32), np.uint32).copy()
+            sels.append(sel)
+            self._stage_experts(l, sel)
+            g.begin()
+            self._moe_experts(l)
+            self._hc_write()
+            if snap_res is not None or (snap_x and l == n_layers - 1):
+                self._flush()
+                if snap_res is not None:
+                    snap_res[l] = np.frombuffer(g.read(b["res"], 8192 * 4), np.float32).copy()
+                if snap_x and l == n_layers - 1:
+                    snap_res["x"] = np.frombuffer(g.read(b["x"], 2048 * 4), np.float32).copy()
+                g.begin()
+        out = {"sels": sels}
+        if n_layers < 40:
+            self._flush()
+            return out
+        # output hyper-connection (role 4 has 256 rows, so inject=False) + head
+        self._hc_read(3, -1, inject=False)
+        self._gemv(2, -1, b["x"], b["logits"], 248320, 2048)
+        self._ctx_encode("q4_argmax", [b["logits"], b["am_idx"]], [c_uint(248320)],
+                         [1, 1, 1], threads=(1024, 1, 1))
+        self._flush()
+        out["logits"] = np.frombuffer(g.read(b["logits"], 248320 * 4), np.float32).copy()
+        out["argmax"] = int(np.frombuffer(g.read(b["am_idx"], 4), np.uint32)[0])
+        out["dispatches"] = self._ndisp
+        return out
+
+    def generate_pups(self, prompt_ids, n_tokens: int, stop_ids=None):
+        """Greedy decode, no MTP: prefill one token at a time, then argmax."""
+        stop = {self.ple_eos} if stop_ids is None else set(stop_ids)
+        self.reset()
+        pos, logits, n = 0, None, 0
+        for t in prompt_ids:
+            r = self.forward_pups(int(t), pos)
+            logits, pos = r["logits"], pos + 1
+        out = []
+        for _ in range(n_tokens):
+            t = int(np.argmax(logits))
+            if t in stop:
+                break
+            out.append(t)
+            r = self.forward_pups(t, pos)
+            logits, pos, n = r["logits"], pos + 1, r["dispatches"]
+        return out, n
+
+    def staged_report(self):
+        return {"roles": len(self.roles), "role_bytes": self.staged_bytes,
+                "expert_bytes": self.expert_bytes}
+
+
+def main():
+    args = [a for a in sys.argv[1:] if not a.startswith("-")]
+    tok = int(args[0]) if args else 9707
+    n_gen = int(sys.argv[sys.argv.index("--gen") + 1]) if "--gen" in sys.argv else 0
+    h = PupsMetal()
+    r = h.forward_pups(tok, 0)
+    top = np.argsort(r["logits"])[-2:]
+    print(f"tok={tok} dispatches={r['dispatches']} argmax={r['argmax']} "
+          f"top2={top.tolist()} gap={float(r['logits'][top[1]] - r['logits'][top[0]]):.6f}")
+    print(f"logits finite={bool(np.isfinite(r['logits']).all())} "
+          f"min={r['logits'].min():.4f} max={r['logits'].max():.4f}")
+    if n_gen:
+        ids, n = h.generate_pups([tok], n_gen)
+        print(f"greedy {n_gen}: ids={ids} dispatches={n}")
+
+
+if __name__ == "__main__":
+    main()

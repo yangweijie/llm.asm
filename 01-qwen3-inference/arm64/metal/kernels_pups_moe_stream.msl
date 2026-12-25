@@ -1,0 +1,101 @@
+// Pack-of-Pups MoE experts, streamed per selected expert -- S5.
+//
+// `kernels_pups_moe.msl` (S4, verified) keeps all four packed parts of a layer
+// resident and addresses expert `e` at row `(e & 63) * rows_per_expert` of part
+// `e >> 6`.  That is 215 MB of trits per layer, 8.7 GB over the 40 layers, which
+// does not fit next to the 2.4 GB of dense roles inside the 14 GiB budget, and
+// it reads every expert of a part to use 8 of them.
+//
+// Here the host copies only the byte ranges of the 8 routed experts into one
+// compact buffer per projection, so the resident expert footprint is ~7 MB
+// (gate_up 3.4 MB + down 1.7 MB, both reused by every layer).  The only change
+// to the verified math is where the row comes from: `rowmap[k]` instead of
+// `(sel[k] & 63) * rows_per_expert`.  `pp_row_dot` / `pp_group` and the three
+// base-3 tables are NOT duplicated -- they come from kernels_pups_moe.msl,
+// which must be concatenated BEFORE this file into the same Metal source
+// (`q35_fwht_sign` is not needed here; the caller rotates the activation).
+//
+// Row-map contract (the host's job, see tools/pups/pups_host.py):
+//   slot k of the compact buffer holds expert sel[k] starting at row rowmap[k],
+//   so its trits start at byte (rowmap[k] * K) / 5, its 256-trit scales at
+//   index (rowmap[k] * K) / 256 and its 4-trit step groups at (rowmap[k] * K)/16
+//   (K is a multiple of 256, so both are exact).
+//   The base-3 stream is continuous over a whole part and a row is NOT byte
+//   aligned, so the slot keeps the source digit phase:
+//       (rowmap[k] * K) % 5 == ((sel[k] & 63) * rows_per_expert * K) % 5
+//   With that, logical trit i of the slot sits at byte (rowmap[k]*K + i)/5,
+//   digit (rowmap[k]*K + i)%5 -- exactly the source byte/digit pair, because
+//   the host copies the source bytes contiguously from base/5 onward.
+//   `nbytes` is the trit buffer's length, used only to clamp the +1 byte read
+//   of the very last group (`pp_row_dot`'s `last`); give it the whole buffer.
+//
+// Everything else (steps table, up_base, topk, dispatch shape, threadgroup
+// staging of the tables) matches pp_moe_gu8 / pp_moe_down8 one to one, so a
+// buffer holding a whole part with rowmap[k] = (sel[k] & 63) * rows_per_expert
+// reproduces those kernels bit for bit (checked in test_pups_host.py, gate E).
+
+// gate_up_proj of the top-8 selected experts: one thread per (expert, half, row).
+// gt[k*rows + r] = gate rows r, up[k*rows + r] = up rows up_base + r.
+kernel void pp_moe_gu8_s(device const uchar *T [[buffer(0)]],
+                         device const half *S [[buffer(1)]],
+                         device const uchar *R [[buffer(2)]],
+                         device const float *xhs [[buffer(3)]],
+                         device float *gt [[buffer(4)]], device float *up [[buffer(5)]],
+                         device const uint *rowmap [[buffer(6)]],
+                         device const float *steps [[buffer(7)]],
+                         constant uint &K [[buffer(8)]],
+                         constant uint &rows [[buffer(9)]],
+                         constant uint &topk [[buffer(10)]],
+                         constant uint &rows_per_expert [[buffer(11)]],
+                         constant uint &up_base [[buffer(12)]],
+                         constant uint &nbytes [[buffer(13)]],
+                         uint idx [[thread_position_in_grid]],
+                         uint lid [[thread_index_in_threadgroup]],
+                         uint lsz [[threads_per_threadgroup]]) {
+    threadgroup uint T5[243];
+    threadgroup float4 TF[171];
+    threadgroup uint NZ[171];
+    for (uint i = lid; i < 243u; i += lsz) T5[i] = kT5[i];
+    for (uint i = lid; i < 171u; i += lsz) { TF[i] = kTF[i]; NZ[i] = kNz[i]; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint per = 2u * rows;
+    if (idx >= topk * per) return;
+    uint k = idx / per;
+    uint rem = idx - k * per;
+    uint is_up = (rem >= rows) ? 1u : 0u;
+    uint r = is_up != 0u ? (rem - rows) : rem;
+    uint row = rowmap[k] + (is_up != 0u ? (up_base + r) : r);
+    float acc = pp_row_dot(T5, TF, NZ, T, S, R, xhs, steps, row * K, K, nbytes);
+    if (is_up != 0u) up[k * rows + r] = acc;
+    else gt[k * rows + r] = acc;
+}
+
+// down_proj of the top-8 selected experts: one thread per (expert, row).
+// `gu` is the already-rotated silu(gate)*up (step D of the S4 wiring), K = 512.
+kernel void pp_moe_down8_s(device const uchar *T [[buffer(0)]],
+                           device const half *S [[buffer(1)]],
+                           device const uchar *R [[buffer(2)]],
+                           device const float *gu [[buffer(3)]],
+                           device float *down [[buffer(4)]],
+                           device const uint *rowmap [[buffer(5)]],
+                           device const float *steps [[buffer(6)]],
+                           constant uint &K [[buffer(7)]],
+                           constant uint &rows [[buffer(8)]],
+                           constant uint &topk [[buffer(9)]],
+                           constant uint &rows_per_expert [[buffer(10)]],
+                           constant uint &nbytes [[buffer(11)]],
+                           uint idx [[thread_position_in_grid]],
+                           uint lid [[thread_index_in_threadgroup]],
+                           uint lsz [[threads_per_threadgroup]]) {
+    threadgroup uint T5[243];
+    threadgroup float4 TF[171];
+    threadgroup uint NZ[171];
+    for (uint i = lid; i < 243u; i += lsz) T5[i] = kT5[i];
+    for (uint i = lid; i < 171u; i += lsz) { TF[i] = kTF[i]; NZ[i] = kNz[i]; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (idx >= topk * rows) return;
+    uint k = idx / rows;
+    uint r = idx - k * rows;
+    uint row = rowmap[k] + r;
+    down[k * rows + r] = pp_row_dot(T5, TF, NZ, T, S, R, gu + k * K, steps, row * K, K, nbytes);
+}
