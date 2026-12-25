@@ -9,13 +9,13 @@ Run everything from the repo root.
 
 | # | Criterion | Command | Target | Current | Status |
 |---|---|---|---|---|---|
-| C1 | Median per-token latency, steady-state greedy decode | `PUPS_XCACHE_MB=1536 python3 -B tools/pups/bench_pups.py` | report | **125–150 ms/token steady** (was 226 before the expert cache); cold first token 449 ms (was 1383) | reported |
-| C2 | Tail latency over the same decode | same | report | see "Steady state" below | reported |
-| C3 | Numerical parity with an independent numpy oracle (40 layers) | `python3 -B tools/pups/test_pups_host.py` | argmax equal; logits ≤1e-4 | **argmax 96932 == 96932; max\|Δ\|=1.81e-5 (rel 1.58e-6); per-layer residual ≤5.19e-6** | met |
+| C1 | Median per-token latency, steady-state greedy decode | `PUPS_XCACHE_MB=1536 python3 -B tools/pups/bench_pups.py` | report | **p50 119.6 ms** over tokens 17–32 (all 32: p50 143.3); was 226 before the expert cache; cold first token 449 ms (was 1383) | reported |
+| C2 | Tail latency over the same decode | same | report | **p95 146.7 ms**, min 101.2 ms (tokens 17–32) | reported |
+| C3 | Numerical parity with an independent numpy oracle (40 layers) | `PUPS_XCACHE_MB=1536 python3 -B tools/pups/test_pups_host.py` | argmax equal; logits ≤1e-4 | **argmax 96932 == 96932; max\|Δ\|=1.812e-5 (rel 1.58e-6); per-layer residual ≤5.19e-6** (re-run with the cache on) | met |
 | C4 | Decode is exact vs the oracle's greedy chain | same + `bench_pups.py --compare` | identical ids | **4-token chain `[96932,14981,1698,660]` equal; 32-token chain equal** | met |
 | C5 | Byte reconciliation against the streaming ceiling | `test_pups_host.py` staging report + `/tmp/ledger.py` | ≥75 % of 80 GB/s | **2.57 GiB/token; 33 GiB/s effective in the GPU phase = 41 %**; expert bytes 261 MiB/token from device at ~1.0 GiB/s (QD 16) | not met |
 | C6 | No swap pressure during the decode | `test_pups_host.py` (F gate) | `Swapouts` delta == 0 | **+0** (idle control on this host measured +163,040 → system-wide counters are not gated) | met |
-| C7 | Memory stays inside the budget | same (F gate) | resident ≤14.0 GiB | **4.79 GiB peak** (staged 4.03); + expert cache 1.06 GiB at steady state | met |
+| C7 | Memory stays inside the budget | same (F gate) | resident ≤14.0 GiB | **3.88 GiB peak** (staged 3.22); + expert cache 1.26 GiB at 32 tokens = ~5.1 GiB | met |
 | C8 | The expert cache is semantically invisible | `PUPS_XCACHE_MB=0` vs `1536` on the same token | identical logits | **max\|Δ\| = 0.0, identical bits** | met |
 
 ## The storage tier (measured 2026-12-26)
@@ -92,6 +92,10 @@ contain only 2,023 distinct pairs → **90.1 % repeat**, working set ~1.7 GB. LR
 | 12 | 201 | 83.8 | 42.2 |
 | 16 | 165 | 92.8 | 18.7 |
 | **p50 (tokens 2–16)** | **192** | | |
+
+32-token run, `PUPS_XCACHE_MB=1536`: last half (tokens 17–32) **p50 119.6 ms, p95 146.7 ms, min 101.2 ms**,
+96–97 % hit, 7–9 MiB device read per token. `PUPS_XCACHE_MB=4096` gives the same numbers (the cache
+never exceeds 1.26 GiB), which is the compulsory-miss floor: 9.9 % of picks are first-time experts.
 
 Steady state after 16 tokens: cache 1.06 GiB, 1,344 entries.
 
