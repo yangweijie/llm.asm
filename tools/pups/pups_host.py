@@ -172,26 +172,44 @@ class ExpertProj:
         ctypes.memmove(self.rowmap_p, self.rowmap_np.ctypes.data, 4 * self.nslots)
         return [int(x) for x in self.rowmap_np]
 
-    def stage_slots(self, parts, sel) -> list[int]:
+    def stage_slots(self, parts, sel, pool=None) -> list[int]:
         """`stage` from per-slot arrays instead of the pack's mmap views.
 
         `parts[k]` is the (trits, scale, ratio) byte arrays of slot k's expert,
         each starting at that expert's first trit / first scale / first ratio
         -- exactly what `stage` copies out of the pack.  Used by the expert
         LRU cache: a hit is a RAM memmove instead of a page-in.
+
+        The slot rows are computed first (they depend on each other), then the
+        copies run on `pool` when one is given: in-chain each layer's source
+        arrays are cold, so a single thread gets ~6 GB/s where 4-8 threads
+        reach the machine's RAM bandwidth.
         """
+        plan = []
         prev_row, prev_end = None, 0
         for k, e in enumerate(sel):
             e = int(e)
             tri, scl, rat = parts[k]
             r = self._slot(k, e, prev_row, prev_end)
             dst = (r * self.K) // 5
+            plan.append((k, r, dst))
+            prev_row, prev_end = r, dst + tri.nbytes
+
+        def copy(item):
+            k, r, dst = item
+            tri, scl, rat = parts[k]
             ctypes.memmove(self.tri_p + dst, tri.ctypes.data, tri.nbytes)
             ctypes.memmove(self.scl_p + 2 * ((r * self.K) // 256),
                            scl.ctypes.data, scl.nbytes)
             ctypes.memmove(self.rat_p + (r * self.K) // 16, rat.ctypes.data, rat.nbytes)
+
+        if pool is None or len(plan) < 2:
+            for item in plan:
+                copy(item)
+        else:
+            list(pool.map(copy, plan))
+        for k, r, _ in plan:
             self.rowmap_np[k] = r
-            prev_row, prev_end = r, dst + tri.nbytes
         ctypes.memmove(self.rowmap_p, self.rowmap_np.ctypes.data, 4 * self.nslots)
         return [int(x) for x in self.rowmap_np]
 
@@ -666,8 +684,8 @@ class PupsMetal(Qwen4Metal):
                     keys[i],
                     tuple(g_["gate_up_proj"][k] for k in ("trits", "scale", "ratio")),
                     tuple(g_["down_proj"][k] for k in ("trits", "scale", "ratio")))
-        self.gu.stage_slots([x[0] for x in ent], sels)
-        self.dn.stage_slots([x[1] for x in ent], sels)
+        self.gu.stage_slots([x[0] for x in ent], sels, pool=self._xpool)
+        self.dn.stage_slots([x[1] for x in ent], sels, pool=self._xpool)
 
     def forward2_pups(self, tok0, tok1, pos, ctx_prev=(-1, -1)):
         """Two-token verify pass; returns (argmax0, argmax1, res0, res1)."""
@@ -970,8 +988,8 @@ class PupsMetal(Qwen4Metal):
                     keys[i],
                     tuple(g["gate_up_proj"][k] for k in ("trits", "scale", "ratio")),
                     tuple(g["down_proj"][k] for k in ("trits", "scale", "ratio")))
-        rows = (self.gu.stage_slots([x[0] for x in ent], sel),
-                self.dn.stage_slots([x[1] for x in ent], sel))
+        rows = (self.gu.stage_slots([x[0] for x in ent], sel, pool=self._xpool),
+                self.dn.stage_slots([x[1] for x in ent], sel, pool=self._xpool))
         return rows
 
     def _moe_route_emit(self, l):
