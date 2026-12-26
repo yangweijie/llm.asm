@@ -657,6 +657,9 @@ class PupsMetal(Qwen4Metal):
                  [c_uint(8192)], [8192, 1, 1])
 
     def _moe2_route(self, l):
+        self._run_cached(("moe2_route", l), self._moe2_route_emit, l)
+
+    def _moe2_route_emit(self, l):
         b = self.b2
         self._gemv2(10, l, b["x"][0], b["x"][1], b["logits_e"][0], b["logits_e"][1], 256, 2048)
         self._ctx_encode("q4_moe_route2", [b["logits_e"][0], b["logits_e"][1],
@@ -664,6 +667,9 @@ class PupsMetal(Qwen4Metal):
                          [c_uint(256), c_uint(8)], [2, 1, 1], threads=(32, 1, 1))
 
     def _moe2_experts(self, l):
+        self._run_cached(("moe2_experts", l), self._moe2_experts_emit, l)
+
+    def _moe2_experts_emit(self, l):
         """Steps A-F for both tokens: slots 0-7 are token 0's experts, 8-15 token 1's."""
         b = self.b2
         gu, dn = self.gu, self.dn
