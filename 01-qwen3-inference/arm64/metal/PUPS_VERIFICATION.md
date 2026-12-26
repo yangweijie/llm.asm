@@ -9,7 +9,7 @@ Run everything from the repo root.
 
 | # | Criterion | Command | Target | Current | Status |
 |---|---|---|---|---|---|
-| C1 | Median per-token latency, steady-state greedy decode | `python3 -B tools/pups/bench_pups.py` | report | **greedy 71.9 / speculative 58.3 ms/token** (64-token cycles, cache warm, load1 5.7; 17.2 t/s). 128-token run earlier in the session: 154.1 / 104.6. Was 226 before any caching | reported |
+| C1 | Median per-token latency, steady-state greedy decode | `python3 -B tools/pups/bench_pups.py` | report | **speculative 57.6–90 ms/token (11–17 t/s) depending on load**; greedy 71.9 (load1 5.7). 128-token run earlier in the session: greedy p50 154.1 / spec 104.6. Was 226 before any caching | reported |
 | C2 | Tail latency over the same decode | same | report | **greedy p95 221.6 ms** (max 247.8) over 128 tokens; p50 154.1 | reported |
 | C3 | Numerical parity with an independent numpy oracle (40 layers) | `python3 -B tools/pups/test_pups_host.py` | argmax equal; logits ≤1e-4 | **argmax 10417 == 10417; max\|Δ\|=9.775e-06 (rel 7.36e-7); per-layer residual ≤1.717e-05** (norm +1 fix) | met |
 | C4 | Decode is exact vs the oracle's greedy chain | same + `bench_pups.py --compare` | identical ids | **4-token chain `[10417,3840,313,198]` equal** (after the norm +1 fix) | met |
