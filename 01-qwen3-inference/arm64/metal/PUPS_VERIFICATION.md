@@ -11,7 +11,7 @@ Run everything from the repo root.
 |---|---|---|---|---|---|
 | C1 | Median per-token latency, steady-state greedy decode | `python3 -B tools/pups/bench_pups.py` | report | **greedy 82.2 / speculative 60.4 ms/token** (48-token cycles, zero-copy slot pool); was 226 before any caching | reported |
 | C2 | Tail latency over the same decode | same | report | **p95 124.4 ms**, min 92.8 ms (256-token run, last half) | reported |
-| C3 | Numerical parity with an independent numpy oracle (40 layers) | `python3 -B tools/pups/test_pups_host.py` | argmax equal; logits ≤1e-4 | **argmax 10417 == 10417; max\|Δ\|=9.775e-06 (rel 7.36e-7); per-layer residual ≤1.717e-05** (after the norm +1 fix) | met |
+| C3 | Numerical parity with an independent numpy oracle (40 layers) | `python3 -B tools/pups/test_pups_host.py` | argmax equal; logits ≤1e-4 | **argmax 10417 == 10417; max\|Δ\|=9.775e-06 (rel 7.36e-7); per-layer residual ≤1.717e-05** (norm +1 fix; re-verified with the zero-copy slot pool) | met |
 | C4 | Decode is exact vs the oracle's greedy chain | same + `bench_pups.py --compare` | identical ids | **4-token chain `[10417,3840,313,198]` equal** (after the norm +1 fix) | met |
 | C5 | Byte reconciliation against the streaming ceiling | `test_pups_host.py` staging report + `/tmp/ledger.py` | ≥75 % of 80 GB/s | **2.57 GiB/token; 33 GiB/s effective in the GPU phase = 41 %**; expert bytes 261 MiB/token from device at ~1.0 GiB/s (QD 16) | not met |
 | C6 | No swap pressure during the decode | `test_pups_host.py` (F gate) | `Swapouts` delta == 0 | **+0** (idle control on this host measured +163,040 → system-wide counters are not gated) | met |
