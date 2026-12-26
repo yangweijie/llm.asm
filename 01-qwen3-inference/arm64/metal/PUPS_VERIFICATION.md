@@ -37,6 +37,20 @@ The M4's measured streaming ceiling is 80–84 GB/s (PROFILE_Q4.md:244), so:
 and the expert kernels at ~40 GiB/s (they run at 17.8 GiB/s in-chain today, 0.52 ms per layer of
 which `pp_moe_gu8_s` is 0.52).
 
+**The 0.15 ms per-launch fixed term of `pp_moe_gu8_s` is per-thread serial latency, not launch
+structure** (2026-12-26): a staging-only probe costs 0.0128 ms, a constant-table variant is
+*slower* (0.275 vs 0.173 ms), and the full kernel takes 0.1637 / 0.1377 / 0.1393 ms at grid
+128 / 512 / 1024 threads — flat, so one thread's row dot over K=2048 is the ~0.14 ms floor.
+Splitting a row across threads (split-K) was already tested and rejected (no gain, breaks
+bit-identity). Merging the per-layer launches or keeping threadgroups resident therefore cannot
+raise the expert phase.
+
+**Even with the expert phase at zero**, dense 1808 + lm_head 515 = 2323 MiB / 75 GiB/s =
+31 ms/token = 32 t/s single-token. 60 t/s needs ≤1.25 GiB/token, i.e. an N≥4 weight-sharing
+pass with high acceptance — and the chained MTP draft accepts only 0.58. **60 t/s is not
+reachable with this model on this machine**; 17.9 t/s speculative / 13.0 t/s greedy is the
+delivered state.
+
 Where the 91 ms two-token pass goes (measured, warm): dense part 0.78 ms/layer (58 GiB/s, at the
 ceiling), MoE part 0.85 ms/layer (17 GiB/s), lm_head 8 ms, sync 8 ms (41 × 0.2 ms round trip),
 encode 4.6 ms.
