@@ -9,14 +9,14 @@ Run everything from the repo root.
 
 | # | Criterion | Command | Target | Current | Status |
 |---|---|---|---|---|---|
-| C1 | Median per-token latency, steady-state greedy decode | `python3 -B tools/pups/bench_pups.py` | report | **greedy 109.8 / speculative 92.2 ms/token** (48-token cycles, interleaved ×3); was 226 before any caching | reported |
-| C2 | Tail latency over the same decode | same | report | **p95 124.4 ms**, min 92.8 ms (256-token run, last half) | reported |
+| C1 | Median per-token latency, steady-state greedy decode | `python3 -B tools/pups/bench_pups.py` | report | **greedy p50 154.1 / speculative 104.6 ms/token** (128-token chains, cache warm, load1 ~5); 48-token cycles give greedy 109.8 / spec 92.2. Was 226 before any caching | reported |
+| C2 | Tail latency over the same decode | same | report | **greedy p95 221.6 ms** (max 247.8) over 128 tokens; p50 154.1 | reported |
 | C3 | Numerical parity with an independent numpy oracle (40 layers) | `python3 -B tools/pups/test_pups_host.py` | argmax equal; logits ≤1e-4 | **argmax 10417 == 10417; max\|Δ\|=9.775e-06 (rel 7.36e-7); per-layer residual ≤1.717e-05** (norm +1 fix) | met |
 | C4 | Decode is exact vs the oracle's greedy chain | same + `bench_pups.py --compare` | identical ids | **4-token chain `[10417,3840,313,198]` equal** (after the norm +1 fix) | met |
 | C5 | Byte reconciliation against the streaming ceiling | `test_pups_host.py` staging report + `/tmp/ledger.py` | ≥75 % of 80 GB/s | **2.57 GiB/token; 33 GiB/s effective in the GPU phase = 41 %**; expert bytes 261 MiB/token from device at ~1.0 GiB/s (QD 16) | not met |
 | C6 | No swap pressure during the decode | `test_pups_host.py` (F gate) | `Swapouts` delta == 0 | **+0** (idle control on this host measured +163,040 → system-wide counters are not gated) | met |
 | C7 | Memory stays inside the budget | same (F gate) | resident ≤14.0 GiB | **6.47 GiB peak** (staged 5.78 = 3.22 roles + expert cache + 464 MiB MTP head); Swapouts +0 | met |
-| C10 | Speculative decode (borrowed MTP head) is exact greedy and faster | `generate_mtp_pups([9707], 48)` vs `generate_pups([9707], 48)`, interleaved ×3 | identical ids; speedup | **identical ids; paired median 1.11–1.19× across sessions (111.7 → 100.9 at load1 5.6, 109.8 → 92.2 at load1 ~4); acceptance 78–85%** | met |
+| C10 | Speculative decode (borrowed MTP head) is exact greedy and faster | `generate_mtp_pups([9707], 48)` vs `generate_pups([9707], 48)`, interleaved ×3 | identical ids; speedup | **identical ids; 128-token chains: greedy 153.5 → speculative 104.6 ms/token = 1.47×, acceptance 91%**; 48-token chains: 1.11–1.19×, acceptance 78–85% | met |
 | C9 | **The model produces coherent text** (independent of our own reference) | `generate_pups([9707], 16)` vs the same token on q4idx | coherent continuation | **met** after the norm +1 fix: `ualityCheck {\n  display: flex;\n  flex-direction: column;` (q4idx: `uality {\n  display: flex;…`); MTP draft acceptance 47/48 = 97.9% | **met** |
 | C8 | The expert cache is semantically invisible | `PUPS_XCACHE_MB=0` vs `1536` and vs `4096` on the same token | identical logits | **max\|Δ\| = 0.0, identical bits** (both sizes) | met |
 
