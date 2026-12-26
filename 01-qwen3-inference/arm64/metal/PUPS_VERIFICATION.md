@@ -20,6 +20,27 @@ Run everything from the repo root.
 | C9 | **The model produces coherent text** (independent of our own reference) | `generate_pups([9707], 16)` vs the same token on q4idx | coherent continuation | **met** after the norm +1 fix: `ualityCheck {\n  display: flex;\n  flex-direction: column;` (q4idx: `uality {\n  display: flex;…`); MTP draft acceptance 47/48 = 97.9% | **met** |
 | C8 | The expert cache is semantically invisible | `PUPS_XCACHE_MB=0` vs `1536` and vs `4096` on the same token | identical logits | **max\|Δ\| = 0.0, identical bits** (both sizes) | met |
 
+## Throughput ceiling (2026-12-26)
+
+Per-token bytes (byte ledger): lm_head 515 MiB + dense 1808 MiB + experts 261 MiB = **2.48 GiB**.
+The M4's measured streaming ceiling is 80–84 GB/s (PROFILE_Q4.md:244), so:
+
+| design | bytes/token | floor at 75 GiB/s | measured |
+|---|---:|---:|---:|
+| single-token pass | 2.48 GiB | 34 ms = **29 t/s** | 76.8 ms = 13 t/s |
+| two-token pass | 1.42 GiB | 19 ms = **52 t/s** | 56.0 ms = 17.9 t/s |
+| four-token pass | 0.84 GiB | 11 ms = 89 t/s | — (not implemented) |
+| eight-token pass | 0.55 GiB | 7 ms = 145 t/s | — (not implemented) |
+
+**60 t/s (16.7 ms/token) is not reachable with the two-token pass**: it would need 2.48 GiB in
+16.7 ms = 152 GiB/s, twice the machine's DRAM bandwidth. Reaching it needs an N≥4 verify pass
+and the expert kernels at ~40 GiB/s (they run at 17.8 GiB/s in-chain today, 0.52 ms per layer of
+which `pp_moe_gu8_s` is 0.52).
+
+Where the 91 ms two-token pass goes (measured, warm): dense part 0.78 ms/layer (58 GiB/s, at the
+ceiling), MoE part 0.85 ms/layer (17 GiB/s), lm_head 8 ms, sync 8 ms (41 × 0.2 ms round trip),
+encode 4.6 ms.
+
 ## Usable state (2026-12-26)
 
 The criteria the model has to meet to be usable on a 16 GiB M4, and where each is evidenced:
