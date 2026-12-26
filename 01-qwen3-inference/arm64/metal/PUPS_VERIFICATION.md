@@ -9,9 +9,9 @@ Run everything from the repo root.
 
 | # | Criterion | Command | Target | Current | Status |
 |---|---|---|---|---|---|
-| C1 | Median per-token latency, steady-state greedy decode | `python3 -B tools/pups/bench_pups.py` | report | **speculative 57.6–90 ms/token (11–17 t/s) depending on load**; greedy 71.9 (load1 5.7). 128-token run earlier in the session: greedy p50 154.1 / spec 104.6. Was 226 before any caching | reported |
-| C2 | Tail latency over the same decode | same | report | **greedy p95 221.6 ms** (max 247.8) over 128 tokens; p50 154.1 | reported |
-| C3 | Numerical parity with an independent numpy oracle (40 layers) | `python3 -B tools/pups/test_pups_host.py` | argmax equal; logits ≤1e-4 | **argmax 10417 == 10417; max\|Δ\|=9.775e-06 (rel 7.36e-7); per-layer residual ≤1.717e-05** (norm +1 fix) | met |
+| C1 | Median per-token latency, steady-state greedy decode | `python3 -B tools/pups/bench_pups.py` | report | **final: greedy 76.8 / speculative 56.0 ms/token = 13.0 / 17.9 t/s** (64-token cycles, load1 19.4). Was 226 before any caching | reported |
+| C2 | Tail latency over the same decode | same | report | greedy p95 221.6 ms over 128 tokens at load1 ~5.6; at load1 19.4 p50 is 76.8 | reported |
+| C3 | Numerical parity with an independent numpy oracle (40 layers) | `python3 -B tools/pups/test_pups_host.py` | argmax equal; logits ≤1e-4 | **argmax 10417 == 10417; max\|Δ\|=9.775e-06 (rel 7.36e-7); per-layer residual ≤1.717e-05** (final code: dedupe + spec caching) | met |
 | C4 | Decode is exact vs the oracle's greedy chain | same + `bench_pups.py --compare` | identical ids | **4-token chain `[10417,3840,313,198]` equal** (after the norm +1 fix) | met |
 | C5 | Byte reconciliation against the streaming ceiling | `test_pups_host.py` staging report + `/tmp/ledger.py` | ≥75 % of 80 GB/s | **2.57 GiB/token; 33 GiB/s effective in the GPU phase = 41 %**; expert bytes 261 MiB/token from device at ~1.0 GiB/s (QD 16) | not met |
 | C6 | No swap pressure during the decode | `test_pups_host.py` (F gate) | `Swapouts` delta == 0 | **+0** (idle control on this host measured +163,040 → system-wide counters are not gated) | met |
@@ -28,8 +28,8 @@ The criteria the model has to meet to be usable on a 16 GiB M4, and where each i
 |---|---|---|---|
 | coherent output | matches the same-base model | `ualityCheck {\n  display: flex;…` (q4idx: `uality {\n  display: flex;…`) | C9 |
 | exact greedy | speculative ids == greedy ids | identical over 128 and 64 tokens | C10 |
-| throughput | ≥ 10 t/s | **17.2 t/s** (speculative, 64-token cycles) | C1 |
-| latency | p50 ≤ 100 ms/token | **58.3 ms** speculative / 71.9 ms greedy | C1/C2 |
+| throughput | ≥ 10 t/s | **17.9 t/s** (speculative, 64-token cycles at load1 19.4) | C1 |
+| latency | p50 ≤ 100 ms/token | **56.0 ms** speculative / 76.8 ms greedy | C1/C2 |
 | memory | resident ≤ 14 GiB, Swapouts 0 | 3.9–6.5 GiB, Swapouts +0 | C7 |
 | numerics | argmax equal, logits ≤ 1e-4 vs the numpy oracle | argmax 10417, max\|Δ\| 9.775e-06, routing 40/40 | C3/C4 |
 | cold start | recorded, not gated | first token 0.45–0.85 s (expert cache filling) | — |
