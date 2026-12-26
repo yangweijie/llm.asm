@@ -3,8 +3,10 @@
 
 The prompt comes from the pack's own `tokenizer.json` (`qwen4_text.Tokenizer`),
 so the chain the model is asked to continue is the chain its tokenizer produced.
-The decode is plain single-token greedy (`pups_host.PupsMetal.forward_pups`,
-no MTP: the pack has no MTP tensors), the same control flow the S5 gate uses.
+The decode is greedy (`pups_host.PupsMetal.forward_pups`).  With `--mtp` it
+runs the speculative path (`generate_mtp_pups`) using the MTP head extracted
+into `<pack>/mtp/` by tools/pups/extract_mtp.py; the ids are the same greedy
+chain, only the number of verify passes changes.
 
 The oracle is the S5 numpy reference, imported from `test_pups_host.Ref` --
 not re-derived here and not compared against any `q4idx` WANT sequence.
@@ -113,12 +115,17 @@ def run_ref(prompt, n, path):
 # ---------------------------------------------------------------------------
 # Metal chain
 # ---------------------------------------------------------------------------
-def run_metal(prompt, n, eos):
+def run_metal(prompt, n, eos, mtp=False):
     from pups_host import PupsMetal
 
     t0 = time.perf_counter()
     host = PupsMetal()
     t_build = time.perf_counter() - t0
+    if mtp:
+        t1 = time.perf_counter()
+        ids, stats = host.generate_mtp_pups(prompt, n, stop_ids={eos})
+        dt = 1000.0 * (time.perf_counter() - t1)
+        return ids, [dt / max(len(ids), 1)] * len(ids), 0, t_build, stats
     host.reset()
     logits = None
     for pos, t in enumerate(prompt):
@@ -134,7 +141,7 @@ def run_metal(prompt, n, eos):
         logits, nd = r["logits"], r["dispatches"]
         ms.append(1000.0 * (time.perf_counter() - t1))
         pos += 1
-    return ids, ms, nd, t_build
+    return ids, ms, nd, t_build, None
 
 
 def main():
@@ -148,12 +155,17 @@ def main():
         return run_ref(prompt, n, ref_path)
 
     print(f"prompt: {len(prompt)} ids {prompt[:12]}{'...' if len(prompt) > 12 else ''}")
-    ids, ms, nd, t_build = run_metal(prompt, n, eos_id(folder))
+    ids, ms, nd, t_build, stats = run_metal(prompt, n, eos_id(folder), mtp="--mtp" in args)
     dt = sum(ms)
     print(f"METRIC ms_per_token={dt / max(len(ids), 1):.1f}")
     print(f"METRIC load1={load1():.2f}")
+    extra = ""
+    if stats:
+        extra = (f", accept {stats['accepted']}/{stats['drafts']} = "
+                 f"{stats['accepted'] / max(stats['drafts'], 1) * 100:.0f}% "
+                 f"({stats['rounds']} verify passes)")
     print(f"metal: {len(ids)}/{n} ids, {dt / 1000:.2f}s for the chain "
-          f"({dt / max(len(ids), 1):.0f} ms/token, {nd} dispatches/token, "
+          f"({dt / max(len(ids), 1):.0f} ms/token, {nd} dispatches/token{extra}, "
           f"host built in {t_build:.1f}s), load1 {load1():.2f}")
     print(f"metal ids={ids}")
 
