@@ -51,6 +51,31 @@ pass with high acceptance — and the chained MTP draft accepts only 0.58. **60 
 reachable with this model on this machine**; 17.9 t/s speculative / 13.0 t/s greedy is the
 delivered state.
 
+### Dense re-quantization to Q4_K: measured, rejected (2026-12-26)
+
+The dense roles are 1808 MiB of the 2.48 GiB ledger (73%), so 8-bit -> 4-bit is the
+one change that could move the byte floor.  `tools/pups/pups_q4k.py` writes the
+ggml Q4_K block the engine's `case 12` decoder reads (`kernels_qwen4.msl:1536`),
+agrees with the Metal decode to rel 3.6e-7, and `pups_dense.Q4_ROLES` stages
+roles 35/36/40/45/21/22/24/25 as dtype 12 under `PUPS_DENSE_Q4=1`.
+
+| measurement | result |
+|---|---|
+| bytes | 1808 MiB -> 958 MiB (144 B/256 vs 34 B/32) |
+| kernel A/B, interleaved 8 cycles (role 35) | 1.33x, 6/8 wins |
+| kernel A/B (role 22) | 1.49x, 7/8 wins |
+| kernel A/B (role 36) | **0.86x**, 3/8 wins |
+| kernel A/B (role 21) | **0.82x**, 3/8 wins |
+| end-to-end A/B, interleaved 3 cycles, greedy 32 tokens | 147.5 vs 159.6 ms/token = **1.08x**, 3/3 wins |
+| weight error | 8.7-9.3% relative on every dense role |
+| output | diverges from the Q8_0 chain at token 13 |
+
+The Q4_K kernels are not uniformly faster per byte: `q4_gemv` is one thread per row,
+so the roles whose Q8_0 path is already at 20+ GiB/s lose.  A 1.08x for a ~9%
+weight error and a diverging token stream fails the pre-registered gate, and even a
+perfect 1.9x on all nine roles would only move the dense phase (34% of the pass) by
+~1.2x -> ~21 t/s.  **Rejected; `PUPS_DENSE_Q4` defaults to off.**
+
 Where the 91 ms two-token pass goes (measured, warm): dense part 0.78 ms/layer (58 GiB/s, at the
 ceiling), MoE part 0.85 ms/layer (17 GiB/s), lm_head 8 ms, sync 8 ms (41 × 0.2 ms round trip),
 encode 4.6 ms.

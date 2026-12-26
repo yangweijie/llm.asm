@@ -60,7 +60,11 @@ files through `pups_pack.Pack`.
 """
 from __future__ import annotations
 
+import os
+
 import numpy as np
+
+import pups_q4k as pq
 
 VHEADS = 32          # GDN value heads
 KHEADS = 16          # GDN key/query heads (2 value heads per key head)
@@ -82,6 +86,25 @@ F32_ROLES = frozenset({3, 20, 23, 30, 32, 33, 34, 43, 44, 52, 53, 62, 63, 64, 65
 # mean of +1.0 with std and correlation unchanged, and no other role differs.
 # Without the +1 the model writes degenerate text (findings M14.11/M14.12).
 NORM_ROLES = frozenset({3, 20, 23, 43, 44, 52, 53, 63, 64, 65})
+
+# Roles re-quantized from the pack's Q8_128 to Q4_K (dtype 12) after staging.
+# The dense part is 1808 MiB of the 2.48 GiB per-token ledger, so 144 B/256 vs
+# 34 B/32 halves it on paper; `pups_q4k` writes the ggml block layout that
+# `q4_dot_block` case 12 decodes.  The shared expert (15/16/17) stays Q8_0: the
+# engine reaches it through `q4_gemv2w_s`, which strides 256-value blocks the
+# same way Q4_K does but reads a Q5_K nibble layout.  Set PUPS_DENSE_Q4=0 to
+# stage the Q8_0 baseline (the A/B switch).
+Q4_ROLES = frozenset({35, 36, 40, 45, 21, 22, 24, 25})
+
+
+def q4_roles():
+    """Q4_ROLES when PUPS_DENSE_Q4=1, else nothing.
+
+    Default off: the interleaved end-to-end A/B measured 147.5 vs 159.6 ms/token
+    (1.08x, 3/3 wins) for a ~9% weight error on every dense role and a diverging
+    token stream (findings M14.24).  Kept as the A/B switch.
+    """
+    return Q4_ROLES if os.environ.get("PUPS_DENSE_Q4") == "1" else frozenset()
 
 VHEAD_PERMUTE_CONV = True
 
@@ -372,6 +395,8 @@ class Staged:
     def as_f32(self):
         if self.dtype == "q8_0":
             return decode_q8_0(self.data)
+        if self.dtype == "q4_k":
+            return pq.decode(self.data, self.rows, self.K)
         if self.dtype == "f32":
             return np.asarray(self.data, dtype=np.float32)
         if self.dtype == "bf16":
@@ -489,6 +514,9 @@ def stage_role(pack, role: int, layer: int = 0) -> Staged:
     data = np.concatenate(datas, axis=0)
     if role in NORM_ROLES:
         data = data + np.float32(1.0)
+    if dtype == "q8_0" and role in q4_roles() and K % pq.QK_K == 0:
+        data = pq.quantize(decode_q8_0(data), rows, K)
+        dtype = "q4_k"
     return Staged(role, layer, dtype, rows, K, data, info)
 
 

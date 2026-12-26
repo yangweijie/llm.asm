@@ -71,7 +71,7 @@ from pups_pack import DEFAULT, Pack  # noqa: E402
 from qwen4_host import CTX, M4Metal, Qwen4Metal  # noqa: E402
 
 # staged dtype -> the engine's ggml dtype code (`_gemv` and the kernels switch on it)
-DTYPE_CODE = {"q8_0": 8, "bf16": 30, "f32": 0, "i64": 31}
+DTYPE_CODE = {"q8_0": 8, "q4_k": 12, "bf16": 30, "f32": 0, "i64": 31}
 
 # Concatenated into ONE Metal source, in this order (the same set qwen35_host.py
 # compiles, plus the S4/S5 expert kernels): kernels_qwen35.msl uses q4_sigmoid

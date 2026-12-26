@@ -56,6 +56,7 @@ sys.path.insert(0, str(METAL))
 sys.path.insert(0, str(HERE))
 
 import pups_dense as pd  # noqa: E402
+import pups_q4k as pq  # noqa: E402
 import test_pups_dense as tpd  # noqa: E402
 from pups_engram import EngramHash, EngramTable  # noqa: E402
 from pups_pack import DEFAULT, Pack  # noqa: E402
@@ -162,6 +163,13 @@ def ref_role(pack, role, layer):
         # requantized.  Model exactly that (the S2 A gate measured maxrel ~5e-4).
         w = np.array(w, np.float32, copy=True)
         w[256:260] = pd.decode_q8_0(pd.q8_0_from_f32(w[256:260]))
+    if role in pd.q4_roles():
+        # the dense roles are re-quantized to Q4_K on staging; the reference has
+        # to see the same block-rounded weights
+        w = np.ascontiguousarray(w, np.float32)
+        rows, K = w.shape[0], int(np.prod(w.shape[1:]))
+        if K % pq.QK_K == 0:
+            w = pq.decode(pq.quantize(w, rows, K), rows, K)
     return np.ascontiguousarray(w, np.float32)
 
 
