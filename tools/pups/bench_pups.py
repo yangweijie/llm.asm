@@ -154,6 +154,7 @@ def main():
     if "--ref-only" in args:                      # the subprocess entry point
         return run_ref(prompt, n, ref_path)
 
+    print(f"warm-up: {int(arg('--warm', 32))} tokens (untimed, fills the expert cache)")
     print(f"prompt: {len(prompt)} ids {prompt[:12]}{'...' if len(prompt) > 12 else ''}")
     ids, ms, nd, t_build, stats = run_metal(prompt, n, eos_id(folder), mtp="--mtp" in args)
     dt = sum(ms)
