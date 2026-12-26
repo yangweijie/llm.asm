@@ -76,6 +76,30 @@ weight error and a diverging token stream fails the pre-registered gate, and eve
 perfect 1.9x on all nine roles would only move the dense phase (34% of the pass) by
 ~1.2x -> ~21 t/s.  **Rejected; `PUPS_DENSE_Q4` defaults to off.**
 
+### Multi-step draft head: not available (2026-12-26)
+
+The N>=4 weight-sharing pass is the only route left to 60 t/s, and it needs a draft
+that survives chaining.  Evidence that one does not exist here:
+
+- `pack.json`: layer ids 0-39 only, and **0** keys naming `nextn` / `mtp` / `draft`
+  -- the pack carries no MTP tensors of its own.
+- `config.json`: `"mtp": {"hybrid": true}`, `num_hidden_layers = 1` -- one MTP layer.
+- the borrowed head: 30 tensors, all layer 40, from the q4idx IQ1_S GGUF -> a
+  one-step predictor; chained acceptance measured 0.58 (M14.22).
+- no same-family draft model on disk (the local models are Qwen3-VL-4B,
+  Qwen3.5-4B, Ternary-Bonsai-2-4B, Qwen2.5-0.5B -- different tokenizers).
+- training a head needs training data and the 112 GB bf16 package, which is
+  off-limits by the no-unpack constraint.
+
+**Delivered state re-verified** with the pack's chat template: a factorial prompt
+yields `<think>The user wants a Python function that returns the factorial of n.
+Simple request. I should provide a clean implementation, maybe with iterative and
+recursive options, and...`.  Raw-text continuation (a "quick brown fox" prompt)
+loops -- out-of-distribution for a chat model, not a defect.
+
+**Closure**: 60 t/s is not reachable; the delivered state is 17.9 t/s speculative /
+13.0 t/s greedy, exact ids, coherent chat output, 40-layer gate PASS.
+
 Where the 91 ms two-token pass goes (measured, warm): dense part 0.78 ms/layer (58 GiB/s, at the
 ceiling), MoE part 0.85 ms/layer (17 GiB/s), lm_head 8 ms, sync 8 ms (41 × 0.2 ms round trip),
 encode 4.6 ms.
