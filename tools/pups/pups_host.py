@@ -314,8 +314,10 @@ class PupsMetal(Qwen4Metal):
         self._spec = spec
         self.b = {k: mk(it * n) for k, (it, n) in spec.items()}
         self.state_bytes = sum(it * n for it, n in spec.values())
-        self.b2 = {}
-        self.snap_ssm = mk(4)
+        # two-token verify pass: every scratch buffer exists twice (qwen4_host.py:453)
+        self.b2 = {k: (mk(it * n), mk(it * n)) for k, (it, n) in spec.items()}
+        # the two-token SSM ping-pong writes token 0's whole state here
+        self.snap_ssm = mk(4 * 30 * 32 * 128 * 128)
         self.snap_conv = mk(4 * 30 * 4 * 8192)
         self.snap_ple = mk(4 * 10 * 8192)
 
@@ -479,6 +481,283 @@ class PupsMetal(Qwen4Metal):
         self.gpu.commit()
         return int(np.frombuffer(self.gpu.read(self.b["am_idx"], 4), np.uint32)[0])
 
+    # -- two-token verify pass (MTP speculative decoding) ------------------
+    # The base class's 2-token path reads roles 31/35/41/42 through
+    # q4_gemv2wr_* kernels, which stride a row in 256-value blocks (Q5_K).
+    # The pack stages them as Q8_0 (32-value blocks), so the same rows must go
+    # through row-wise `_gemv2`, exactly like the single-token `_qsa_a_emit`.
+    def _qsa2_a_emit(self, l):
+        b = self.b2
+        x0, x1 = b["x"]
+        self._gemv2(40, l, x0, x1, b["qg"][0], b["qg"][1], 8192, 2048)
+        self._ctx_encode("q4_qsa_deint2", [b["qg"][0], b["q16"][0], b["g16"][0],
+                                           b["qg"][1], b["q16"][1], b["g16"][1]],
+                         [c_uint(16), c_uint(256)], [4096, 1, 1])
+        W43, off43 = self._wbuf(43, l)
+        self._ctx_encode("q4_rmsnorm_rope2", [b["q16"][0], b["q16"][1], W43,
+                                              b["cos"][0], b["sin"][0], b["cos"][1], b["sin"][1]],
+                         [c_uint(256), c_float(self.EPS)], [16, 1, 1], threads=(32, 1, 1),
+                         offsets=[0, 0, off43, 0, 0, 0, 0])
+        self._gemv2(41, l, x0, x1, b["k"][0], b["k"][1], 512, 2048)
+        self._gemv2(42, l, x0, x1, b["v"][0], b["v"][1], 512, 2048)
+        W44, off44 = self._wbuf(44, l)
+        self._ctx_encode("q4_rmsnorm_rope2", [b["k"][0], b["k"][1], W44,
+                                              b["cos"][0], b["sin"][0], b["cos"][1], b["sin"][1]],
+                         [c_uint(256), c_float(self.EPS)], [2, 1, 1], threads=(32, 1, 1),
+                         offsets=[0, 0, off44, 0, 0, 0, 0])
+
+    def _gdn2_emit(self, l, idx, swap):
+        g, b = self.gpu, self.b2
+        cbase, sbase = idx * 4 * 8192 * 4, idx * 32 * 128 * 128 * 4
+        x0, x1 = b["x"]
+        self._gemv2(35, l, x0, x1, b["qkvz"][0], b["qkvz"][1], 12288, 2048)
+        self._gemv2(31, l, x0, x1, b["ba"][0], b["ba"][1], 64, 2048)
+        Wdt, offdt = self._wbuf(33, l)
+        Wsa, offsa = self._wbuf(30, l)
+        W32, off32 = self._wbuf(32, l)
+        W34, off34 = self._wbuf(34, l)
+        for t in (0, 1):  # conv history is sequential in position order
+            self._ctx_encode("q4_gdn_conv_step",
+                     [self.b["gdn_conv"], b["qkvz"][t], W32, b["co"][t], self.snap_conv],
+                     [c_uint(8192), c_uint(1 if t == 0 else 0)], [8192, 1, 1],
+                     offsets=[cbase, 0, off32, 0, cbase])
+        self._ctx_encode("q4_l2norm_qk2",
+                 [b["co"][0], b["co"][1], b["qn"][0], b["qn"][1], b["kn"][0], b["kn"][1],
+                  b["ba"][0], b["ba"][1], Wdt, Wsa,
+                  b["beta"][0], b["beta"][1], b["g"][0], b["g"][1]],
+                 [c_float(self.EPS)], [32, 1, 1], threads=(32, 1, 1),
+                 offsets=[0, 0, 0, 0, 0, 0, 0, 0, offdt, offsa, 0, 0, 0, 0])
+        cur = self.b["ssm"] if swap == 0 else self.snap_ssm
+        oth = self.snap_ssm if swap == 0 else self.b["ssm"]
+        for t in (0, 1):
+            sin_buf = cur if t == 0 else oth
+            sout_buf = oth if t == 0 else cur
+            self._ctx_encode("q4_gdn_rec_io", [sin_buf, sout_buf, b["qn"][t], b["kn"][t], b["co"][t],
+                                               b["o"][t], b["beta"][t], b["g"][t]],
+                             [], [4, 32, 1], threads=(32, 1, 1),
+                             offsets=[sbase, sbase, 0, 0, 16384, 0, 0, 0])
+        self._ctx_encode("q4_gdn_norm_gate2",
+                 [b["o"][0], b["o"][1], W34, b["o"][0], b["o"][1], b["qkvz"][0], b["qkvz"][1]],
+                 [c_uint(128), c_float(self.EPS)], [32, 1, 1], threads=(32, 1, 1),
+                 offsets=[0, 0, off34, 0, 0, 32768, 32768])
+        self._gemv2(36, l, b["o"][0], b["o"][1], b["o2"][0], b["o2"][1], 2048, 4096)
+
+    def _ple2(self, l, ctx0, ctx1, defer_ple=False):
+        """`_ple` for two tokens; the pack's role 62 is already F32 (no deq_f16)."""
+        g, b = self.gpu, self.b2
+        W60, o60 = self._wbuf(60, l)
+        W61, o61 = self._wbuf(61, l)
+        W62, o62 = self._wbuf(62, l)
+        W63, o63 = self._wbuf(63, l)
+        W64, o64 = self._wbuf(64, l)
+        W65, o65 = self._wbuf(65, l)
+        if not defer_ple:
+            self._upload_ple_emb_ctx(ctx0, b["ple_emb"][0])
+            self._upload_ple_emb_ctx(ctx1, b["ple_emb"][1])
+        self._gemv2(60, l, b["ple_emb"][0], b["ple_emb"][1], b["ple_key"][0], b["ple_key"][1], 8192, 2048)
+        self._gemv2(61, l, b["ple_emb"][0], b["ple_emb"][1], b["ple_val"][0], b["ple_val"][1], 2048, 2048)
+        for t in (0, 1):
+            g.encode("q4_rmsnorm_w", [b["ple_key"][t], W63, b["ple_key"][t]],
+                     [c_uint(2048), c_float(self.EPS)], [4, 1, 1], threads=(32, 1, 1),
+                     offsets=[0, o63, 0])
+            g.encode("q4_rmsnorm_w", [b["res"][t], W64, b["ple_qry"][t]],
+                     [c_uint(2048), c_float(self.EPS)], [4, 1, 1], threads=(32, 1, 1),
+                     offsets=[0, o64, 0])
+        g.encode("q4_ple_gate2", [b["ple_key"][0], b["ple_qry"][0], b["ple_val"][0], b["ple_gated"][0],
+                                  b["ple_key"][1], b["ple_qry"][1], b["ple_val"][1], b["ple_gated"][1]],
+                 [c_uint(2048), c_uint(4)], [4, 1, 1], threads=(32, 1, 1))
+        for t in (0, 1):
+            g.encode("q4_rmsnorm_w", [b["ple_gated"][t], W65, b["ple_nrm"][t]],
+                     [c_uint(2048), c_float(self.EPS)], [4, 1, 1], threads=(32, 1, 1),
+                     offsets=[0, o65, 0])
+        for t in (0, 1):  # PLE conv history is sequential in position order
+            g.encode("q4_shift_rows", [self.b["ple_conv"]], [c_uint(8192), c_uint(10)], [8192, 1, 1])
+            g.encode("q4_copy", [b["ple_nrm"][t], self.b["ple_conv"]], [c_uint(8192)], [8192, 1, 1],
+                     offsets=[0, 9 * 32768, 0])
+            if t == 0:
+                g.encode("q4_copy", [self.b["ple_conv"], self.snap_ple], [c_uint(10 * 8192)],
+                         [10 * 8192, 1, 1])
+            g.encode("q4_ple_conv", [self.b["ple_conv"], W62, b["ple_out"][t]],
+                     [c_uint(8192)], [8192, 1, 1], offsets=[0, o62, 0])
+        g.encode("q4_vec_add3_2", [b["res"][0], b["ple_gated"][0], b["ple_out"][0],
+                                   b["res"][1], b["ple_gated"][1], b["ple_out"][1]],
+                 [c_uint(8192)], [8192, 1, 1])
+
+    def _moe2_route(self, l):
+        b = self.b2
+        self._gemv2(10, l, b["x"][0], b["x"][1], b["logits_e"][0], b["logits_e"][1], 256, 2048)
+        self._ctx_encode("q4_moe_route2", [b["logits_e"][0], b["logits_e"][1],
+                                           b["sel"][0], b["sel"][1], b["w"][0], b["w"][1]],
+                         [c_uint(256), c_uint(8)], [2, 1, 1], threads=(32, 1, 1))
+
+    def _moe2_experts(self, l):
+        """Steps A-F for both tokens: slots 0-7 are token 0's experts, 8-15 token 1's."""
+        b = self.b2
+        gu, dn = self.gu, self.dn
+        for t, xhs in ((0, self.xhs0), (1, self.xhs2)):
+            self._ctx_encode("q35_fwht_sign", [b["x"][t], self.sgn2048, xhs],
+                             [c_uint(2048), c_uint(1), c_uint(0)], [4, 1, 1], threads=(512, 1, 1))
+        for t, xhs, act in ((0, self.xhs0, self.act8_0), (1, self.xhs2, self.act8_2)):
+            self._ctx_encode("pp_moe_gu8_s",
+                             [gu.tri, gu.scl, gu.rat, xhs, b["gt8"][t], b["up8"][t],
+                              gu.rowmap, self.steps],
+                             [c_uint(2048), c_uint(512), c_uint(8), c_uint(1024),
+                              c_uint(512), c_uint(gu.tri_n)],
+                             [((2 * 8 * 512) + 63) // 64, 1, 1], threads=(64, 1, 1),
+                             offsets=[0, 0, 0, 0, 0, 0, t * 32, 0])
+            self._ctx_encode("q4_silu_mul", [b["gt8"][t], b["up8"][t], b["gu8"][t]],
+                             [c_uint(8 * 512)], [8 * 512, 1, 1])
+            self._ctx_encode("q35_fwht_sign", [b["gu8"][t], self.sgn512x8, act],
+                             [c_uint(8 * 512), c_uint(1), c_uint(0)], [8, 1, 1], threads=(512, 1, 1))
+            self._ctx_encode("pp_moe_down8_s",
+                             [dn.tri, dn.scl, dn.rat, act, b["down8"][t], dn.rowmap, self.steps],
+                             [c_uint(512), c_uint(2048), c_uint(8), c_uint(2048), c_uint(dn.tri_n)],
+                             [((8 * 2048) + 63) // 64, 1, 1], threads=(64, 1, 1),
+                             offsets=[0, 0, 0, 0, 0, t * 32, 0])
+            self._ctx_encode("q4_moe_combine8", [b["o"][t], b["down8"][t], b["w"][t]],
+                             [c_uint(2048), c_uint(8)], [2048, 1, 1])
+        # shared expert (roles 15/16/17 are staged Q8_0 -> row-wise gemv2)
+        self._gemv2(15, l, b["x"][0], b["x"][1], b["gt"][0], b["gt"][1], 512, 2048)
+        self._gemv2(16, l, b["x"][0], b["x"][1], b["up"][0], b["up"][1], 512, 2048)
+        self._ctx_encode("q4_silu_mul2", [b["gt"][0], b["up"][0], b["gu"][0],
+                                          b["gt"][1], b["up"][1], b["gu"][1]],
+                         [c_uint(512)], [512, 1, 1])
+        self._gemv2(17, l, b["gu"][0], b["gu"][1], b["sh"][0], b["sh"][1], 2048, 512)
+        W11, off11 = self._wbuf(11, l)
+        self._ctx_encode("q4_shexp_finish2",
+                         [b["o"][0], b["o"][1], b["sh"][0], b["sh"][1], b["x"][0], b["x"][1], W11],
+                         [c_uint(2048), c_uint(0)], [1, 1, 1], threads=(256, 1, 1),
+                         offsets=[0, 0, 0, 0, 0, 0, off11])
+
+    def _stage_experts2(self, l, sel0, sel1):
+        """Stage 16 experts (token 0's in slots 0-7, token 1's in 8-15)."""
+        sels = [int(e) for e in sel0] + [int(e) for e in sel1]
+        keys = [(l, e) for e in sels]
+        # the two tokens often pick the same expert: pop once, reuse the entry
+        ent, seen, miss = [None] * len(keys), {}, []
+        for i, k in enumerate(keys):
+            if k in seen:
+                ent[i] = seen[k]
+                self.xcache_hit += 1
+                continue
+            e_ = self.xcache.pop(k, None)
+            if e_ is not None:
+                seen[k] = ent[i] = e_
+                self.xcache[k] = e_
+                self.xcache_hit += 1
+            else:
+                miss.append(i)
+        if miss:
+            jobs = []
+            for i in miss:
+                l_, e = keys[i]
+                for proj in ("gate_up_proj", "down_proj"):
+                    p_, spans = self._expert_reqs(l_, e, proj)
+                    jobs += [(i, l_, proj, p_, ext, n, off) for ext, n, off in spans]
+            if self._xpool is None:
+                self._xpool = ThreadPoolExecutor(self.xcache_qd)
+            got = {}
+            for i, proj, ext, arr in self._xpool.map(self._read_task, jobs):
+                got.setdefault(i, {}).setdefault(proj, {})[ext] = arr
+                self.xread_bytes += arr.nbytes
+            for i in miss:
+                g_ = got[i]
+                ent[i] = self._cache_put(
+                    keys[i],
+                    tuple(g_["gate_up_proj"][k] for k in ("trits", "scale", "ratio")),
+                    tuple(g_["down_proj"][k] for k in ("trits", "scale", "ratio")))
+        self.gu.stage_slots([x[0] for x in ent], sels)
+        self.dn.stage_slots([x[1] for x in ent], sels)
+
+    def forward2_pups(self, tok0, tok1, pos, ctx_prev=(-1, -1)):
+        """Two-token verify pass; returns (argmax0, argmax1, res0, res1)."""
+        if not 0 <= pos < CTX - 1:
+            raise ValueError(f"pos {pos} out of range [0, {CTX - 1})")
+        g, b = self.gpu, self.b2
+        g.upload(b["res"][0], np.tile(self._embed_tok(tok0), 4))
+        g.upload(b["res"][1], np.tile(self._embed_tok(tok1), 4))
+        ctx0 = self._ple_ctx([tok0, ctx_prev[0], ctx_prev[1]])
+        ctx1 = self._ple_ctx([tok1, tok0, ctx_prev[0]])
+        g.begin()
+        gdn_idx = 0
+        for l in range(40):
+            if l == self.ple_layer:
+                self._ple2(l, ctx0, ctx1)
+            self._hc_read2(20, l)
+            if (self.rec_mask >> l) & 1:
+                self._gdn2(l, gdn_idx)
+                gdn_idx += 1
+                src = "o2"
+            else:
+                self._qsa2(l, l >> 2, pos)
+                src = "o"
+            self._hc_write2(src_key=src)
+            self._hc_read2(23, l)
+            self._moe2_route(l)
+            self._flush()                       # both sels decide which bytes to stream
+            sel0 = np.frombuffer(g.read(b["sel"][0], 32), np.uint32).copy()
+            sel1 = np.frombuffer(g.read(b["sel"][1], 32), np.uint32).copy()
+            self._stage_experts2(l, sel0, sel1)
+            g.begin()
+            self._moe2_experts(l)
+            self._hc_write2()
+        self._hc_read2(3, -1)
+        self._gemv2(2, -1, b["x"][0], b["x"][1], b["logits"][0], b["logits"][1], 248320, 2048)
+        for t in (0, 1):
+            self._ctx_encode("q4_argmax", [b["logits"][t], b["am_idx"][t]],
+                             [c_uint(248320)], [1, 1, 1], threads=(1024, 1, 1))
+        self._flush()
+        i0 = int(np.frombuffer(g.read(b["am_idx"][0], 4), np.uint32)[0])
+        i1 = int(np.frombuffer(g.read(b["am_idx"][1], 4), np.uint32)[0])
+        r0 = np.frombuffer(g.read(b["res"][0], 8192 * 4), np.float32).copy()
+        r1 = np.frombuffer(g.read(b["res"][1], 8192 * 4), np.float32).copy()
+        return i0, i1, r0, r1
+
+    def generate_mtp_pups(self, prompt_ids, n_tokens, stop_ids=None):
+        """Greedy speculative decode with the MTP draft head (exact greedy)."""
+        stop = {self.ple_eos} if stop_ids is None else set(stop_ids)
+        self.reset()
+        hist = list(prompt_ids)
+        pos, logits, res_prev = 0, None, np.zeros(8192, np.float32)
+        for t in prompt_ids:
+            sr = {}
+            r = self.forward_pups(int(t), pos, snap_res=sr)
+            logits, res_prev, pos = r["logits"], sr[39], pos + 1
+        self.toks = [hist[-1], hist[-2] if len(hist) > 1 else -1,
+                     hist[-3] if len(hist) > 2 else -1]
+        pending = int(np.argmax(logits))
+        out, stats = [], {"rounds": 0, "drafts": 0, "accepted": 0}
+        while len(out) < n_tokens:
+            if pending in stop:
+                break
+            out.append(pending)
+            if len(out) >= n_tokens:
+                break
+            ctx_prev = (hist[-1] if hist else -1, hist[-2] if len(hist) > 1 else -1)
+            d = self.mtp_draft(res_prev, pending, pos)
+            stats["drafts"] += 1
+            stats["rounds"] += 1
+            i0, i1, r0, r1 = self.forward2_pups(pending, d, pos, ctx_prev=ctx_prev)
+            if i0 == d:
+                stats["accepted"] += 1
+                hist += [pending, d]
+                self.toks = [d, pending, ctx_prev[0]]
+                pos += 2
+                res_prev = r1
+                if i0 in stop:
+                    break
+                out.append(i0)
+                if len(out) >= n_tokens:
+                    break
+                pending = i1
+            else:
+                self.rollback_to_tok0()
+                hist.append(pending)
+                pos += 1
+                res_prev = r0
+                pending = i0
+        return out, stats
+
     # -- PLE (only the conv weight handling differs) -----------------------
     def _ple(self, l):
         """`qwen4_host.py:665-692` with the role-62 F16 dequant removed.
@@ -550,9 +829,13 @@ class PupsMetal(Qwen4Metal):
         _upload(self.gpu, p, np.tile(s512, 8))
         self.xhs, self.xhs_p = _new_buffer(self.gpu, 4 * 2048)
         self.act8, self.act8_p = _new_buffer(self.gpu, 4 * 8 * 512)
+        # two-token pass: per-token rotated activations + 16 expert slots
+        self.xhs2, self.xhs2_p = _new_buffer(self.gpu, 4 * 2048)
+        self.act8_2, self.act8_2_p = _new_buffer(self.gpu, 4 * 8 * 512)
+        self.xhs0, self.act8_0 = self.xhs, self.act8
         # one packed part holds 64 experts: rows_per_expert * 64 = prod(shape[:-1])
-        self.gu = ExpertProj(self.gpu, 2048, 1024)      # gate_up: [256,1024,2048]
-        self.dn = ExpertProj(self.gpu, 512, 2048)       # down:    [256,2048,512]
+        self.gu = ExpertProj(self.gpu, 2048, 1024, nslots=16)   # gate_up: [256,1024,2048]
+        self.dn = ExpertProj(self.gpu, 512, 2048, nslots=16)    # down:    [256,2048,512]
         self.expert_bytes = self.gu.bytes + self.dn.bytes
         b["_xhs"] = self.xhs
 

@@ -462,6 +462,10 @@ w[j]     = trit_j * max(scale_r, 1e-8)
 3. **专家稀疏读**：每 part `54,421,095 B` 覆盖 64 个专家，`850,330 B/专家`；top-8 × 40 层 ≈ `0.253 GiB/token`。若按整 part 读，超几何期望命中 `3.614` part/层 → ≈ `7.868 GB/token`（禁止）。`.tern` 的 scale 为奇字节，只读行时亦须 `.copy()` 后再解释 `<f2`。
 4. **小元数据常驻**：`levels[4]`、`signs[512/2048/4096]`、`rotation[512,512]` 与 safetensors 头索引常驻小 buffer，避免逐 token 重建。
 
+### 5.3b 2-token 验证路径（MTP 投机解码，2026-12-26）
+
+`PupsMetal` 的 2-token pass 需要重写三处：`_qsa2_a_emit`/`_gdn2_emit`（基础类的 `q4_gemv2wr_*` 按 256 值块 stride，pack 的 Q8_0 staging 是 32 值块 → 改走逐行 `_gemv2`）、`_ple2`（role 62 已 F32，去掉 `q4_deq_f16`）、`_moe2_experts`（16 槽流式专家，rowmap 偏移 0/32）。`snap_ssm` 必须是完整 48 MiB（2-token 的 SSM ping-pong 要写 token 0 的状态）。64 token：149.3 → 94.6 ms/token，接受率 88%，输出与贪心一致。
+
 ### 5.4 存储层级实测与专家 LRU（2026-12-26，已实现于 `tools/pups/pups_host.py`）
 
 **设备读曲线**（`F_NOCACHE` + `preadv`，`experts-00004-of-00004.safetensors`，冷偏移；卷为 USB SSD、HFS+、91 % 满）：
