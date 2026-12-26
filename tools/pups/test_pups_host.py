@@ -153,6 +153,10 @@ def rms_rope(x, w, cs, sn):
 def ref_role(pack, role, layer):
     """F32 role buffer, built by test_pups_dense's independent decoder."""
     w = tpd.reference_f32(pack, role, layer)
+    if role in pd.NORM_ROLES:
+        # the pack stores `w`, the engine's norm kernels want `1 + w` (see
+        # pups_dense.NORM_ROLES)
+        w = np.asarray(w, np.float32) + np.float32(1.0)
     if role in (21, 24):
         # the engine's role 21/24 is ONE Q8_0 tensor: its 4 BF16 inject rows are
         # requantized.  Model exactly that (the S2 A gate measured maxrel ~5e-4).

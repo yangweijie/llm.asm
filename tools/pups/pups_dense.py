@@ -76,6 +76,13 @@ Q8_BLOCK = 34        # [u16 d][32 x int8]
 #   62       q4_ple_conv (849)           63..65   q4_rmsnorm_shared_w (3602)
 F32_ROLES = frozenset({3, 20, 23, 30, 32, 33, 34, 43, 44, 52, 53, 62, 63, 64, 65})
 
+# The pack stores norm weights as `w`; the engine's norm kernels multiply by W
+# and expect `1 + w` (the q4idx checkpoint stores 1+w).  Verified 2026-12-26 by
+# comparing every staged role against the q4idx: exactly these roles differ by a
+# mean of +1.0 with std and correlation unchanged, and no other role differs.
+# Without the +1 the model writes degenerate text (findings M14.11/M14.12).
+NORM_ROLES = frozenset({3, 20, 23, 43, 44, 52, 53, 63, 64, 65})
+
 VHEAD_PERMUTE_CONV = True
 
 
@@ -480,6 +487,8 @@ def stage_role(pack, role: int, layer: int = 0) -> Staged:
     if any(i[2] != K for i in info):
         raise ValueError(f"role {role} parts disagree on K: {[i[2] for i in info]}")
     data = np.concatenate(datas, axis=0)
+    if role in NORM_ROLES:
+        data = data + np.float32(1.0)
     return Staged(role, layer, dtype, rows, K, data, info)
 
 

@@ -251,6 +251,10 @@ trits  = stack(digits, -1).flatten()[:count] - 1       # {-1,0,+1}；第 k 字�
 
 `signs[n]` 必须从 `pack.json` 读取，不能从 H 推导（实测 `signs[512]` 与 H 各行最大点积 `3.977`，远小于 `sqrt(512)=22.627`）。
 
+### 2.0b norm 权重的 +1 语义（2026-12-26 修正）
+
+pack 的 norm 权重（roles 3、20、23、43、44、52、53、63、64、65）存的是 `w`，而引擎内核直接乘 W，期望 `1+w`。逐 role 与 q4idx 对比：这些 role 的均值差恰好 +1.0000，std 与相关系数不变，其他 role 一个都不差。staging 时必须 `w += 1.0`（`pups_dense.NORM_ROLES`），否则模型输出退化。
+
 ### 2.1 ① 8-bit 权重（426 对 `.q`/`.s`）
 
 ```

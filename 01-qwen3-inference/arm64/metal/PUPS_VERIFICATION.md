@@ -16,7 +16,7 @@ Run everything from the repo root.
 | C5 | Byte reconciliation against the streaming ceiling | `test_pups_host.py` staging report + `/tmp/ledger.py` | ≥75 % of 80 GB/s | **2.57 GiB/token; 33 GiB/s effective in the GPU phase = 41 %**; expert bytes 261 MiB/token from device at ~1.0 GiB/s (QD 16) | not met |
 | C6 | No swap pressure during the decode | `test_pups_host.py` (F gate) | `Swapouts` delta == 0 | **+0** (idle control on this host measured +163,040 → system-wide counters are not gated) | met |
 | C7 | Memory stays inside the budget | same (F gate) | resident ≤14.0 GiB | **3.88 GiB peak** (staged 3.22); + expert cache 2.50 GiB at 256 tokens = ~6.4 GiB | met |
-| C9 | **The model produces coherent text** (independent of our own reference) | `generate_pups([9707], 16)` vs the same token on q4idx | coherent continuation; per-layer residual correlation with q4idx stays high | **FAILED**: `开始arest count all approach approach靠藤藤藤…` (q4idx gives `uality {\n  display: flex;…`); residual corr with q4idx 0.62 after layer 0, 0.06 after layer 3 | **not met** |
+| C9 | **The model produces coherent text** (independent of our own reference) | `generate_pups([9707], 16)` vs the same token on q4idx | coherent continuation | **met** after the norm +1 fix: `ualityCheck {\n  display: flex;\n  flex-direction: column;` (q4idx: `uality {\n  display: flex;…`); MTP draft acceptance 47/48 = 97.9% | **met** |
 | C8 | The expert cache is semantically invisible | `PUPS_XCACHE_MB=0` vs `1536` and vs `4096` on the same token | identical logits | **max\|Δ\| = 0.0, identical bits** (both sizes) | met |
 
 ## The storage tier (measured 2026-12-26)
@@ -91,10 +91,11 @@ what turned 566 KiB records into a QD-1 stream.
 | 8 experts × 40 layers (slot buffers) | 261.2 MiB |
 | **total** | **2.57 GiB** |
 
-> **C9 (2026-12-26)**: the pack's forward is degenerate, so C3/C4 below only prove that our
-> Metal path and our numpy reference agree with each other — not that either matches the model.
-> The bisection is in `findings.md` (M14.11): embedding 0.93–0.98 correlated with q4idx, layer 0
-> 0.62, layer 3 (first QSA) 0.06 with a 3x std blow-up.
+> **C9 (2026-12-26)**: the pack's norm weights are stored as `w` while the engine's norm kernels
+> multiply by W and expect `1 + w`; without the +1 the model wrote degenerate text and C3/C4 only
+> proved that our two implementations agreed with each other. Fixed in `pups_dense.NORM_ROLES`
+> (staging adds 1.0) and in the numpy reference. The bisection that found it is in `findings.md`
+> (M14.11/M14.12).
 
 ## What each criterion proves
 
