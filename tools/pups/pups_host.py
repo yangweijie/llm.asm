@@ -214,6 +214,57 @@ class ExpertProj:
         return [int(x) for x in self.rowmap_np]
 
 
+class SlotPool:
+    """Phase-correct expert slots for one projection, held in GPU buffers.
+
+    An expert's trits are a base-3 stream, so its bytes must start at a row
+    whose phase `(row * K) % 5` equals the expert's own phase
+    `((e & 63) * rpe * K) % 5`.  Slot k sits at row `k * S` with `S = rpe + 8`,
+    which is wide enough that consecutive slots never overlap, and its phase is
+    `(k * S * K) % 5` -- a bijection on Z/5 as long as `S * K % 5 != 0`
+    (gate_up: 1, down: 2), so every phase appears once per 5 consecutive slots.
+
+    Caching the expert *in* the slot removes the per-layer memmove: a hit only
+    writes the slot's row into `rowmap`.
+    """
+
+    def __init__(self, gpu, K: int, rpe: int, nslots: int):
+        self.K, self.rpe, self.nslots = K, rpe, nslots
+        self.S = rpe + 8
+        self.pmul = (self.S * K) % 5
+        if self.pmul == 0:
+            raise ValueError("slot spacing has a fixed phase")
+        self.tri_n = nslots * self.S * K // 5 + 64
+        self.scl_n = nslots * self.S * K // 256 + 64
+        self.rat_n = nslots * self.S * K // 16 + 64
+        self.tri, self.tri_p = _new_buffer(gpu, self.tri_n)
+        self.scl, self.scl_p = _new_buffer(gpu, 2 * self.scl_n)
+        self.rat, self.rat_p = _new_buffer(gpu, self.rat_n)
+        # free lists are indexed by PHASE, not by slot index: for `down` the
+        # phase is (2k) % 5, so slot k does not belong to list k.
+        self.free = [[] for _ in range(5)]
+        for k in range(nslots):
+            self.free[self.phase_of(k)].append(k)
+
+    def row(self, k: int) -> int:
+        return k * self.S
+
+    def phase_of(self, k: int) -> int:
+        return (k * self.pmul) % 5
+
+    def take(self, phase: int):
+        """Pop a free slot whose phase matches, or None."""
+        return self.free[phase].pop() if self.free[phase] else None
+
+    def give(self, k: int):
+        self.free[self.phase_of(k)].append(k)
+
+    def write(self, k: int, tri, scl, rat):
+        ctypes.memmove(self.tri_p + (self.row(k) * self.K) // 5, tri.ctypes.data, tri.nbytes)
+        ctypes.memmove(self.scl_p + 2 * ((self.row(k) * self.K) // 256), scl.ctypes.data, scl.nbytes)
+        ctypes.memmove(self.rat_p + (self.row(k) * self.K) // 16, rat.ctypes.data, rat.nbytes)
+
+
 def _new_buffer(gpu, nbytes: int):
     """MTLBuffer of `nbytes` plus its host pointer (no extra Python copy)."""
     buf = q4h._send(gpu.device, "newBufferWithLength:options:", c_void_p,
@@ -271,7 +322,7 @@ class PupsMetal(Qwen4Metal):
         self._ple_row_cache = {}
         self._exv = {}
         # expert LRU cache (see _stage_experts); PUPS_XCACHE_MB=0 disables it
-        mb = int(os.environ.get("PUPS_XCACHE_MB", xcache_mb if xcache_mb is not None else 4096))
+        mb = int(os.environ.get("PUPS_XCACHE_MB", xcache_mb if xcache_mb is not None else 6144))
         self.xcache_cap = max(mb, 0) << 20
         self.xcache = collections.OrderedDict()
         self.xcache_bytes = self.xcache_hit = self.xcache_miss = 0
@@ -615,12 +666,14 @@ class PupsMetal(Qwen4Metal):
         for t, xhs in ((0, self.xhs0), (1, self.xhs2)):
             self._ctx_encode("q35_fwht_sign", [b["x"][t], self.sgn2048, xhs],
                              [c_uint(2048), c_uint(1), c_uint(0)], [4, 1, 1], threads=(512, 1, 1))
+        gt_, gs_, gr_, grm_, gtn_ = self._exp_bufs("gate_up_proj", l)
+        dt_, ds_, dr_, drm_, dtn_ = self._exp_bufs("down_proj", l)
         for t, xhs, act in ((0, self.xhs0, self.act8_0), (1, self.xhs2, self.act8_2)):
             self._ctx_encode("pp_moe_gu8_s",
-                             [gu.tri, gu.scl, gu.rat, xhs, b["gt8"][t], b["up8"][t],
-                              gu.rowmap, self.steps],
+                             [gt_, gs_, gr_, xhs, b["gt8"][t], b["up8"][t],
+                              grm_, self.steps],
                              [c_uint(2048), c_uint(512), c_uint(8), c_uint(1024),
-                              c_uint(512), c_uint(gu.tri_n)],
+                              c_uint(512), c_uint(gtn_)],
                              [((2 * 8 * 512) + 63) // 64, 1, 1], threads=(64, 1, 1),
                              offsets=[0, 0, 0, 0, 0, 0, t * 32, 0])
             self._ctx_encode("q4_silu_mul", [b["gt8"][t], b["up8"][t], b["gu8"][t]],
@@ -628,8 +681,8 @@ class PupsMetal(Qwen4Metal):
             self._ctx_encode("q35_fwht_sign", [b["gu8"][t], self.sgn512x8, act],
                              [c_uint(8 * 512), c_uint(1), c_uint(0)], [8, 1, 1], threads=(512, 1, 1))
             self._ctx_encode("pp_moe_down8_s",
-                             [dn.tri, dn.scl, dn.rat, act, b["down8"][t], dn.rowmap, self.steps],
-                             [c_uint(512), c_uint(2048), c_uint(8), c_uint(2048), c_uint(dn.tri_n)],
+                             [dt_, ds_, dr_, act, b["down8"][t], drm_, self.steps],
+                             [c_uint(512), c_uint(2048), c_uint(8), c_uint(2048), c_uint(dtn_)],
                              [((8 * 2048) + 63) // 64, 1, 1], threads=(64, 1, 1),
                              offsets=[0, 0, 0, 0, 0, t * 32, 0])
             self._ctx_encode("q4_moe_combine8", [b["o"][t], b["down8"][t], b["w"][t]],
@@ -649,6 +702,9 @@ class PupsMetal(Qwen4Metal):
 
     def _stage_experts2(self, l, sel0, sel1):
         """Stage 16 experts (token 0's in slots 0-7, token 1's in 8-15)."""
+        if self.pools:
+            self._stage_pool(l, [(l, int(e)) for e in sel0] + [(l, int(e)) for e in sel1], 16)
+            return None
         sels = [int(e) for e in sel0] + [int(e) for e in sel1]
         keys = [(l, e) for e in sels]
         # the two tokens often pick the same expert: pop once, reuse the entry
@@ -854,6 +910,28 @@ class PupsMetal(Qwen4Metal):
         # one packed part holds 64 experts: rows_per_expert * 64 = prod(shape[:-1])
         self.gu = ExpertProj(self.gpu, 2048, 1024, nslots=16)   # gate_up: [256,1024,2048]
         self.dn = ExpertProj(self.gpu, 512, 2048, nslots=16)    # down:    [256,2048,512]
+        # zero-copy slot pools (used when the cache is on): one slot per cached
+        # (layer, expert), so a hit only rewrites the row map
+        # One slot pool per (layer, projection): the kernels index experts as
+        # `row * K` in 32 bits, so a single global pool would overflow.  Per
+        # layer the working set is ~50 experts (mean 50.6, max 101 over 64
+        # tokens), so `slots_per_layer` covers it and the LRU is per layer too.
+        self.slots_per_layer = 0
+        self.pools = {}
+        self.gu_rm = self.dn_rm = None
+        self.gu_rm_p = self.dn_rm_p = None
+        if self.xcache_cap:
+            self.slots_per_layer = max(16, self.xcache_cap // (40 * 849 * 1024))
+            self.slots_per_layer = min(self.slots_per_layer, 2032)   # row*K < 2^32
+            for l in range(40):
+                self.pools[(l, "gate_up_proj")] = SlotPool(
+                    self.gpu, 2048, 1024, self.slots_per_layer)
+                self.pools[(l, "down_proj")] = SlotPool(
+                    self.gpu, 512, 2048, self.slots_per_layer)
+            self.gu_rm, self.gu_rm_p = _new_buffer(self.gpu, 4 * 16)
+            self.dn_rm, self.dn_rm_p = _new_buffer(self.gpu, 4 * 16)
+            self.gu_rm_np = np.zeros(16, np.uint32)
+            self.dn_rm_np = np.zeros(16, np.uint32)
         self.expert_bytes = self.gu.bytes + self.dn.bytes
         b["_xhs"] = self.xhs
 
@@ -952,7 +1030,102 @@ class PupsMetal(Qwen4Metal):
         self.xcache_miss += 1
         return ent
 
+    def _exp_bufs(self, proj, l=0):
+        """(trits, scales, ratios, rowmap, trit_len) for the active path."""
+        if self.pools:
+            pool = self.pools[(l, proj)]
+            rm = self.gu_rm if proj == "gate_up_proj" else self.dn_rm
+            return pool.tri, pool.scl, pool.rat, rm, pool.tri_n
+        ep = self.gu if proj == "gate_up_proj" else self.dn
+        return ep.tri, ep.scl, ep.rat, ep.rowmap, ep.tri_n
+
+    def _alloc_slot(self, l, proj, phase):
+        """A free slot row of this layer's pool, evicting that layer's LRU."""
+        pool = self.pools[(l, proj)]
+        k = pool.take(phase)
+        if k is not None:
+            return pool.row(k)
+        for key in list(self.xcache):
+            if key[0] != l:
+                continue
+            old = self.xcache.pop(key)
+            self.pools[(l, "gate_up_proj")].give(old[0] // self.pools[(l, "gate_up_proj")].S)
+            self.pools[(l, "down_proj")].give(old[1] // self.pools[(l, "down_proj")].S)
+            k = pool.take(phase)
+            if k is not None:
+                return pool.row(k)
+        raise RuntimeError(f"layer {l} slot pool exhausted")
+
+    def _pread_into(self, ptr, fd, off, n):
+        a = np.ctypeslib.as_array((ctypes.c_uint8 * n).from_address(ptr))
+        got = 0
+        while got < n:
+            r = os.preadv(fd, [a[got:].data], off + got)
+            if r <= 0:
+                raise IOError(f"short read at {off}+{got}")
+            got += r
+
+    def _pool_read_task(self, job):
+        i, l, proj, p, ext, n, off, k = job
+        pool = self.pools[(l, proj)]
+        path, foff = self._expert_file(l, proj, ext, p)
+        fd = self._fd(path)
+        K = pool.K
+        if ext == "trits":
+            ptr = pool.tri_p + (pool.row(k) * K) // 5
+        elif ext == "scale":
+            ptr = pool.scl_p + 2 * ((pool.row(k) * K) // 256)
+        else:
+            ptr = pool.rat_p + (pool.row(k) * K) // 16
+        self._pread_into(ptr, fd, foff + off, n)
+        return i, n
+
+    def _stage_pool(self, l, keys, nslots):
+        """Fill `keys` (len <= nslots) into pool slots and write the row maps."""
+        rows = {"gate_up_proj": [0] * nslots, "down_proj": [0] * nslots}
+        miss, seen = [], {}
+        for i, key in enumerate(keys):
+            if key in seen:
+                rows["gate_up_proj"][i], rows["down_proj"][i] = seen[key]
+                self.xcache_hit += 1
+                continue
+            ent = self.xcache.pop(key, None)
+            if ent is not None:
+                self.xcache[key] = ent
+                seen[key] = ent
+                rows["gate_up_proj"][i], rows["down_proj"][i] = ent
+                self.xcache_hit += 1
+            else:
+                miss.append(i)
+        if miss:
+            jobs = []
+            for i in miss:
+                l_, e = keys[i]
+                for proj, pool in (("gate_up_proj", self.pools[(l_, "gate_up_proj")]),
+                                   ("down_proj", self.pools[(l_, "down_proj")])):
+                    p_, spans = self._expert_reqs(l_, e, proj)
+                    phase = ((e & 63) * pool.rpe * pool.K) % 5
+                    row = self._alloc_slot(l_, proj, phase)     # the row base
+                    rows[proj][i] = row
+                    jobs += [(i, l_, proj, p_, ext, n, off, row // pool.S) for ext, n, off in spans]
+            if self._xpool is None:
+                self._xpool = ThreadPoolExecutor(self.xcache_qd)
+            for i, n in self._xpool.map(self._pool_read_task, jobs):
+                self.xread_bytes += n
+            for i in miss:
+                key = keys[i]
+                self.xcache[key] = (rows["gate_up_proj"][i], rows["down_proj"][i])
+                self.xcache_miss += 1
+                self.xcache_bytes += 849 * 1024
+        self.gu_rm_np[:nslots] = rows["gate_up_proj"]
+        self.dn_rm_np[:nslots] = rows["down_proj"]
+        ctypes.memmove(self.gu_rm_p, self.gu_rm_np.ctypes.data, 4 * 16)
+        ctypes.memmove(self.dn_rm_p, self.dn_rm_np.ctypes.data, 4 * 16)
+
     def _stage_experts(self, l, sel):
+        if self.pools:
+            self._stage_pool(l, [(l, int(e)) for e in sel], len(sel))
+            return None
         if not self.xcache_cap:                     # control mode: no cache
             rows = (self.gu.stage(self._expert_views(l, "gate_up_proj"), sel),
                     self.dn.stage(self._expert_views(l, "down_proj"), sel))
@@ -1009,11 +1182,12 @@ class PupsMetal(Qwen4Metal):
         self._ctx_encode("q35_fwht_sign", [b["x"], self.sgn2048, self.xhs],
                          [c_uint(2048), c_uint(1), c_uint(0)], [4, 1, 1], threads=(512, 1, 1))
         # B. gate/up straight from the packed trits (up rows = 512..1023)
+        gt_, gs_, gr_, grm_, gtn_ = self._exp_bufs("gate_up_proj", l)
         self._ctx_encode("pp_moe_gu8_s",
-                         [gu.tri, gu.scl, gu.rat, self.xhs, b["gt8"], b["up8"],
-                          gu.rowmap, self.steps],
+                         [gt_, gs_, gr_, self.xhs, b["gt8"], b["up8"],
+                          grm_, self.steps],
                          [c_uint(2048), c_uint(512), c_uint(8), c_uint(1024),
-                          c_uint(512), c_uint(gu.tri_n)],
+                          c_uint(512), c_uint(gtn_)],
                          [((2 * 8 * 512) + 63) // 64, 1, 1], threads=(64, 1, 1))
         # C. silu(gate) * up
         self._ctx_encode("q4_silu_mul", [b["gt8"], b["up8"], b["gu8"]],
@@ -1023,10 +1197,11 @@ class PupsMetal(Qwen4Metal):
         self._ctx_encode("q35_fwht_sign", [b["gu8"], self.sgn512x8, self.act8],
                          [c_uint(8 * 512), c_uint(1), c_uint(0)], [8, 1, 1], threads=(512, 1, 1))
         # E. down_proj of the 8 experts, K = 512
+        dt_, ds_, dr_, drm_, dtn_ = self._exp_bufs("down_proj", l)
         self._ctx_encode("pp_moe_down8_s",
-                         [dn.tri, dn.scl, dn.rat, self.act8, b["down8"],
-                          dn.rowmap, self.steps],
-                         [c_uint(512), c_uint(2048), c_uint(8), c_uint(2048), c_uint(dn.tri_n)],
+                         [dt_, ds_, dr_, self.act8, b["down8"],
+                          drm_, self.steps],
+                         [c_uint(512), c_uint(2048), c_uint(8), c_uint(2048), c_uint(dtn_)],
                          [((8 * 2048) + 63) // 64, 1, 1], threads=(64, 1, 1))
         # F. weighted combine (q4_moe_combine8 overwrites o)
         self._ctx_encode("q4_moe_combine8", [b["o"], b["down8"], b["w"]],
