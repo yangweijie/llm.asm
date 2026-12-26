@@ -1,0 +1,9 @@
+{
+  "benchmarkHashes": {
+    "measure": "b599de7dd4fa098f0fc24da96a0ffd6225b2fabc0e40bca69c22100dcd0d21da",
+    "checks": "90f45ee31ce88c76ca34ced5bb5d2c4e04f569632430a23201cc6026fd07b341"
+  },
+  "pendingChecksFailed": false,
+  "autoresearchOff": true,
+  "maxIterations": 13
+}

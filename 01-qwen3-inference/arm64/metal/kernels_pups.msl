@@ -1,0 +1,44 @@
+// Pack-of-Pups expert ternary dot, correctness-first (1 thread per row).
+// Math (unpack.py:77-96, Hadamard moved to the activation side):
+//   w[i,j] = trit[i,j] * scale[i, j/256] * step[i, j/4] * signs[j] * H[j,k] / sqrt(512)
+//   y[i]   = sum_j w[i,j] x[j] = sum_j (trit*scale*step) * xhs[j],  xhs = (H x / sqrt(512)) * signs
+// so the kernel only decodes base-3 trits + 2-bit steps; the caller supplies xhs.
+// Grid = rows, threads = 1. Row width K is 512 (down_proj) or 2048 (gate_up_proj);
+// base-3 packing is continuous over the whole tensor, so a row is NOT byte aligned.
+kernel void pups_expert_dot(device const uchar *trits [[buffer(0)]],
+                            device const half *scale [[buffer(1)]],
+                            device const uchar *ratio [[buffer(2)]],
+                            device const float *xhs [[buffer(3)]],
+                            device float *out [[buffer(4)]],
+                            device const float *levels [[buffer(5)]],
+                            constant uint &K [[buffer(6)]],
+                            constant uint &rows [[buffer(7)]],
+                            uint r [[thread_position_in_grid]]) {
+    if (r >= rows) return;
+    float acc = 0.0f;
+    uint base = r * K;
+    uint ngroups = K >> 2;
+    for (uint g = 0u; g < ngroups; ++g) {
+        uint k0 = 4u * g;
+        int t[4];
+        uint nnz = 0u;
+        for (uint i = 0u; i < 4u; ++i) {
+            uint e = base + k0 + i;
+            uint byte = trits[e / 5u];
+            uint digit = e % 5u;
+            uint p = 1u;
+            for (uint d = 0u; d < digit; ++d) p *= 3u;
+            t[i] = int((byte / p) % 3u) - 1;
+            nnz += (t[i] != 0) ? 1u : 0u;
+        }
+        uint sidx = (base >> 2) + g;
+        uint code = (uint(ratio[sidx >> 2]) >> (2u * (sidx & 3u))) & 3u;
+        float used = sqrt(float(max(nnz, 1u)));
+        float step = clamp(1.0f + levels[code] / used, 0.125f, 2.0f);
+        for (uint i = 0u; i < 4u; ++i) {
+            uint k = k0 + i;
+            acc = fma(float(t[i]) * step * float(scale[(base >> 8) + (k >> 8)]), xhs[k], acc);
+        }
+    }
+    out[r] = acc;
+}

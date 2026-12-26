@@ -1,0 +1,168 @@
+// Pack-of-Pups MoE experts, streamed per selected expert -- S5.
+//
+// `kernels_pups_moe.msl` (S4, verified) keeps all four packed parts of a layer
+// resident and addresses expert `e` at row `(e & 63) * rows_per_expert` of part
+// `e >> 6`.  That is 215 MB of trits per layer, 8.7 GB over the 40 layers, which
+// does not fit next to the 2.4 GB of dense roles inside the 14 GiB budget, and
+// it reads every expert of a part to use 8 of them.
+//
+// Here the host copies only the byte ranges of the 8 routed experts into one
+// compact buffer per projection, so the resident expert footprint is ~7 MB
+// (gate_up 3.4 MB + down 1.7 MB, both reused by every layer).  The only change
+// to the verified math is where the row comes from: `rowmap[k]` instead of
+// `(sel[k] & 63) * rows_per_expert`.  `pp_row_dot` / `pp_group` and the three
+// base-3 tables are NOT duplicated -- they come from kernels_pups_moe.msl,
+// which must be concatenated BEFORE this file into the same Metal source
+// (`q35_fwht_sign` is not needed here; the caller rotates the activation).
+//
+// Row-map contract (the host's job, see tools/pups/pups_host.py):
+//   slot k of the compact buffer holds expert sel[k] starting at row rowmap[k],
+//   so its trits start at byte (rowmap[k] * K) / 5, its 256-trit scales at
+//   index (rowmap[k] * K) / 256 and its 4-trit step groups at (rowmap[k] * K)/16
+//   (K is a multiple of 256, so both are exact).
+//   The base-3 stream is continuous over a whole part and a row is NOT byte
+//   aligned, so the slot keeps the source digit phase:
+//       (rowmap[k] * K) % 5 == ((sel[k] & 63) * rows_per_expert * K) % 5
+//   With that, logical trit i of the slot sits at byte (rowmap[k]*K + i)/5,
+//   digit (rowmap[k]*K + i)%5 -- exactly the source byte/digit pair, because
+//   the host copies the source bytes contiguously from base/5 onward.
+//   `nbytes` is the trit buffer's length, used only to clamp the +1 byte read
+//   of the very last group (`pp_row_dot`'s `last`); give it the whole buffer.
+//
+// Everything else (steps table, up_base, topk, dispatch shape, threadgroup
+// staging of the tables) matches pp_moe_gu8 / pp_moe_down8 one to one, so a
+// buffer holding a whole part with rowmap[k] = (sel[k] & 63) * rows_per_expert
+// reproduces those kernels bit for bit (checked in test_pups_host.py, gate E).
+
+// gate_up_proj of the top-8 selected experts: one thread per (expert, half, row).
+// gt[k*rows + r] = gate rows r, up[k*rows + r] = up rows up_base + r.
+kernel void pp_moe_gu8_s(device const uchar *T [[buffer(0)]],
+                         device const half *S [[buffer(1)]],
+                         device const uchar *R [[buffer(2)]],
+                         device const float *xhs [[buffer(3)]],
+                         device float *gt [[buffer(4)]], device float *up [[buffer(5)]],
+                         device const uint *rowmap [[buffer(6)]],
+                         device const float *steps [[buffer(7)]],
+                         constant uint &K [[buffer(8)]],
+                         constant uint &rows [[buffer(9)]],
+                         constant uint &topk [[buffer(10)]],
+                         constant uint &rows_per_expert [[buffer(11)]],
+                         constant uint &up_base [[buffer(12)]],
+                         constant uint &nbytes [[buffer(13)]],
+                         uint idx [[thread_position_in_grid]],
+                         uint lid [[thread_index_in_threadgroup]],
+                         uint lsz [[threads_per_threadgroup]]) {
+    threadgroup uint T5[243];
+    threadgroup float4 TF[171];
+    threadgroup uint NZ[171];
+    for (uint i = lid; i < 243u; i += lsz) T5[i] = kT5[i];
+    for (uint i = lid; i < 171u; i += lsz) { TF[i] = kTF[i]; NZ[i] = kNz[i]; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint per = 2u * rows;
+    if (idx >= topk * per) return;
+    uint k = idx / per;
+    uint rem = idx - k * per;
+    uint is_up = (rem >= rows) ? 1u : 0u;
+    uint r = is_up != 0u ? (rem - rows) : rem;
+    uint row = rowmap[k] + (is_up != 0u ? (up_base + r) : r);
+    float acc = pp_row_dot(T5, TF, NZ, T, S, R, xhs, steps, row * K, K, nbytes);
+    if (is_up != 0u) up[k * rows + r] = acc;
+    else gt[k * rows + r] = acc;
+}
+
+// down_proj of the top-8 selected experts: one thread per (expert, row).
+// `gu` is the already-rotated silu(gate)*up (step D of the S4 wiring), K = 512.
+kernel void pp_moe_down8_s(device const uchar *T [[buffer(0)]],
+                           device const half *S [[buffer(1)]],
+                           device const uchar *R [[buffer(2)]],
+                           device const float *gu [[buffer(3)]],
+                           device float *down [[buffer(4)]],
+                           device const uint *rowmap [[buffer(5)]],
+                           device const float *steps [[buffer(6)]],
+                           constant uint &K [[buffer(7)]],
+                           constant uint &rows [[buffer(8)]],
+                           constant uint &topk [[buffer(9)]],
+                           constant uint &rows_per_expert [[buffer(10)]],
+                           constant uint &nbytes [[buffer(11)]],
+                           uint idx [[thread_position_in_grid]],
+                           uint lid [[thread_index_in_threadgroup]],
+                           uint lsz [[threads_per_threadgroup]]) {
+    threadgroup uint T5[243];
+    threadgroup float4 TF[171];
+    threadgroup uint NZ[171];
+    for (uint i = lid; i < 243u; i += lsz) T5[i] = kT5[i];
+    for (uint i = lid; i < 171u; i += lsz) { TF[i] = kTF[i]; NZ[i] = kNz[i]; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (idx >= topk * rows) return;
+    uint k = idx / rows;
+    uint r = idx - k * rows;
+    uint row = rowmap[k] + r;
+    down[k * rows + r] = pp_row_dot(T5, TF, NZ, T, S, R, gu + k * K, steps, row * K, K, nbytes);
+}
+
+// --- four-token Q8_0 GEMV: one weight read, four outputs -------------------
+//
+// Same shape as `q4_gemv2_sg4` (8 accumulators per thread) but 2 rows per
+// threadgroup instead of 4, so the four tokens share the weight read without
+// doubling the register count.  `dtype` is accepted for parity with the other
+// gemv kernels; only Q8_0 rows are used here.
+kernel void q4_gemv4_sg4(device const uchar *W [[buffer(0)]],
+                         device const float *x0 [[buffer(1)]], device const float *x1 [[buffer(2)]],
+                         device const float *x2 [[buffer(3)]], device const float *x3 [[buffer(4)]],
+                         device float *o0 [[buffer(5)]], device float *o1 [[buffer(6)]],
+                         device float *o2 [[buffer(7)]], device float *o3 [[buffer(8)]],
+                         constant uint &rows [[buffer(9)]], constant uint &K [[buffer(10)]],
+                         constant uint &dtype [[buffer(11)]], constant uint &row_offset [[buffer(12)]],
+                         uint g [[threadgroup_position_in_grid]],
+                         uint lane [[thread_index_in_threadgroup]]) {
+    uint r0 = g * 2u;
+    if (r0 >= rows) return;
+    uint nb = K / 32u;
+    uint rb = nb * 34u;
+    uint r1 = (r0 + 1u < rows) ? r0 + 1u : r0;
+    device const uchar *w0 = W + (row_offset + r0) * rb;
+    device const uchar *w1 = W + (row_offset + r1) * rb;
+    float a0 = 0.0f, a1 = 0.0f, b0 = 0.0f, b1 = 0.0f;
+    float c0 = 0.0f, c1 = 0.0f, d0 = 0.0f, d1 = 0.0f;
+    uint b = 0u;
+    for (; b + 3u < nb; b += 4u) {
+        uint o0_ = b * 34u;
+        uint j0 = b * 32u + lane;
+        float xa0 = x0[j0], xb0 = x0[j0 + 32u], xc0 = x0[j0 + 64u], xd0 = x0[j0 + 96u];
+        float xa1 = x1[j0], xb1 = x1[j0 + 32u], xc1 = x1[j0 + 64u], xd1 = x1[j0 + 96u];
+        float xa2 = x2[j0], xb2 = x2[j0 + 32u], xc2 = x2[j0 + 64u], xd2 = x2[j0 + 96u];
+        float xa3 = x3[j0], xb3 = x3[j0 + 32u], xc3 = x3[j0 + 64u], xd3 = x3[j0 + 96u];
+        for (uint k = 0; k < 4u; ++k) {
+            uint o = o0_ + k * 34u;
+            float xv0 = (k == 0u) ? xa0 : (k == 1u) ? xb0 : (k == 2u) ? xc0 : xd0;
+            float xv1 = (k == 0u) ? xa1 : (k == 1u) ? xb1 : (k == 2u) ? xc1 : xd1;
+            float xv2 = (k == 0u) ? xa2 : (k == 1u) ? xb2 : (k == 2u) ? xc2 : xd2;
+            float xv3 = (k == 0u) ? xa3 : (k == 1u) ? xb3 : (k == 2u) ? xc3 : xd3;
+            float v0 = float(int((signed char)w0[o + 2u + lane])) * q4_f16(q4_u16(w0 + o));
+            float v1 = float(int((signed char)w1[o + 2u + lane])) * q4_f16(q4_u16(w1 + o));
+            a0 = fma(v0, xv0, a0); a1 = fma(v1, xv0, a1);
+            b0 = fma(v0, xv1, b0); b1 = fma(v1, xv1, b1);
+            c0 = fma(v0, xv2, c0); c1 = fma(v1, xv2, c1);
+            d0 = fma(v0, xv3, d0); d1 = fma(v1, xv3, d1);
+        }
+    }
+    for (; b < nb; ++b) {
+        uint o = b * 34u;
+        uint j = b * 32u + lane;
+        float xv0 = x0[j], xv1 = x1[j], xv2 = x2[j], xv3 = x3[j];
+        float v0 = float(int((signed char)w0[o + 2u + lane])) * q4_f16(q4_u16(w0 + o));
+        float v1 = float(int((signed char)w1[o + 2u + lane])) * q4_f16(q4_u16(w1 + o));
+        a0 = fma(v0, xv0, a0); a1 = fma(v1, xv0, a1);
+        b0 = fma(v0, xv1, b0); b1 = fma(v1, xv1, b1);
+        c0 = fma(v0, xv2, c0); c1 = fma(v1, xv2, c1);
+        d0 = fma(v0, xv3, d0); d1 = fma(v1, xv3, d1);
+    }
+    float s0 = simd_sum(a0), t0 = simd_sum(a1);
+    float s1 = simd_sum(b0), t1 = simd_sum(b1);
+    float s2 = simd_sum(c0), t2 = simd_sum(c1);
+    float s3 = simd_sum(d0), t3 = simd_sum(d1);
+    if (lane == 0u) {
+        o0[r0] = s0; o1[r0] = s1; o2[r0] = s2; o3[r0] = s3;
+        if (r0 + 1u < rows) { o0[r1] = t0; o1[r1] = t1; o2[r1] = t2; o3[r1] = t3; }
+    }
+}

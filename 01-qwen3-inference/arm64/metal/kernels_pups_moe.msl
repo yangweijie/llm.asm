@@ -1,0 +1,304 @@
+// Pack-of-Pups MoE experts (PUPS_PACKED_SPEC.md ⑥ S4).
+//
+// The 256 ternary experts are consumed straight from the four packed parts of
+// the model directory -- no 111 GB unpack, no bf16 materialisation:
+//   D/experts-0000{i}.safetensors       <key>.trits  U8[(o*n+4)/5]  (5 base-3 per byte)
+//                                       <key>.scale  F16[o*n/256]
+//                                       <key>.shape  I64[2] = (o,n)
+//   D/expert-steps-0000{i}.safetensors  <key>.ratio  U8[o*n/16]    (4 x 2-bit per byte)
+// Part i (i = 1..4, packed in pack.json "files" order) holds experts 64*(i-1)..64*i-1,
+// i.e. the same expert index exists in every part but at a different row range, and
+// the trits of one part are one continuous base-3 stream (a row is NOT byte aligned).
+// Same-index pairing of experts-0000i with expert-steps-0000i is mandatory
+// (unpack.py:77-96, PUPS_PACKED_SPEC.md §2.3).
+//
+// Weight model per expert tensor of shape (o, n), row r, column j:
+//   trit  = ((trits[(r*n+j)/5] / 3^((r*n+j)%5)) % 3) - 1              in {-1,0,+1}
+//   g     = (r*n+j)/4                     (step group, 4 trits)
+//   nnz   = #{t in group : t != 0}        used = sqrt(max(nnz,1))
+//   code  = (ratio[(r*n+4*(j/4))/16] >> (2*(((r*n+4*(j/4))/4)%4))) & 3
+//   step  = clamp(1 + levels[code]/used, 0.125, 2.0)
+//   w_pre = trit * scale[(r*n+j)/256] * step * signs[n][j]
+//   W     = (w_pre reshaped to (o, n/512, 512)) @ (H512 / sqrt(512))
+// so  y[r] = sum_j W[r,j] x[j] = sum_j w_pre[r,j] * xhs[j]  with
+//   xhs[j] = signs[n][j] * (H512 x)[j] / sqrt(512)          <- activation side
+// which is exactly what q35_fwht_sign(inverse=1, perm=0) computes, per 512 block.
+//
+// ---------------------------------------------------------------------------
+// Activation-side wiring (the caller's job; no per-weight Hadamard anywhere)
+// ---------------------------------------------------------------------------
+// Let x be the 2048-wide MoE input of one token (hidden state after hc/norm).
+//   A. xhs_in = q35_fwht_sign(x, signs[2048], inverse=1, perm=0)
+//      -> xhs_in[j] = signs[2048][j] * (H512 x)[j] / sqrt(512), 4 blocks of 512.
+//      Dispatch grid=(4,1,1) threadgroups, threads=(512,1,1); signs buffer =
+//      pack.json "signs"["2048"] (NOT derived from H; PUPS_PACKED_SPEC.md §2.0).
+//   B. pp_moe_gu8(xhs_in) -> gt[k*I+r], up[k*I+r] (k = 0..topk-1, r = 0..I-1,
+//      I = moe_intermediate_size = 512).  Rows [0,512) of a packed gate_up_proj
+//      are the gate half and rows [512,1024) the up half (the merged-column
+//      convention: `up_base` is a kernel parameter, so a different split needs
+//      no kernel change).  K = 2048, rows_per_expert = 1024.
+//   C. q4_silu_mul(gt, up) -> gu (kernels_qwen4.msl:1321), 8*512 elements.
+//   D. xhs_act[k] = q35_fwht_sign(gu + k*512, signs[512], inverse=1, perm=0),
+//      one call per expert (n = 512, grid=(1,1,1) of 512 threads) because the
+//      signs buffer holds exactly 512 entries.  The silu*up product is the
+//      down_proj *input*, so it must be rotated too.
+//   E. pp_moe_down8(xhs_act, gu, sel) -> down[k*2048+r]; K = 512,
+//      rows_per_expert = 2048, rows = 2048.
+//   F. q4_moe_combine8(o, down, w) -> o  (kernels_qwen4.msl:2636), rows = 2048.
+// Routing is unchanged: q4_moe_route(kernels_qwen4.msl:1168) -> sel[8], w[8].
+// Every kernel here takes `thread_position_in_grid`; dispatch with any
+// threadgroup width W (grid = ceil(total/W) groups, threads = (W,1,1)).
+// The three base-3 tables are staged into threadgroup memory once per
+// threadgroup (all threads reach the barrier before any early return): the 32
+// lanes of a simdgroup index 32 *different* trit bytes, and divergent indexing
+// into `constant` memory is replayed once per distinct address; staging the
+// same tables into threadgroup memory measured 1.13-1.20x faster with
+// bit-identical output, and the table loads are ~1.5x of the kernel's time.
+// W >= 32 keeps the staging cost negligible.
+//
+// Buffer map (pp_moe_gu8)  0..3 trits part 0..3 | 4..7 scale part 0..3 |
+//                          8..11 ratio part 0..3 | 12 xhs | 13 gt | 14 up |
+//                          15 sel | 16 steps | consts 17..22
+// Buffer map (pp_moe_down8) 0..11 same 12 buffers | 12 gu (rotated, 8*512) |
+//                          13 down | 14 sel | 15 steps | consts 16..20
+// `steps` is 20 floats: steps[code*5 + nnz] = clamp(1 + levels[code]/sqrt(max(nnz,1)),
+// 0.125, 2.0) evaluated in float32 by the host from pack.json "levels"
+// (unpack.py:290-291).  nnz = 0 (an all-zero trit group) is identical to nnz = 1,
+// which the table encodes.
+//
+// Four trits are decoded per step ("4-value group"): one 2-byte window, one
+// table load for the trits, one for nnz, one for the step -- no per-trit
+// division and no per-group sqrt.  The reference 1-thread-per-row kernel
+// (kernels_pups.msl:8) spends, per trit, a divide by 5, a modulo 5, a power
+// loop and a variable integer division: ~15 source-level instructions against
+// ~5 here.  Measured on GPU time for the same rows and bytes: 3.7x (down_proj
+// K=512) and 4.7x (gate_up K=2048) in tools/pups/test_pups_moe.py.
+#pragma clang fp contract(off)
+#pragma clang fp reassociate(off)
+
+
+// ---------------------------------------------------------------------------
+// base-3 tables (generated; digit i of byte b sits at bits 2i..2i+1, value = digit)
+// ---------------------------------------------------------------------------
+// kT5[b]  = the five trits of byte b, digit i (trit index 5*k+i) at bit 2i.
+// kTF[v]  = a 4-trit window as float4 in {-1,0,+1}; v packs four 2-bit digits.
+// kNz[v]  = number of non-zero trits in that window.
+constant uint kT5[243] = {
+    0u, 1u, 2u, 4u, 5u, 6u, 8u, 9u, 10u, 16u, 17u, 18u,
+    20u, 21u, 22u, 24u, 25u, 26u, 32u, 33u, 34u, 36u, 37u, 38u,
+    40u, 41u, 42u, 64u, 65u, 66u, 68u, 69u, 70u, 72u, 73u, 74u,
+    80u, 81u, 82u, 84u, 85u, 86u, 88u, 89u, 90u, 96u, 97u, 98u,
+    100u, 101u, 102u, 104u, 105u, 106u, 128u, 129u, 130u, 132u, 133u, 134u,
+    136u, 137u, 138u, 144u, 145u, 146u, 148u, 149u, 150u, 152u, 153u, 154u,
+    160u, 161u, 162u, 164u, 165u, 166u, 168u, 169u, 170u, 256u, 257u, 258u,
+    260u, 261u, 262u, 264u, 265u, 266u, 272u, 273u, 274u, 276u, 277u, 278u,
+    280u, 281u, 282u, 288u, 289u, 290u, 292u, 293u, 294u, 296u, 297u, 298u,
+    320u, 321u, 322u, 324u, 325u, 326u, 328u, 329u, 330u, 336u, 337u, 338u,
+    340u, 341u, 342u, 344u, 345u, 346u, 352u, 353u, 354u, 356u, 357u, 358u,
+    360u, 361u, 362u, 384u, 385u, 386u, 388u, 389u, 390u, 392u, 393u, 394u,
+    400u, 401u, 402u, 404u, 405u, 406u, 408u, 409u, 410u, 416u, 417u, 418u,
+    420u, 421u, 422u, 424u, 425u, 426u, 512u, 513u, 514u, 516u, 517u, 518u,
+    520u, 521u, 522u, 528u, 529u, 530u, 532u, 533u, 534u, 536u, 537u, 538u,
+    544u, 545u, 546u, 548u, 549u, 550u, 552u, 553u, 554u, 576u, 577u, 578u,
+    580u, 581u, 582u, 584u, 585u, 586u, 592u, 593u, 594u, 596u, 597u, 598u,
+    600u, 601u, 602u, 608u, 609u, 610u, 612u, 613u, 614u, 616u, 617u, 618u,
+    640u, 641u, 642u, 644u, 645u, 646u, 648u, 649u, 650u, 656u, 657u, 658u,
+    660u, 661u, 662u, 664u, 665u, 666u, 672u, 673u, 674u, 676u, 677u, 678u,
+    680u, 681u, 682u,
+};
+
+constant float4 kTF[171] = {
+    {-1.0f,-1.0f,-1.0f,-1.0f}, {0.0f,-1.0f,-1.0f,-1.0f}, {1.0f,-1.0f,-1.0f,-1.0f}, {2.0f,-1.0f,-1.0f,-1.0f},
+    {-1.0f,0.0f,-1.0f,-1.0f}, {0.0f,0.0f,-1.0f,-1.0f}, {1.0f,0.0f,-1.0f,-1.0f}, {2.0f,0.0f,-1.0f,-1.0f},
+    {-1.0f,1.0f,-1.0f,-1.0f}, {0.0f,1.0f,-1.0f,-1.0f}, {1.0f,1.0f,-1.0f,-1.0f}, {2.0f,1.0f,-1.0f,-1.0f},
+    {-1.0f,2.0f,-1.0f,-1.0f}, {0.0f,2.0f,-1.0f,-1.0f}, {1.0f,2.0f,-1.0f,-1.0f}, {2.0f,2.0f,-1.0f,-1.0f},
+    {-1.0f,-1.0f,0.0f,-1.0f}, {0.0f,-1.0f,0.0f,-1.0f}, {1.0f,-1.0f,0.0f,-1.0f}, {2.0f,-1.0f,0.0f,-1.0f},
+    {-1.0f,0.0f,0.0f,-1.0f}, {0.0f,0.0f,0.0f,-1.0f}, {1.0f,0.0f,0.0f,-1.0f}, {2.0f,0.0f,0.0f,-1.0f},
+    {-1.0f,1.0f,0.0f,-1.0f}, {0.0f,1.0f,0.0f,-1.0f}, {1.0f,1.0f,0.0f,-1.0f}, {2.0f,1.0f,0.0f,-1.0f},
+    {-1.0f,2.0f,0.0f,-1.0f}, {0.0f,2.0f,0.0f,-1.0f}, {1.0f,2.0f,0.0f,-1.0f}, {2.0f,2.0f,0.0f,-1.0f},
+    {-1.0f,-1.0f,1.0f,-1.0f}, {0.0f,-1.0f,1.0f,-1.0f}, {1.0f,-1.0f,1.0f,-1.0f}, {2.0f,-1.0f,1.0f,-1.0f},
+    {-1.0f,0.0f,1.0f,-1.0f}, {0.0f,0.0f,1.0f,-1.0f}, {1.0f,0.0f,1.0f,-1.0f}, {2.0f,0.0f,1.0f,-1.0f},
+    {-1.0f,1.0f,1.0f,-1.0f}, {0.0f,1.0f,1.0f,-1.0f}, {1.0f,1.0f,1.0f,-1.0f}, {2.0f,1.0f,1.0f,-1.0f},
+    {-1.0f,2.0f,1.0f,-1.0f}, {0.0f,2.0f,1.0f,-1.0f}, {1.0f,2.0f,1.0f,-1.0f}, {2.0f,2.0f,1.0f,-1.0f},
+    {-1.0f,-1.0f,2.0f,-1.0f}, {0.0f,-1.0f,2.0f,-1.0f}, {1.0f,-1.0f,2.0f,-1.0f}, {2.0f,-1.0f,2.0f,-1.0f},
+    {-1.0f,0.0f,2.0f,-1.0f}, {0.0f,0.0f,2.0f,-1.0f}, {1.0f,0.0f,2.0f,-1.0f}, {2.0f,0.0f,2.0f,-1.0f},
+    {-1.0f,1.0f,2.0f,-1.0f}, {0.0f,1.0f,2.0f,-1.0f}, {1.0f,1.0f,2.0f,-1.0f}, {2.0f,1.0f,2.0f,-1.0f},
+    {-1.0f,2.0f,2.0f,-1.0f}, {0.0f,2.0f,2.0f,-1.0f}, {1.0f,2.0f,2.0f,-1.0f}, {2.0f,2.0f,2.0f,-1.0f},
+    {-1.0f,-1.0f,-1.0f,0.0f}, {0.0f,-1.0f,-1.0f,0.0f}, {1.0f,-1.0f,-1.0f,0.0f}, {2.0f,-1.0f,-1.0f,0.0f},
+    {-1.0f,0.0f,-1.0f,0.0f}, {0.0f,0.0f,-1.0f,0.0f}, {1.0f,0.0f,-1.0f,0.0f}, {2.0f,0.0f,-1.0f,0.0f},
+    {-1.0f,1.0f,-1.0f,0.0f}, {0.0f,1.0f,-1.0f,0.0f}, {1.0f,1.0f,-1.0f,0.0f}, {2.0f,1.0f,-1.0f,0.0f},
+    {-1.0f,2.0f,-1.0f,0.0f}, {0.0f,2.0f,-1.0f,0.0f}, {1.0f,2.0f,-1.0f,0.0f}, {2.0f,2.0f,-1.0f,0.0f},
+    {-1.0f,-1.0f,0.0f,0.0f}, {0.0f,-1.0f,0.0f,0.0f}, {1.0f,-1.0f,0.0f,0.0f}, {2.0f,-1.0f,0.0f,0.0f},
+    {-1.0f,0.0f,0.0f,0.0f}, {0.0f,0.0f,0.0f,0.0f}, {1.0f,0.0f,0.0f,0.0f}, {2.0f,0.0f,0.0f,0.0f},
+    {-1.0f,1.0f,0.0f,0.0f}, {0.0f,1.0f,0.0f,0.0f}, {1.0f,1.0f,0.0f,0.0f}, {2.0f,1.0f,0.0f,0.0f},
+    {-1.0f,2.0f,0.0f,0.0f}, {0.0f,2.0f,0.0f,0.0f}, {1.0f,2.0f,0.0f,0.0f}, {2.0f,2.0f,0.0f,0.0f},
+    {-1.0f,-1.0f,1.0f,0.0f}, {0.0f,-1.0f,1.0f,0.0f}, {1.0f,-1.0f,1.0f,0.0f}, {2.0f,-1.0f,1.0f,0.0f},
+    {-1.0f,0.0f,1.0f,0.0f}, {0.0f,0.0f,1.0f,0.0f}, {1.0f,0.0f,1.0f,0.0f}, {2.0f,0.0f,1.0f,0.0f},
+    {-1.0f,1.0f,1.0f,0.0f}, {0.0f,1.0f,1.0f,0.0f}, {1.0f,1.0f,1.0f,0.0f}, {2.0f,1.0f,1.0f,0.0f},
+    {-1.0f,2.0f,1.0f,0.0f}, {0.0f,2.0f,1.0f,0.0f}, {1.0f,2.0f,1.0f,0.0f}, {2.0f,2.0f,1.0f,0.0f},
+    {-1.0f,-1.0f,2.0f,0.0f}, {0.0f,-1.0f,2.0f,0.0f}, {1.0f,-1.0f,2.0f,0.0f}, {2.0f,-1.0f,2.0f,0.0f},
+    {-1.0f,0.0f,2.0f,0.0f}, {0.0f,0.0f,2.0f,0.0f}, {1.0f,0.0f,2.0f,0.0f}, {2.0f,0.0f,2.0f,0.0f},
+    {-1.0f,1.0f,2.0f,0.0f}, {0.0f,1.0f,2.0f,0.0f}, {1.0f,1.0f,2.0f,0.0f}, {2.0f,1.0f,2.0f,0.0f},
+    {-1.0f,2.0f,2.0f,0.0f}, {0.0f,2.0f,2.0f,0.0f}, {1.0f,2.0f,2.0f,0.0f}, {2.0f,2.0f,2.0f,0.0f},
+    {-1.0f,-1.0f,-1.0f,1.0f}, {0.0f,-1.0f,-1.0f,1.0f}, {1.0f,-1.0f,-1.0f,1.0f}, {2.0f,-1.0f,-1.0f,1.0f},
+    {-1.0f,0.0f,-1.0f,1.0f}, {0.0f,0.0f,-1.0f,1.0f}, {1.0f,0.0f,-1.0f,1.0f}, {2.0f,0.0f,-1.0f,1.0f},
+    {-1.0f,1.0f,-1.0f,1.0f}, {0.0f,1.0f,-1.0f,1.0f}, {1.0f,1.0f,-1.0f,1.0f}, {2.0f,1.0f,-1.0f,1.0f},
+    {-1.0f,2.0f,-1.0f,1.0f}, {0.0f,2.0f,-1.0f,1.0f}, {1.0f,2.0f,-1.0f,1.0f}, {2.0f,2.0f,-1.0f,1.0f},
+    {-1.0f,-1.0f,0.0f,1.0f}, {0.0f,-1.0f,0.0f,1.0f}, {1.0f,-1.0f,0.0f,1.0f}, {2.0f,-1.0f,0.0f,1.0f},
+    {-1.0f,0.0f,0.0f,1.0f}, {0.0f,0.0f,0.0f,1.0f}, {1.0f,0.0f,0.0f,1.0f}, {2.0f,0.0f,0.0f,1.0f},
+    {-1.0f,1.0f,0.0f,1.0f}, {0.0f,1.0f,0.0f,1.0f}, {1.0f,1.0f,0.0f,1.0f}, {2.0f,1.0f,0.0f,1.0f},
+    {-1.0f,2.0f,0.0f,1.0f}, {0.0f,2.0f,0.0f,1.0f}, {1.0f,2.0f,0.0f,1.0f}, {2.0f,2.0f,0.0f,1.0f},
+    {-1.0f,-1.0f,1.0f,1.0f}, {0.0f,-1.0f,1.0f,1.0f}, {1.0f,-1.0f,1.0f,1.0f}, {2.0f,-1.0f,1.0f,1.0f},
+    {-1.0f,0.0f,1.0f,1.0f}, {0.0f,0.0f,1.0f,1.0f}, {1.0f,0.0f,1.0f,1.0f}, {2.0f,0.0f,1.0f,1.0f},
+    {-1.0f,1.0f,1.0f,1.0f}, {0.0f,1.0f,1.0f,1.0f}, {1.0f,1.0f,1.0f,1.0f},
+};
+
+constant uchar kNz[171] = {
+    4u, 3u, 4u, 4u, 3u, 2u, 3u, 3u, 4u, 3u, 4u, 4u, 4u, 3u, 4u, 4u, 3u, 2u, 3u, 3u, 2u, 1u, 2u, 2u,
+    3u, 2u, 3u, 3u, 3u, 2u, 3u, 3u, 4u, 3u, 4u, 4u, 3u, 2u, 3u, 3u, 4u, 3u, 4u, 4u, 4u, 3u, 4u, 4u,
+    4u, 3u, 4u, 4u, 3u, 2u, 3u, 3u, 4u, 3u, 4u, 4u, 4u, 3u, 4u, 4u, 3u, 2u, 3u, 3u, 2u, 1u, 2u, 2u,
+    3u, 2u, 3u, 3u, 3u, 2u, 3u, 3u, 2u, 1u, 2u, 2u, 1u, 0u, 1u, 1u, 2u, 1u, 2u, 2u, 2u, 1u, 2u, 2u,
+    3u, 2u, 3u, 3u, 2u, 1u, 2u, 2u, 3u, 2u, 3u, 3u, 3u, 2u, 3u, 3u, 3u, 2u, 3u, 3u, 2u, 1u, 2u, 2u,
+    3u, 2u, 3u, 3u, 3u, 2u, 3u, 3u, 4u, 3u, 4u, 4u, 3u, 2u, 3u, 3u, 4u, 3u, 4u, 4u, 4u, 3u, 4u, 4u,
+    3u, 2u, 3u, 3u, 2u, 1u, 2u, 2u, 3u, 2u, 3u, 3u, 3u, 2u, 3u, 3u, 4u, 3u, 4u, 4u, 3u, 2u, 3u, 3u,
+    4u, 3u, 4u,
+};
+
+struct pp_win {
+    float4 t;    // the group's four trits in {-1,0,+1}
+    uint nz;     // #non-zero among them (0..4)
+};
+
+// The four trits of one step group.  `boff` is the byte that holds digit `d`
+// (0..4) of the group's first trit; four consecutive trits span at most two
+// bytes, so a 10-trit window covers any phase.
+static inline pp_win pp_group(threadgroup const uint *T5, threadgroup const float4 *TF,
+                              threadgroup const uint *NZ,
+                              device const uchar *T, uint boff, uint d, uint last) {
+    uint b0 = T[boff];
+    uint b1 = T[min(boff + 1u, last)];          // clamped only for the part's last group
+    uint p = T5[b0] | (T5[b1] << 10u);          // 10 trits, byte b0's five first
+    uint v = (p >> (2u * d)) & 0xFFu;           // the group's 4 trits
+    pp_win w;
+    w.t = TF[v];
+    w.nz = NZ[v];
+    return w;
+}
+
+// One expert row: sum_j w_pre[row, j] * xhs[j], with base = row * K.
+static inline float pp_row_dot(threadgroup const uint *T5, threadgroup const float4 *TF,
+                               threadgroup const uint *NZ,
+                               device const uchar *T, device const half *S,
+                               device const uchar *R, device const float *xhs,
+                               device const float *steps, uint base, uint K, uint nbytes) {
+    uint boff = base / 5u;                      // byte of the row's first trit
+    uint d = base - boff * 5u;                  // its digit index in that byte
+    uint last = nbytes - 1u;
+    uint sbase = base >> 8;                     // scale index of the first 256-trit block
+    uint rbase = base >> 4;                     // ratio byte of the first 4-group quartet
+    float acc = 0.0f;
+    uint nblk = K >> 8;                         // 2 blocks (K=512) or 8 (K=2048)
+    for (uint blk = 0u; blk < nblk; ++blk) {
+        float sc = float(S[sbase + blk]);       // one scale per 256 trits
+        uint k0 = blk << 8;
+        uint qb = rbase + (blk << 4);           // 64 groups / 4 = 16 ratio bytes per block
+        for (uint j = 0u; j < 64u; j += 4u) {
+            uint rb = uint(R[qb + (j >> 2)]);   // four consecutive groups share one byte
+            for (uint u = 0u; u < 4u; ++u) {
+                pp_win w = pp_group(T5, TF, NZ, T, boff, d, last);
+                uint code = (rb >> (2u * u)) & 3u;
+                float ps = steps[code * 5u + w.nz] * sc;
+                uint kk = k0 + ((j + u) << 2);
+                acc = fma(w.t.x, ps * xhs[kk], acc);
+                acc = fma(w.t.y, ps * xhs[kk + 1u], acc);
+                acc = fma(w.t.z, ps * xhs[kk + 2u], acc);
+                acc = fma(w.t.w, ps * xhs[kk + 3u], acc);
+                d += 4u;
+                if (d >= 5u) { d -= 5u; boff += 1u; }
+            }
+        }
+    }
+    return acc;
+}
+
+// gate_up_proj of the top-8 selected experts: one thread per (expert, half, row).
+// gt[k*rows + r] = gate rows r, up[k*rows + r] = up rows up_base + r.
+kernel void pp_moe_gu8(device const uchar *T0 [[buffer(0)]], device const uchar *T1 [[buffer(1)]],
+                       device const uchar *T2 [[buffer(2)]], device const uchar *T3 [[buffer(3)]],
+                       device const half *S0 [[buffer(4)]], device const half *S1 [[buffer(5)]],
+                       device const half *S2 [[buffer(6)]], device const half *S3 [[buffer(7)]],
+                       device const uchar *R0 [[buffer(8)]], device const uchar *R1 [[buffer(9)]],
+                       device const uchar *R2 [[buffer(10)]], device const uchar *R3 [[buffer(11)]],
+                       device const float *xhs [[buffer(12)]],
+                       device float *gt [[buffer(13)]], device float *up [[buffer(14)]],
+                       device const uint *sel [[buffer(15)]],
+                       device const float *steps [[buffer(16)]],
+                       constant uint &K [[buffer(17)]],
+                       constant uint &rows [[buffer(18)]],
+                       constant uint &topk [[buffer(19)]],
+                       constant uint &rows_per_expert [[buffer(20)]],
+                       constant uint &up_base [[buffer(21)]],
+                       constant uint &nbytes [[buffer(22)]],
+                       uint idx [[thread_position_in_grid]],
+                       uint lid [[thread_index_in_threadgroup]],
+                       uint lsz [[threads_per_threadgroup]]) {
+    threadgroup uint T5[243];
+    threadgroup float4 TF[171];
+    threadgroup uint NZ[171];
+    for (uint i = lid; i < 243u; i += lsz) T5[i] = kT5[i];
+    for (uint i = lid; i < 171u; i += lsz) { TF[i] = kTF[i]; NZ[i] = kNz[i]; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint per = 2u * rows;
+    if (idx >= topk * per) return;
+    uint k = idx / per;
+    uint rem = idx - k * per;
+    uint is_up = (rem >= rows) ? 1u : 0u;
+    uint r = is_up != 0u ? (rem - rows) : rem;
+    uint e = sel[k];
+    uint p = e >> 6;                            // 64 experts per packed part
+    uint row = (e & 63u) * rows_per_expert + (is_up != 0u ? (up_base + r) : r);
+    device const uchar *T = (p == 0u) ? T0 : ((p == 1u) ? T1 : ((p == 2u) ? T2 : T3));
+    device const half *S = (p == 0u) ? S0 : ((p == 1u) ? S1 : ((p == 2u) ? S2 : S3));
+    device const uchar *R = (p == 0u) ? R0 : ((p == 1u) ? R1 : ((p == 2u) ? R2 : R3));
+    float acc = pp_row_dot(T5, TF, NZ, T, S, R, xhs, steps, row * K, K, nbytes);
+    if (is_up != 0u) up[k * rows + r] = acc;
+    else gt[k * rows + r] = acc;
+}
+
+// down_proj of the top-8 selected experts: one thread per (expert, row).
+// `gu` is the already-rotated silu(gate)*up (xhs of step D), K = 512.
+kernel void pp_moe_down8(device const uchar *T0 [[buffer(0)]], device const uchar *T1 [[buffer(1)]],
+                         device const uchar *T2 [[buffer(2)]], device const uchar *T3 [[buffer(3)]],
+                         device const half *S0 [[buffer(4)]], device const half *S1 [[buffer(5)]],
+                         device const half *S2 [[buffer(6)]], device const half *S3 [[buffer(7)]],
+                         device const uchar *R0 [[buffer(8)]], device const uchar *R1 [[buffer(9)]],
+                         device const uchar *R2 [[buffer(10)]], device const uchar *R3 [[buffer(11)]],
+                         device const float *gu [[buffer(12)]],
+                         device float *down [[buffer(13)]],
+                         device const uint *sel [[buffer(14)]],
+                         device const float *steps [[buffer(15)]],
+                         constant uint &K [[buffer(16)]],
+                         constant uint &rows [[buffer(17)]],
+                         constant uint &topk [[buffer(18)]],
+                         constant uint &rows_per_expert [[buffer(19)]],
+                         constant uint &nbytes [[buffer(20)]],
+                         uint idx [[thread_position_in_grid]],
+                         uint lid [[thread_index_in_threadgroup]],
+                         uint lsz [[threads_per_threadgroup]]) {
+    threadgroup uint T5[243];
+    threadgroup float4 TF[171];
+    threadgroup uint NZ[171];
+    for (uint i = lid; i < 243u; i += lsz) T5[i] = kT5[i];
+    for (uint i = lid; i < 171u; i += lsz) { TF[i] = kTF[i]; NZ[i] = kNz[i]; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (idx >= topk * rows) return;
+    uint k = idx / rows;
+    uint r = idx - k * rows;
+    uint e = sel[k];
+    uint p = e >> 6;
+    uint row = (e & 63u) * rows_per_expert + r;
+    device const uchar *T = (p == 0u) ? T0 : ((p == 1u) ? T1 : ((p == 2u) ? T2 : T3));
+    device const half *S = (p == 0u) ? S0 : ((p == 1u) ? S1 : ((p == 2u) ? S2 : S3));
+    device const uchar *R = (p == 0u) ? R0 : ((p == 1u) ? R1 : ((p == 2u) ? R2 : R3));
+    down[k * rows + r] = pp_row_dot(T5, TF, NZ, T, S, R, gu + k * K, steps, row * K, K, nbytes);
+}

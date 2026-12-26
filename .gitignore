@@ -19,3 +19,8 @@ checkpoints/
 __pycache__/
 *.log
 *.egg-info/
+autoresearch-dashboard.html
+task_plan.md
+findings.md
+progress.md
+.finch/

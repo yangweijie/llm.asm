@@ -260,9 +260,62 @@ def deq_iq4_xs(raw, nblocks):
     return v.reshape(nblocks * 256)
 
 
+# --- Prism / Bonsai ternary family (llama.cpp-PrismML) -------------------------------
+# Reference: ggml/src/ggml-common.h:190-246 (block structs), ggml/src/ggml-quants.c
+# (dequantize_row_pq1_0 :2256, dequantize_row_pq2_0 :537, dequantize_row_ptq1_0 :2376).
+
+
+def deq_pq1_0(raw, nblocks):
+    """raw: (nblocks, 10) uint8 -> float32 (nblocks * 64). Sign bits, LSB first."""
+    b = np.frombuffer(raw, dtype=np.uint8).reshape(nblocks, 10)
+    d = b[:, 0:2].copy().view("<f2").astype(np.float32).reshape(nblocks, 1)
+    bits = np.unpackbits(b[:, 2:10], axis=1, bitorder="little").astype(np.float32)
+    return ((bits * 2.0 - 1.0) * d).reshape(nblocks * 64)     # bit ? +d : -d
+
+
+def deq_pq2_0(raw, nblocks):
+    """raw: (nblocks, 34) uint8 -> float32 (nblocks * 128). 2-bit code -> (q-1)*d."""
+    b = np.frombuffer(raw, dtype=np.uint8).reshape(nblocks, 34)
+    d = b[:, 0:2].copy().view("<f2").astype(np.float32).reshape(nblocks, 1)
+    qs = b[:, 2:34].astype(np.uint16).reshape(nblocks, 32, 1)
+    q = np.concatenate([(qs >> (2 * k)) & 3 for k in range(4)], axis=2).reshape(nblocks, 128)
+    return ((q.astype(np.float32) - 1.0) * d).reshape(nblocks * 128)
+
+
+def deq_ptq1_0(raw, nblocks):
+    """raw: (nblocks, 28) uint8 -> float32 (nblocks * 128). Base-3 trits -> (xi-1)*d.
+
+    Layout (ggml/src/ggml-quants.c:2376, element order per
+    ggml/src/ggml-cpu/arch/x86/quants.c:643-647): qs[0:16] -> index 16*nn+m,
+    qs[16:24] -> 80+8*nn+m, qh -> 120+2*nn+h, with nn the trit position in 0..4 / 0..3.
+    """
+    b = np.frombuffer(raw, dtype=np.uint8).reshape(nblocks, 28)
+    d = b[:, 26:28].copy().view("<f2").astype(np.float32).reshape(nblocks, 1)
+    qs = b[:, 0:24].astype(np.uint16)
+    qh = b[:, 24:26].astype(np.uint16)
+    pow3 = np.array([1, 3, 9, 27, 81], dtype=np.uint16)
+
+    def trit(vals, n):
+        q = (vals * pow3[n]) & 0xFF                       # uint8 wrap, as in the C
+        return ((q * 3) >> 8).astype(np.float32)          # xi in {0,1,2}
+
+    out = np.empty((nblocks, 128), np.float32)
+    for n in range(5):
+        out[:, n * 16:(n + 1) * 16] = trit(qs[:, 0:16], n)
+        out[:, 80 + n * 8:88 + n * 8] = trit(qs[:, 16:24], n)
+    for n in range(4):
+        out[:, 120 + n * 2:122 + n * 2] = trit(qh, n)
+    return ((out - 1.0) * d).reshape(nblocks * 128)
+
+
 BLOCK_BYTES.update({8: 34, 12: 144, 13: 176, 14: 210, 23: 136})
 BLOCK_VALS.update({8: 32, 12: 256, 13: 256, 14: 256, 23: 256})
 DECODERS.update({8: deq_q8_0, 12: deq_q4_k, 13: deq_q5_k, 14: deq_q6_k, 23: deq_iq4_xs})
+# Prism / Bonsai ternary family: PQ1_0 = 144 (10B/64), PQ2_0 = 142 (34B/128),
+# PTQ1_0 = 143 (28B/128). See ggml/include/ggml.h:435-438 in llama.cpp-PrismML.
+BLOCK_BYTES.update({144: 10, 142: 34, 143: 28})
+BLOCK_VALS.update({144: 64, 142: 128, 143: 128})
+DECODERS.update({144: deq_pq1_0, 142: deq_pq2_0, 143: deq_ptq1_0})
 
 
 def dequant_rows(raw, dtype, nrows, ncols):

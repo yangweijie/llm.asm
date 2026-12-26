@@ -24,6 +24,7 @@
     .text
     .global dequant_row_bf16, dequant_row_iq4_nl, dequant_row_iq1_s
     .global dequant_row_iq1_m, dequant_row_iq2_xxs, dequant_row_iq2_xs
+    .global dequant_row_pq1_0, dequant_row_pq2_0, dequant_row_ptq1_0
     .global matmul_iq1_s, matmul_iq1_m, matmul_iq2_xxs, matmul_iq2_xs
     .global gdn_rec_head, conv1d_silu, q4exp_expf, rmsnorm_f32, moe_route
     .global matmul_q8_0_ggml, matmul_f32, matmul_bf16, matmul_f16
@@ -155,6 +156,130 @@ dequant_row_iq1_s:
     ret
 
 /* x0=row, x1=out, x2=K (multiple of 256). */
+/* dequant_row_pq1_0(x0=row, x1=out f32, x2=K): Prism PQ1_0, 10 B / 64 values.
+ * Sign bits, LSB first: y = bit ? +d : -d (ggml-quants.c dequantize_row_pq1_0). */
+dequant_row_pq1_0:
+    cbz     x2, .Lpq_early
+.Lpq1_blk:
+    ldr     h3, [x0], #2
+    fcvt    s0, h3                      /* d */
+    fneg    s1, s0                      /* -d */
+    mov     x4, #8                      /* 8 sign bytes */
+.Lpq1_byte:
+    ldrb    w5, [x0], #1
+    mov     x6, #8
+.Lpq1_bit:
+    tst     w5, #1
+    fcsel   s2, s0, s1, ne
+    str     s2, [x1], #4
+    lsr     w5, w5, #1
+    subs    x6, x6, #1
+    b.ne    .Lpq1_bit
+    subs    x4, x4, #1
+    b.ne    .Lpq1_byte
+    subs    x2, x2, #64
+    b.ne    .Lpq1_blk
+    ret
+
+/* dequant_row_pq2_0(x0=row, x1=out f32, x2=K): Prism PQ2_0, 34 B / 128 values.
+ * 2-bit code, low pair first: y = (q - 1) * d  (00=-1 01=0 10=+1 11=+2). */
+dequant_row_pq2_0:
+    cbz     x2, .Lpq_early
+.Lpq2_blk:
+    ldr     h3, [x0], #2
+    fcvt    s0, h3
+    mov     x4, #32                     /* 32 code bytes */
+.Lpq2_byte:
+    ldrb    w5, [x0], #1
+    mov     x6, #4
+.Lpq2_q:
+    and     w7, w5, #3
+    sub     w7, w7, #1
+    scvtf   s1, w7
+    fmul    s1, s1, s0
+    str     s1, [x1], #4
+    lsr     w5, w5, #2
+    subs    x6, x6, #1
+    b.ne    .Lpq2_q
+    subs    x4, x4, #1
+    b.ne    .Lpq2_byte
+    subs    x2, x2, #128
+    b.ne    .Lpq2_blk
+    ret
+
+/* dequant_row_ptq1_0(x0=row, x1=out f32, x2=K): Prism PTQ1_0, 28 B / 128 values.
+ * qs[24] + qh[2] + d f16. Element order: qs[0..15] -> 16*nn+m, qs[16..23] ->
+ * 80+8*nn+m, qh -> 120+2*nn+h. Trit: q = (b * 3^nn) & 0xFF; xi = (q*3)>>8;
+ * y = (xi - 1) * d  (ggml-quants.c dequantize_row_ptq1_0). */
+dequant_row_ptq1_0:
+    cbz     x2, .Lpq_early
+    stp     x29, x30, [sp, #-16]!       /* .Lptq_byte is a bl'd leaf */
+    mov     x29, sp
+.Lptq_blk:
+    mov     x10, x0                     /* block base */
+    ldr     h3, [x0, #26]
+    fcvt    s0, h3
+    /* stage 1: qs[0..15], for n in 0..4 for m in 0..15  -> out[0..79] */
+    mov     w11, #1
+    mov     x4, #5
+.Lptq_s1n:
+    add     x6, x10, #0
+    mov     x7, #16
+.Lptq_s1m:
+    bl      .Lptq_byte
+    subs    x7, x7, #1
+    b.ne    .Lptq_s1m
+    mov     w12, #3
+    mul     w11, w11, w12
+    subs    x4, x4, #1
+    b.ne    .Lptq_s1n
+    /* stage 2: qs[16..23], for n in 0..4 for m in 0..7  -> out[80..119] */
+    mov     w11, #1
+    mov     x4, #5
+.Lptq_s2n:
+    add     x6, x10, #16
+    mov     x7, #8
+.Lptq_s2m:
+    bl      .Lptq_byte
+    subs    x7, x7, #1
+    b.ne    .Lptq_s2m
+    mov     w12, #3
+    mul     w11, w11, w12
+    subs    x4, x4, #1
+    b.ne    .Lptq_s2n
+    /* stage 3: qh, for n in 0..3 for h in 0..1  -> out[120..127] */
+    mov     w11, #1
+    mov     x4, #4
+.Lptq_s3n:
+    add     x6, x10, #24
+    bl      .Lptq_byte
+    bl      .Lptq_byte
+    mov     w12, #3
+    mul     w11, w11, w12
+    subs    x4, x4, #1
+    b.ne    .Lptq_s3n
+    add     x0, x10, #28
+    subs    x2, x2, #128
+    b.ne    .Lptq_blk
+    ldp     x29, x30, [sp], #16
+    ret
+/* x6=byte ptr, w11=3^nn, s0=d; advances x6 and x1 */
+.Lptq_byte:
+    ldrb    w5, [x6], #1
+    mul     w5, w5, w11
+    and     w5, w5, #0xFF
+    mov     w12, #3                     /* not w7: x7 is the loop counter */
+    mul     w5, w5, w12
+    lsr     w5, w5, #8
+    sub     w5, w5, #1
+    scvtf   s1, w5
+    fmul    s1, s1, s0
+    str     s1, [x1], #4
+    ret
+
+.Lpq_early:
+    ret
+
 dequant_row_iq1_m:
     cbz     x2, .Lq1m_done
     adrl    x3, iq1s_grid
@@ -1788,7 +1913,10 @@ topk_blocks:
     add     x11, x11, #1
     cmp     x11, x1
     b.ne    .Ltk_scan
-    str     w10, [x3, x5, lsl #2]
+    cmp     x10, #0
+    b.ge    2f
+    mov     x10, #0                     /* every block already used: never emit -1 */
+2:  str     w10, [x3, x5, lsl #2]
     mov     w12, #1
     strb    w12, [x4, x10]
     add     x5, x5, #1

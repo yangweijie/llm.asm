@@ -315,7 +315,28 @@ class Qwen4:
             if dump:
                 np.save(os.path.join(dump, f"res{l:02d}.npy"), res.astype(np.float32))
                 np.save(os.path.join(dump, f"sel{l:02d}.npy"), np.array(sel))
+        self.last_res = res
         x, _ = self.hc_mix(res, "output_hc_")
+        return self.mm(x, "output.weight")
+
+    def mtp_draft(self, res_in, tok, pos):
+        """Qwen4 MTP (nextn) draft head.
+
+        `res_in` is the trunk residual after blk.39 for the token at pos-1;
+        `tok` is fed at KV position `pos`. Returns draft logits for pos+1.
+        """
+        pre = "blk.40."
+        e = self.g.tensor("token_embd.weight", tok, tok + 1)[0].astype(np.float64)
+        e2 = rms(e, self.vec(pre + "nextn.enorm.weight"), self.eps)
+        h2 = rms(res_in.reshape(self.hc, self.D),
+                 self.vec(pre + "nextn.hnorm.weight").reshape(self.hc, self.D), self.eps)
+        eh = np.concatenate([np.tile(e2, (self.hc, 1)), h2], axis=1)  # [4, 4096]
+        R = self.mm(eh.T, pre + "nextn.eh_proj.weight").T.reshape(-1)
+        x, inj = self.hc_mix(R, pre + "hc_attn_")
+        R = self.hc_combine(R, self.attn(x, 40, pos), inj)
+        x, inj = self.hc_mix(R, pre + "hc_ffn_")
+        R = self.hc_combine(R, self.moe(x, 40)[0], inj)
+        x, _ = self.hc_mix(R, pre + "nextn.hc_head_")
         return self.mm(x, "output.weight")
 
 

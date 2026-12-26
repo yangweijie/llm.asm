@@ -1,0 +1,53 @@
+// Pack-of-Pups Engram (PLE) row gather -- S3.
+//
+// A PLE row is 128 ternary values times one f16 row scale, stored in a
+// `lookup/NNN.tern` shard as
+//   codes: 5 base-3 digits per byte, low digit first, packed continuously over
+//          the whole shard, so row r starts at digit (r*128)%5 of byte r*128/5
+//          and its span is 26 or 27 bytes (rows are NOT byte aligned);
+//   scale: one f16 at byte 32,000,717 + 2*r of the SAME file.
+// 32,000,717 is an odd byte offset (32,000,717 % 16384 = 2765), so the scale
+// region can never be bound as a `half*`: the two bytes are rebuilt into a half
+// here (PUPS_PACKED_SPEC.md §1.2, §1.3).  The caller passes the whole shard as
+// `device const uchar *` and names `scale_off` (32,000,717) explicitly, which
+// also keeps the buffer offset 0 and therefore page-aligned for a zero-copy
+// mmap of the shard (buf_len = align_up(34,500,773, 16384) = 34,504,704).
+//
+// trit * scale is exact in float32 (trit in {-1,0,+1}, scale an f16 widened
+// losslessly), so `out` is the same float32 product the CPU row decoder
+// (`pups_engram.EngramTable.row`) produces bit for bit; the pack's reference
+// `pups_pack.decode_lookup` rounds that product to bf16 afterwards.
+//
+// Calling convention mirrors q4_ple_gate / q4_ple_conv (kernels_qwen4.msl:780,
+// 849): one threadgroup per unit, 32 lanes, stride-32 loop over the row, and
+// constant uint parameters after the buffers.  grid = (rows,1,1),
+// threads = (32,1,1); `row_base` is the shard-local row of grid position 0 so a
+// contiguous run of rows in one shard is a single dispatch.
+
+// 3^d for a base-3 digit d in 0..4.
+static inline uint pp_pow3(uint d) {
+    return (d == 0u) ? 1u : (d == 1u) ? 3u : (d == 2u) ? 9u : (d == 3u) ? 27u : 81u;
+}
+
+// pp_ple_emb_row: decode `rows` shard rows into `out` (rows x width floats).
+kernel void pp_ple_emb_row(device const uchar *tern [[buffer(0)]],
+                           device float *out [[buffer(1)]],
+                           constant uint &scale_off [[buffer(2)]],
+                           constant uint &width [[buffer(3)]],
+                           constant uint &row_base [[buffer(4)]],
+                           uint r [[threadgroup_position_in_grid]],
+                           uint lane [[thread_index_in_threadgroup]]) {
+    uint row = row_base + r;
+    uint sbyte = scale_off + 2u * row;
+    ushort sbits = ushort(tern[sbyte]) | (ushort(tern[sbyte + 1u]) << 8);
+    half scale = as_type<half>(sbits);
+    uint k0 = row * width;
+    device float *dst = out + r * width;
+    for (uint j = lane; j < width; j += 32u) {
+        uint k = k0 + j;
+        uint byte = tern[k / 5u];
+        uint digit = k % 5u;
+        int trit = int((byte / pp_pow3(digit)) % 3u) - 1;
+        dst[j] = float(trit) * float(scale);
+    }
+}
