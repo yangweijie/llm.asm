@@ -20,6 +20,20 @@ Run everything from the repo root.
 | C9 | **The model produces coherent text** (independent of our own reference) | `generate_pups([9707], 16)` vs the same token on q4idx | coherent continuation | **met** after the norm +1 fix: `ualityCheck {\n  display: flex;\n  flex-direction: column;` (q4idx: `uality {\n  display: flex;…`); MTP draft acceptance 47/48 = 97.9% | **met** |
 | C8 | The expert cache is semantically invisible | `PUPS_XCACHE_MB=0` vs `1536` and vs `4096` on the same token | identical logits | **max\|Δ\| = 0.0, identical bits** (both sizes) | met |
 
+## Usable state (2026-12-26)
+
+The criteria the model has to meet to be usable on a 16 GiB M4, and where each is evidenced:
+
+| criterion | target | measured | evidence |
+|---|---|---|---|
+| coherent output | matches the same-base model | `ualityCheck {\n  display: flex;…` (q4idx: `uality {\n  display: flex;…`) | C9 |
+| exact greedy | speculative ids == greedy ids | identical over 128 and 64 tokens | C10 |
+| throughput | ≥ 10 t/s | **17.2 t/s** (speculative, 64-token cycles) | C1 |
+| latency | p50 ≤ 100 ms/token | **58.3 ms** speculative / 71.9 ms greedy | C1/C2 |
+| memory | resident ≤ 14 GiB, Swapouts 0 | 3.9–6.5 GiB, Swapouts +0 | C7 |
+| numerics | argmax equal, logits ≤ 1e-4 vs the numpy oracle | argmax 10417, max\|Δ\| 9.775e-06, routing 40/40 | C3/C4 |
+| cold start | recorded, not gated | first token 0.45–0.85 s (expert cache filling) | — |
+
 ## The storage tier (measured 2026-12-26)
 
 The decode is **not dispatch-bound** (the earlier C5 note was wrong): the host phase is
